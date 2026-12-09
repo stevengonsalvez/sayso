@@ -68,10 +68,10 @@ private struct TestModule: SaysoModule {
     }
 
     context.publish(stackID: "inf", kind: .completion, title: "Negative Infinity", expiresAfter: -.infinity)
-    // The expiry must stay well above runner jitter: at 0.05 s the ticker could expire the
-    // item before the first assertion ran on a loaded CI runner (#140).
+    // Only the final state is asserted. The negative-infinity item is already past due, so the
+    // ticker may drop it before the test thread reads the stack, and a count check right after
+    // publishing is racy (#140). The normal item keeps a margin well above runner jitter.
     context.publish(stackID: "normal", kind: .completion, title: "Normal", expiresAfter: 1.5)
 
-    #expect(host.engine.stack.count == 2)
     #expect(await waitUntil(6) { host.engine.stack.isEmpty })
 }
