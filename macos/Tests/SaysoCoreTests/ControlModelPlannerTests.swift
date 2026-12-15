@@ -8,6 +8,19 @@ struct ControlModelPlannerTests {
         "anthropic:fixture", "openai:fixture", "openrouter:example/fixture",
         "gemini:fixture", "ollama:fixture:small", "lmstudio:example/fixture",
     ]
+    static let reasoningCases: [(String, String?, Int?, String?)] = [
+        ("openai:gpt-5-mini", "low", nil, nil),
+        ("openai:o3-mini-2025-01-31", "low", nil, nil),
+        ("openai:gpt-4.1", nil, nil, nil),
+        ("openai:gpt-5.1", nil, nil, nil),
+        ("openai:gpt-5-pro", nil, nil, nil),
+        ("openrouter:openai/gpt-5", nil, nil, nil),
+        ("gemini:gemini-2.5-flash-lite", nil, 0, nil),
+        ("gemini:gemini-3.8-flash", nil, nil, "low"),
+        ("gemini:gemini-3.5-flash-lite", nil, nil, "minimal"),
+        ("gemini:gemini-2.5-pro", nil, nil, nil),
+        ("gemini:gemini-2.0-flash", nil, nil, nil),
+    ]
     private static let snapshot = DesktopSnapshot(
         processIdentifier: 42, applicationName: "Fixture", windowTitle: "Sample",
         focusedRole: "AXTextField", focusedValue: "unsent fixture value", isProtected: false,
@@ -91,6 +104,23 @@ struct ControlModelPlannerTests {
         let planner = Self.planner(model: model, key: "fixture-key")
         let lines = try await Self.collect(planner.lines(goal: "fixture-success", snapshot: Self.snapshot, recentActions: []))
         #expect(lines == [Self.command, #"{"done":true}"#])
+    }
+
+    @Test(arguments: ControlModelPlannerTests.reasoningCases)
+    func sendsReasoningControlsOnlyForSupportedModelIDs(
+        selection: String, effort: String?, budget: Int?, level: String?
+    ) throws {
+        let model = try ControlPlannerModel(parsing: selection)
+        let adapter = try ControlModelTransport(model: model, apiKey: "fixture-key", cloudConsent: true)
+        let request = try adapter.request(system: "fixture system", prompt: "fixture input")
+        let body = try #require(request.httpBody)
+        let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        let generation = json["generationConfig"] as? [String: Any]
+        let thinking = generation?["thinkingConfig"] as? [String: Any]
+        #expect(json["reasoning_effort"] as? String == effort)
+        #expect(thinking?["thinkingBudget"] as? Int == budget)
+        #expect(thinking?["thinkingLevel"] as? String == level)
+        if budget == nil, level == nil { #expect(thinking == nil) }
     }
 
     @Test(arguments: ["anthropic:fixture", "openai:fixture", "openrouter:fixture", "gemini:fixture"])

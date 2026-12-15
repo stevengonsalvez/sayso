@@ -2,6 +2,12 @@ import Foundation
 
 struct ControlModelTransport {
     private static let outputTokenCap = 2048
+    // Send low effort only to documented models whose default reasoning is higher.
+    private static let openAILowEffortModels: Set<String> = [
+        "o3", "o3-2025-04-16", "o3-mini", "o3-mini-2025-01-31", "o4-mini", "o4-mini-2025-04-16",
+        "gpt-5", "gpt-5-mini", "gpt-5-nano", "gpt-5-2025-08-07", "gpt-5-mini-2025-08-07", "gpt-5-nano-2025-08-07",
+        "gpt-5.5",
+    ]
 
     let vendor: ControlPlannerModel.Vendor
     private let model: String
@@ -45,6 +51,7 @@ struct ControlModelTransport {
             endpoint = "\(cloudBaseURL)/chat/completions"
             headers["Authorization"] = apiKey.map { "Bearer \($0)" }
             body["max_completion_tokens"] = Self.outputTokenCap
+            if Self.openAILowEffortModels.contains(model) { body["reasoning_effort"] = "low" }
         case .openrouter:
             endpoint = "\(cloudBaseURL)/chat/completions"
             headers["Authorization"] = apiKey.map { "Bearer \($0)" }
@@ -53,10 +60,22 @@ struct ControlModelTransport {
         case .gemini:
             endpoint = "\(cloudBaseURL)/models/\(model):streamGenerateContent?alt=sse"
             headers["x-goog-api-key"] = apiKey
+            var generationConfig: [String: Any] = ["maxOutputTokens": Self.outputTokenCap]
+            switch model {
+            case "gemini-2.5-flash-lite":
+                generationConfig["thinkingConfig"] = ["thinkingBudget": 0]
+            case "gemini-3.1-pro-preview", "gemini-3.6-flash", "gemini-3.8-flash":
+                generationConfig["thinkingConfig"] = ["thinkingLevel": "low"]
+            case "gemini-3.1-flash-lite", "gemini-3.5-flash-lite":
+                generationConfig["thinkingConfig"] = ["thinkingLevel": "minimal"]
+            default:
+                // The native API reroutes the retired 2.5 Pro and Flash IDs to newer models.
+                break
+            }
             body = [
                 "systemInstruction": ["parts": [["text": system]]],
                 "contents": [["role": "user", "parts": [["text": prompt]]]],
-                "generationConfig": ["maxOutputTokens": Self.outputTokenCap],
+                "generationConfig": generationConfig,
             ]
         case .ollama:
             endpoint = "http://127.0.0.1:11434/api/chat"
