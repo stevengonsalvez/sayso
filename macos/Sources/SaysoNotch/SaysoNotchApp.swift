@@ -4867,6 +4867,7 @@ private struct ControlWorkspace: View {
                             get: { model.settings.desktopControlEnabled },
                             set: { model.setAutomation($0) }
                         ))
+                        .toggleStyle(.switch)
                         .accessibilityIdentifier("settings-desktop-control-toggle")
 
                         Text("Sayso can move the pointer and press keys in other apps. Risky steps show review cards.")
