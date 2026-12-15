@@ -903,6 +903,7 @@ final class SaysoAppModel: ObservableObject {
     }
 
     private func handleControlHotKeyDown() {
+        guard !stopControlLiveVoiceIfActive() else { return }
         controlKeyDownTime = Date()
         if transcriber.canStop {
             if settings.mode == .control {
@@ -923,6 +924,7 @@ final class SaysoAppModel: ObservableObject {
     private func handleControlHotKeyUp() {
         guard let downTime = controlKeyDownTime else { return }
         controlKeyDownTime = nil
+        guard !stopControlLiveVoiceIfActive() else { return }
         let duration = Date().timeIntervalSince(downTime)
         if duration >= settings.hotKeyHoldThresholdSeconds {
             if transcriber.canStop, settings.mode == .control {
@@ -936,6 +938,7 @@ final class SaysoAppModel: ObservableObject {
     }
 
     private func handleControlGestureToggle() {
+        guard !stopControlLiveVoiceIfActive() else { return }
         if settings.mode == .control, transcriber.canStop {
             transcriber.stop()
             return
@@ -1136,6 +1139,7 @@ final class SaysoAppModel: ObservableObject {
     }
 
     func startOrStopDictation() {
+        guard !stopControlLiveVoiceIfActive() else { return }
         if transcriber.canStop {
             handsFreeCycle.disarm()
             transcriber.stop()
@@ -1160,6 +1164,7 @@ final class SaysoAppModel: ObservableObject {
 
     private func handleTapDictationShortcut() {
         guard settings.hotKeyActivation.usesTapToggle else { return }
+        guard !stopControlLiveVoiceIfActive() else { return }
         if settings.mode != .dictation {
             if transcriber.canStop {
                 transcriber.stop()
@@ -1173,6 +1178,7 @@ final class SaysoAppModel: ObservableObject {
 
     private func startHoldDictation() {
         guard settings.hotKeyActivation.usesPressAndHold,
+              !isControlLiveVoiceActive,
               !transcriber.canStop,
               !isStartingDictation else { return }
         if settings.mode != .dictation {
@@ -1182,8 +1188,8 @@ final class SaysoAppModel: ObservableObject {
     }
 
     private func stopHoldDictation() {
-        guard settings.hotKeyActivation.usesPressAndHold,
-              transcriber.canStop || isStartingDictation else { return }
+        guard settings.hotKeyActivation.usesPressAndHold else { return }
+        guard isControlLiveVoiceActive || transcriber.canStop || isStartingDictation else { return }
         startOrStopDictation()
     }
 
@@ -2914,19 +2920,28 @@ final class SaysoAppModel: ObservableObject {
         save()
     }
 
-    func startControlLiveVoice() {
-        guard canStartControlLiveVoice else { return }
+    func startControlLiveVoice(microphoneConsent: Bool) {
+        guard microphoneConsent, canStartControlLiveVoice else { return }
         guard let target = try? controlTarget(), !target.isTerminated, target.launchDate != nil else {
             controlStatus = "Choose a target app before starting Live voice."
             return
         }
         let keyName = CloudProviderCatalog.openAI.keychainServiceIdentifier
-        guard let key = secrets.secret(named: keyName),
-              let realtime = try? OpenAIControlRealtimeSession(apiKey: key, microphoneConsent: true) else {
+        guard let key = secrets.secret(named: keyName) else {
             controlStatus = "Save an OpenAI API key in Settings to use Live voice."
             return
         }
-        guard let id = controlLiveVoice.begin(enabled: settings.controlLiveVoicePreviewEnabled) else { return }
+        guard let id = controlLiveVoice.begin(
+            enabled: settings.controlLiveVoicePreviewEnabled, microphoneConsent: microphoneConsent
+        ) else { return }
+        let realtime: OpenAIControlRealtimeSession
+        do {
+            realtime = try OpenAIControlRealtimeSession(apiKey: key, microphoneConsent: microphoneConsent)
+        } catch {
+            discardControlLiveVoice()
+            controlStatus = error.localizedDescription
+            return
+        }
         controlLiveVoiceTarget = target
         controlLiveVoiceSession = realtime
         realtime.start(
@@ -2953,7 +2968,11 @@ final class SaysoAppModel: ObservableObject {
             defer { self.controlLiveVoiceStartTask = nil }
             guard self.controlLiveVoice.isCurrent(id) else { return }
             let started = await self.transcriber.startRealtimeControlAudio(
-                preferredAudioInputUID: input, onAudio: sendAudio
+                preferredAudioInputUID: input, onAudio: sendAudio,
+                onStop: { [weak self] in
+                    guard let self, self.controlLiveVoice.isCurrent(id) else { return }
+                    self.discardControlLiveVoice()
+                }
             )
             guard self.controlLiveVoice.isCurrent(id) else { return }
             if started {
@@ -2971,14 +2990,18 @@ final class SaysoAppModel: ObservableObject {
     }
 
     func discardControlLiveVoice(cancelTask: Bool = true) {
-        guard controlLiveVoice.phase != .idle else { return }
-        let ownsControlRun = controlLiveVoice.phase == .running
-        controlLiveVoice.cancel()
+        guard let ownsControlRun = controlLiveVoice.cancel() else { return }
         controlLiveVoiceTarget = nil
         controlLiveVoiceSession?.stop()
         controlLiveVoiceSession = nil
         if transcriber.canStop { transcriber.stop() }
         if cancelTask, ownsControlRun { cancelControl() }
+    }
+
+    private func stopControlLiveVoiceIfActive() -> Bool {
+        guard isControlLiveVoiceActive else { return false }
+        discardControlLiveVoice()
+        return true
     }
 
     func submitControlLiveVoice() {
@@ -3175,7 +3198,7 @@ final class SaysoAppModel: ObservableObject {
         saysoListeningObserver = transcriber.$phase.sink { [saysoListening] in saysoListening.set($0 == .listening) }
         dictationStopSubscription = moduleEvents.subscribe(DictationStopRequested.self) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self, self.transcriber.canStop || self.isStartingDictation else { return }
+                guard let self, self.isControlLiveVoiceActive || self.transcriber.canStop || self.isStartingDictation else { return }
                 self.startOrStopDictation()
             }
         }
@@ -5077,7 +5100,7 @@ private struct ControlWorkspace: View {
                             canStart: model.canStartControlLiveVoice,
                             preview: model.controlLiveVoice,
                             targetName: model.controlLiveVoiceTargetName,
-                            start: { model.startControlLiveVoice() },
+                            start: { model.startControlLiveVoice(microphoneConsent: $0) },
                             decline: { model.declineControlLiveVoice() },
                             stop: { model.discardControlLiveVoice() },
                             submit: { model.submitControlLiveVoice() }
@@ -5228,11 +5251,12 @@ private struct ControlWorkspace: View {
 
 private struct ControlLiveVoiceOptions: View {
     @Binding var enabled: Bool
+    @State private var confirmMicrophoneSharing = false
     let controlEnabled: Bool
     let canStart: Bool
     let preview: ControlLiveVoicePreview
     let targetName: String?
-    let start: () -> Void
+    let start: (Bool) -> Void
     let decline: () -> Void
     let stop: () -> Void
     let submit: () -> Void
@@ -5242,7 +5266,7 @@ private struct ControlLiveVoiceOptions: View {
             Toggle("Live voice preview", isOn: $enabled)
                 .disabled(!controlEnabled && !enabled)
             if enabled {
-                Text("Starting shares microphone audio with OpenAI using your API key. Running a reviewed task may send its text and accessibility context to your selected Control planner.")
+                Text("Live shares microphone audio with OpenAI using your API key. Running a reviewed task may send its text and accessibility context to your selected Control planner.")
                     .font(.caption)
                     .foregroundStyle(SaysoPalette.muted)
                 if let targetName {
@@ -5260,7 +5284,7 @@ private struct ControlLiveVoiceOptions: View {
                 HStack {
                     switch preview.phase {
                     case .idle:
-                        Button("Share microphone with OpenAI", systemImage: "mic", action: start)
+                        Button("Start Live", systemImage: "mic") { confirmMicrophoneSharing = true }
                             .buttonStyle(.borderedProminent)
                             .tint(SaysoPalette.cobalt)
                             .disabled(!canStart)
@@ -5286,9 +5310,18 @@ private struct ControlLiveVoiceOptions: View {
                             .buttonStyle(.bordered)
                     }
                 }
+                Text("Stopping Live, leaving this panel, or reaching five minutes cancels its active Control task.")
+                    .font(.caption)
+                    .foregroundStyle(SaysoPalette.muted)
             }
         }
         .padding(.top, 6)
+        .confirmationDialog("Share microphone audio with OpenAI?", isPresented: $confirmMicrophoneSharing) {
+            Button("Share microphone and start Live") { start(true) }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Microphone audio is shared for this session only. A task runs after you review and submit it.")
+        }
     }
 }
 

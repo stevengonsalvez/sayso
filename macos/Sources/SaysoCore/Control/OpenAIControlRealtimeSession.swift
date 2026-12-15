@@ -64,13 +64,29 @@ private final class OpenAIControlRealtimeSocket: ControlRealtimeSocket {
 
 private enum RealtimeError: Error { case invalidEvent, queueFull }
 
+/// Tags admitted audio so a queued frame cannot survive a pause between turns.
+private final class RealtimeAudioGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var epoch: UInt64 = 0
+    private var open = false
+
+    var activeEpoch: UInt64? { lock.withLock { open ? epoch : nil } }
+
+    func setOpen(_ enabled: Bool) {
+        lock.withLock {
+            if enabled, !open { epoch += 1 }
+            open = enabled
+        }
+    }
+}
+
 /// One authenticated voice session. The only tool proposes a task for human review.
 /// https://developers.openai.com/api/docs/guides/realtime-conversations
 @MainActor
 public final class OpenAIControlRealtimeSession {
     public static let sampleRate = 24_000
     public static let maximumDuration: Duration = .seconds(300)
-    private enum Outbound: Sendable { case audio(Data), message(String) }
+    private enum Outbound: Sendable { case audio(Data, epoch: UInt64), message(String) }
     private enum Response: Equatable { case task, feedback }
     private struct Event: Decodable {
         struct Turn: Decodable {
@@ -92,10 +108,12 @@ public final class OpenAIControlRealtimeSession {
         }
         let type: String
         let response: Turn?
+        let item_id: String?
     }
 
     private let socket: any ControlRealtimeSocket
     private let outgoing = AsyncStream<Outbound>.makeStream(bufferingPolicy: .bufferingOldest(32))
+    private let audioGate = RealtimeAudioGate()
     private var reader: Task<Void, Never>?
     private var writer: Task<Void, Never>?
     private var timeout: Task<Void, Never>?
@@ -103,6 +121,8 @@ public final class OpenAIControlRealtimeSession {
     private var ready = false
     private var response: Response?
     private var activeResponseID: String?
+    private var lastInputID: String?
+    private var clearingAudio = false
     private var pendingCall: String?
     private var handledCalls = Set<String>()
     private var onReady: (() -> Void)?
@@ -130,13 +150,14 @@ public final class OpenAIControlRealtimeSession {
         self.onFeedback = onFeedback
         self.onEnd = onEnd
         socket.open()
-        writer = Task { [weak self, outgoing, socket] in
+        writer = Task { [weak self, outgoing, socket, audioGate] in
             do {
                 try await socket.send(Self.configuration())
                 for await event in outgoing.stream {
                     guard !Task.isCancelled, self?.isOpen == true else { return }
                     switch event {
-                    case let .audio(bytes):
+                    case let .audio(bytes, epoch):
+                        guard audioGate.activeEpoch == epoch else { continue }
                         try await socket.send(Self.encode([
                             "type": "input_audio_buffer.append", "audio": bytes.base64EncodedString(),
                         ]))
@@ -168,9 +189,10 @@ public final class OpenAIControlRealtimeSession {
 
     public var audioSink: @Sendable (Data) -> Void {
         let continuation = outgoing.continuation
+        let gate = audioGate
         return { [weak self] bytes in
-            guard !bytes.isEmpty, bytes.count <= 16_384 else { return }
-            if case .dropped = continuation.yield(.audio(bytes)) {
+            guard !bytes.isEmpty, bytes.count <= 16_384, let epoch = gate.activeEpoch else { return }
+            if case .dropped = continuation.yield(.audio(bytes, epoch: epoch)) {
                 continuation.finish()
                 Task { @MainActor [weak self] in self?.fail("Live voice audio could not keep up.") }
             }
@@ -196,6 +218,7 @@ public final class OpenAIControlRealtimeSession {
         guard isOpen else { return }
         isOpen = false
         ready = false
+        audioGate.setOpen(false)
         pendingCall = nil
         onReady = nil
         onProposal = nil
@@ -216,10 +239,24 @@ public final class OpenAIControlRealtimeSession {
         case "session.updated":
             guard !ready else { return }
             ready = true
+            audioGate.setOpen(true)
             onReady?()
         case "input_audio_buffer.committed":
-            guard ready, response == nil, pendingCall == nil else { return }
+            guard ready, let inputID = event.item_id, !inputID.isEmpty, inputID.utf8.count <= 128 else {
+                throw RealtimeError.invalidEvent
+            }
+            guard inputID != lastInputID else { return }
+            guard audioGate.activeEpoch != nil, response == nil, pendingCall == nil else {
+                try enqueue(["type": "conversation.item.delete", "item_id": inputID])
+                return
+            }
+            lastInputID = inputID
+            audioGate.setOpen(false)
             try requestResponse(.task)
+        case "input_audio_buffer.cleared":
+            guard clearingAudio else { return }
+            clearingAudio = false
+            audioGate.setOpen(true)
         case "response.created":
             guard response != nil, activeResponseID == nil, let turn = event.response else { return }
             activeResponseID = turn.id
@@ -227,13 +264,17 @@ public final class OpenAIControlRealtimeSession {
             guard let turn = event.response, let kind = response, turn.id == activeResponseID else { return }
             response = nil
             activeResponseID = nil
-            guard turn.status == "completed" else { return }
+            guard turn.status == "completed" else {
+                try clearBeforeListening()
+                return
+            }
             guard let output = turn.output else { throw RealtimeError.invalidEvent }
             let calls = output.filter { $0.type == "function_call" }
             if calls.isEmpty {
                 let text = output.compactMap(\.content).flatMap { $0 }
                     .filter { $0.type == "output_text" }.compactMap(\.text).joined(separator: "\n")
                 if !text.isEmpty { onFeedback?(String(text.prefix(500))) }
+                try clearBeforeListening()
             } else {
                 guard kind == .task, calls.count == 1, let item = calls.first else { throw RealtimeError.invalidEvent }
                 try propose(item)
@@ -264,6 +305,11 @@ public final class OpenAIControlRealtimeSession {
             "type": "response.create",
             "response": ["output_modalities": ["text"], "tool_choice": kind == .task ? "auto" : "none"],
         ])
+    }
+
+    private func clearBeforeListening() throws {
+        clearingAudio = true
+        try enqueue(["type": "input_audio_buffer.clear"])
     }
 
     private func enqueue(_ event: [String: Any]) throws {

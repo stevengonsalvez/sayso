@@ -225,6 +225,7 @@ public final class LiveTranscriber: NSObject, ObservableObject {
     private var retainsCloudAudio = false
     private var usesCloudTranscription = false
     private var usesRealtimeControl = false
+    private var onRealtimeControlStop: (() -> Void)?
     private var cloudPreviewTask: SFSpeechRecognitionTask?
     private var cloudStreamingClient: StreamingTranscriptionClient?
     private var activeExecutionMode: TranscriptionExecutionMode = .streaming
@@ -477,11 +478,16 @@ public final class LiveTranscriber: NSObject, ObservableObject {
     /// Sends PCM from the existing microphone and device-lease path without creating a recording.
     public func startRealtimeControlAudio(
         preferredAudioInputUID: AudioInputDeviceUID?,
-        onAudio: @escaping @Sendable (Data) -> Void
+        onAudio: @escaping @Sendable (Data) -> Void,
+        onStop: @escaping () -> Void
     ) async -> Bool {
         guard canStart, let attempt = startGate.begin() else { return false }
         isStarting = true
-        defer { finishStartAttempt(attempt) }
+        onRealtimeControlStop = onStop
+        defer {
+            finishStartAttempt(attempt)
+            if !usesRealtimeControl { onRealtimeControlStop = nil }
+        }
         error = nil
         partialText = ""
         phase = .requestingPermission
@@ -518,6 +524,9 @@ public final class LiveTranscriber: NSObject, ObservableObject {
     }
 
     public func stop() {
+        let realtimeStopped = onRealtimeControlStop
+        onRealtimeControlStop = nil
+        defer { realtimeStopped?() }
         audioLevel = 0
         cancelHandsFreeTimers()
         if startGate.isPending {

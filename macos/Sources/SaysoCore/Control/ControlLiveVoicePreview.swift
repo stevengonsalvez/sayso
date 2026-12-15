@@ -14,8 +14,8 @@ public struct ControlLiveVoicePreview: Equatable, Sendable {
 
     public init() {}
 
-    public mutating func begin(enabled: Bool) -> UUID? {
-        guard enabled, phase == .idle else { return nil }
+    public mutating func begin(enabled: Bool, microphoneConsent: Bool) -> UUID? {
+        guard enabled, microphoneConsent, phase == .idle else { return nil }
         let id = UUID()
         session = id
         phase = .starting
@@ -46,7 +46,13 @@ public struct ControlLiveVoicePreview: Equatable, Sendable {
         return clearTurn()
     }
 
-    public mutating func cancel() { self = .init() }
+    @discardableResult
+    public mutating func cancel() -> Bool? {
+        guard phase != .idle else { return nil }
+        let ownsControlRun = phase == .running
+        self = .init()
+        return ownsControlRun
+    }
 
     public mutating func submit() -> ControlRealtimeProposal? {
         guard phase == .review else { return nil }

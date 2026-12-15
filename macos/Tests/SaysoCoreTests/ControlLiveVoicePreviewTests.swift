@@ -16,10 +16,11 @@ struct ControlLiveVoicePreviewTests {
 
     @Test func aRealtimeProposalRequiresOneExplicitSubmit() throws {
         var preview = ControlLiveVoicePreview()
-        #expect(preview.begin(enabled: false) == nil)
-        let session = preview.begin(enabled: true)
+        #expect(preview.begin(enabled: false, microphoneConsent: true) == nil)
+        #expect(preview.begin(enabled: true, microphoneConsent: false) == nil)
+        let session = preview.begin(enabled: true, microphoneConsent: true)
         let id = try #require(session)
-        #expect(preview.begin(enabled: true) == nil)
+        #expect(preview.begin(enabled: true, microphoneConsent: true) == nil)
         preview.started(id)
         preview.feedback("Waiting for a task", session: id)
         #expect(preview.submit() == nil)
@@ -39,12 +40,12 @@ struct ControlLiveVoicePreviewTests {
 
     @Test func stoppingInvalidatesEveryCallbackAndAnUnapprovedProposal() throws {
         var preview = ControlLiveVoicePreview()
-        let firstSession = preview.begin(enabled: true)
+        let firstSession = preview.begin(enabled: true, microphoneConsent: true)
         let first = try #require(firstSession)
         preview.started(first)
         preview.offer(.init(id: "old", goal: "scroll down"), session: first)
         preview.cancel()
-        let secondSession = preview.begin(enabled: true)
+        let secondSession = preview.begin(enabled: true, microphoneConsent: true)
         let second = try #require(secondSession)
         preview.started(first)
         preview.feedback("open System Settings", session: first)

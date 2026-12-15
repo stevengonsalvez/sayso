@@ -16,7 +16,7 @@ struct ControlRealtimeSessionTests {
         let socket = FixtureRealtimeSocket()
         let realtime = OpenAIControlRealtimeSession(socket: socket)
         var preview = ControlLiveVoicePreview()
-        let session = preview.begin(enabled: true)
+        let session = preview.begin(enabled: true, microphoneConsent: true)
         let id = try #require(session)
         var submitted: [String] = []
         var failure: String?
@@ -34,12 +34,17 @@ struct ControlRealtimeSessionTests {
         realtime.audioSink(Data([0, 1, 2, 3]))
         try await waitUntil { socket.count("input_audio_buffer.append") == 1 }
 
-        socket.speech()
+        socket.speech("item_one")
         try await waitUntil { socket.count("response.create") == 1 }
         socket.created("one")
         socket.event(#"{"type":"response.function_call_arguments.delta","delta":"scroll"}"#)
         socket.done("one", call: "a", goal: "scroll down")
         try await waitUntil { preview.phase == .review }
+        realtime.audioSink(Data([4, 5]))
+        socket.speech("item_while_reviewing")
+        try await waitUntil { socket.lastDeletion == "item_while_reviewing" }
+        #expect(socket.count("input_audio_buffer.append") == 1)
+        #expect(socket.count("response.create") == 1)
         #expect(submitted.isEmpty)
         let approved = preview.submit()
         let first = try #require(approved)
@@ -54,10 +59,14 @@ struct ControlRealtimeSessionTests {
         #expect(socket.lastResponse?["tool_choice"] as? String == "none")
         socket.created("feedback")
         socket.textDone("feedback", text: "Task finished")
-        try await waitUntil { preview.text == "Task finished" }
+        try await waitUntil { socket.count("input_audio_buffer.clear") == 1 }
+        #expect(preview.text == "Task finished")
+        realtime.audioSink(Data([6, 7]))
+        socket.event(#"{"type":"input_audio_buffer.cleared"}"#)
 
-        socket.speech()
+        socket.speech("item_two")
         try await waitUntil { socket.count("response.create") == 3 }
+        #expect(socket.count("input_audio_buffer.append") == 1)
         socket.created("two")
         socket.done("two", call: "b", goal: "next tab")
         try await waitUntil { preview.phase == .review }
@@ -76,26 +85,33 @@ struct ControlRealtimeSessionTests {
     @Test func stopRejectsLateToolsAndDropsSubsequentAudio() async throws {
         let socket = FixtureRealtimeSocket()
         let realtime = OpenAIControlRealtimeSession(socket: socket)
-        var ready = false
+        var preview = ControlLiveVoicePreview()
+        let session = preview.begin(enabled: true, microphoneConsent: true)
+        let id = try #require(session)
         var proposals: [ControlRealtimeProposal] = []
+        let microphoneStopped = {
+            if preview.cancel() != nil { realtime.stop() }
+        }
         realtime.start(
-            onReady: { ready = true },
+            onReady: { preview.started(id) },
             onProposal: { proposals.append($0) },
             onFeedback: { _ in },
             onEnd: { _ in }
         )
         try await waitUntil { socket.count("session.update") == 1 }
         socket.event(#"{"type":"session.updated"}"#)
-        try await waitUntil { ready }
-        socket.speech()
+        try await waitUntil { preview.phase == .listening }
+        socket.speech("item_late")
         try await waitUntil { socket.count("response.create") == 1 }
         socket.created("late")
-        realtime.stop()
+        microphoneStopped()
+        microphoneStopped()
         socket.done("late", call: "late", goal: "scroll down")
         realtime.audioSink(Data([0, 1]))
         realtime.complete(.init(id: "late", goal: "scroll down"), result: .completed)
         await Task.yield()
         #expect(socket.closes == 1)
+        #expect(preview.phase == .idle)
         #expect(proposals.isEmpty)
         #expect(socket.count("input_audio_buffer.append") == 0)
         #expect(socket.count("conversation.item.create") == 0)
@@ -144,6 +160,9 @@ private final class FixtureRealtimeSocket: ControlRealtimeSocket {
     var lastResponse: [String: Any]? {
         outbound.last { $0["type"] as? String == "response.create" }?["response"] as? [String: Any]
     }
+    var lastDeletion: String? {
+        outbound.last { $0["type"] as? String == "conversation.item.delete" }?["item_id"] as? String
+    }
 
     func event(_ frame: String) {
         if let receiver {
@@ -153,7 +172,9 @@ private final class FixtureRealtimeSocket: ControlRealtimeSocket {
             frames.append(frame)
         }
     }
-    func speech() { event(#"{"type":"input_audio_buffer.committed"}"#) }
+    func speech(_ id: String) {
+        event(#"{"type":"input_audio_buffer.committed","item_id":"\#(id)"}"#)
+    }
     func created(_ id: String) {
         event(#"{"type":"response.created","response":{"id":"\#(id)","status":"in_progress","output":[]}}"#)
     }
