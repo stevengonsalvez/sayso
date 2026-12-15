@@ -12,6 +12,54 @@ struct ControlRealtimeSessionTests {
     }
 
     @MainActor
+    @Test func handshakeEndsWithoutSessionUpdate() async throws {
+        let socket = FixtureRealtimeSocket()
+        let realtime = OpenAIControlRealtimeSession(socket: socket, handshakeLimit: .milliseconds(20))
+        var ready = false
+        var failure: String?
+        realtime.start(onReady: { ready = true }, onProposal: { _ in }, onFeedback: { _ in }, onEnd: { failure = $0 })
+        defer { realtime.stop() }
+
+        try await waitUntil { failure != nil }
+        #expect(failure == "Live voice could not connect in time.")
+        #expect(!ready)
+        #expect(socket.closes == 1)
+        #expect(socket.count("input_audio_buffer.append") == 0)
+    }
+
+    @MainActor
+    @Test func repeatedToolCallEndsSessionWithoutASecondProposal() async throws {
+        let socket = FixtureRealtimeSocket()
+        let realtime = OpenAIControlRealtimeSession(socket: socket)
+        var proposals: [ControlRealtimeProposal] = []
+        var failure: String?
+        realtime.start(onReady: {}, onProposal: { proposals.append($0) }, onFeedback: { _ in }, onEnd: { failure = $0 })
+        defer { realtime.stop() }
+        try await waitUntil { socket.count("session.update") == 1 }
+        socket.event(#"{"type":"session.updated"}"#)
+        socket.speech("first")
+        try await waitUntil { socket.count("response.create") == 1 }
+        socket.created("first")
+        socket.done("first", call: "duplicate", goal: "scroll down")
+        try await waitUntil { proposals.count == 1 }
+        realtime.complete(try #require(proposals.first), result: .declined)
+        try await waitUntil { socket.count("response.create") == 2 }
+        socket.created("feedback")
+        socket.textDone("feedback", text: "Task declined")
+        try await waitUntil { socket.count("input_audio_buffer.clear") == 1 }
+        socket.event(#"{"type":"input_audio_buffer.cleared"}"#)
+        socket.speech("second")
+        try await waitUntil { socket.count("response.create") == 3 }
+        socket.created("second")
+        socket.done("second", call: "duplicate", goal: "next tab")
+
+        try await waitUntil { failure != nil }
+        #expect(socket.closes == 1)
+        #expect(proposals.map(\.goal) == ["scroll down"])
+        #expect(socket.count("conversation.item.create") == 1)
+    }
+
+    @MainActor
     @Test func twoTurnsUseOneSocketAndOnlyReviewedTasksReachControl() async throws {
         let socket = FixtureRealtimeSocket()
         let realtime = OpenAIControlRealtimeSession(socket: socket)

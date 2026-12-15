@@ -903,7 +903,10 @@ final class SaysoAppModel: ObservableObject {
     }
 
     private func handleControlHotKeyDown() {
-        guard !stopControlLiveVoiceIfActive() else { return }
+        if stopControlLiveVoiceIfActive() {
+            controlKeyDownTime = nil
+            return
+        }
         controlKeyDownTime = Date()
         if transcriber.canStop {
             if settings.mode == .control {
@@ -924,7 +927,7 @@ final class SaysoAppModel: ObservableObject {
     private func handleControlHotKeyUp() {
         guard let downTime = controlKeyDownTime else { return }
         controlKeyDownTime = nil
-        guard !stopControlLiveVoiceIfActive() else { return }
+        guard !isControlLiveVoiceActive else { return }
         let duration = Date().timeIntervalSince(downTime)
         if duration >= settings.hotKeyHoldThresholdSeconds {
             if transcriber.canStop, settings.mode == .control {
@@ -1188,8 +1191,8 @@ final class SaysoAppModel: ObservableObject {
     }
 
     private func stopHoldDictation() {
-        guard settings.hotKeyActivation.usesPressAndHold else { return }
-        guard isControlLiveVoiceActive || transcriber.canStop || isStartingDictation else { return }
+        guard settings.hotKeyActivation.usesPressAndHold, !isControlLiveVoiceActive else { return }
+        guard transcriber.canStop || isStartingDictation else { return }
         startOrStopDictation()
     }
 
@@ -5308,6 +5311,7 @@ private struct ControlLiveVoiceOptions: View {
                     if preview.phase != .idle {
                         Button("Stop Live", role: .cancel, action: stop)
                             .buttonStyle(.bordered)
+                            .help("You can also press the Control shortcut to stop Live voice.")
                     }
                 }
                 Text("Stopping Live, leaving this panel, or reaching five minutes cancels its active Control task.")

@@ -37,7 +37,7 @@ private final class OpenAIControlRealtimeSocket: ControlRealtimeSocket {
             throw SaysoError.unavailable("Configure an OpenAI API key for Live voice.")
         }
         let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = 30
+        configuration.timeoutIntervalForRequest = OpenAIControlRealtimeSession.maximumDurationSeconds
         session = URLSession(configuration: configuration, delegate: RealtimeNoRedirects(), delegateQueue: nil)
         var request = URLRequest(url: url)
         request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
@@ -85,7 +85,8 @@ private final class RealtimeAudioGate: @unchecked Sendable {
 @MainActor
 public final class OpenAIControlRealtimeSession {
     public static let sampleRate = 24_000
-    public static let maximumDuration: Duration = .seconds(300)
+    fileprivate static let maximumDurationSeconds: TimeInterval = 300
+    public static let maximumDuration: Duration = .seconds(maximumDurationSeconds)
     private enum Outbound: Sendable { case audio(Data, epoch: UInt64), message(String) }
     private enum Response: Equatable { case task, feedback }
     private struct Event: Decodable {
@@ -112,10 +113,12 @@ public final class OpenAIControlRealtimeSession {
     }
 
     private let socket: any ControlRealtimeSocket
+    private let handshakeLimit: Duration
     private let outgoing = AsyncStream<Outbound>.makeStream(bufferingPolicy: .bufferingOldest(32))
     private let audioGate = RealtimeAudioGate()
     private var reader: Task<Void, Never>?
     private var writer: Task<Void, Never>?
+    private var handshakeTimeout: Task<Void, Never>?
     private var timeout: Task<Void, Never>?
     private var isOpen = false
     private var ready = false
@@ -135,7 +138,10 @@ public final class OpenAIControlRealtimeSession {
         try self.init(socket: OpenAIControlRealtimeSocket(apiKey: apiKey))
     }
 
-    init(socket: any ControlRealtimeSocket) { self.socket = socket }
+    init(socket: any ControlRealtimeSocket, handshakeLimit: Duration = .seconds(30)) {
+        self.socket = socket
+        self.handshakeLimit = handshakeLimit
+    }
 
     public func start(
         onReady: @escaping () -> Void,
@@ -179,6 +185,11 @@ public final class OpenAIControlRealtimeSession {
             } catch {
                 self?.fail("Live voice connection closed or returned an invalid event.")
             }
+        }
+        handshakeTimeout = Task { [weak self, handshakeLimit] in
+            try? await Task.sleep(for: handshakeLimit)
+            guard !Task.isCancelled, let self, !self.ready else { return }
+            self.fail("Live voice could not connect in time.")
         }
         timeout = Task { [weak self] in
             try? await Task.sleep(for: Self.maximumDuration)
@@ -227,6 +238,7 @@ public final class OpenAIControlRealtimeSession {
         outgoing.continuation.finish()
         writer?.cancel()
         reader?.cancel()
+        handshakeTimeout?.cancel()
         timeout?.cancel()
         socket.close()
     }
@@ -239,6 +251,7 @@ public final class OpenAIControlRealtimeSession {
         case "session.updated":
             guard !ready else { return }
             ready = true
+            handshakeTimeout?.cancel()
             audioGate.setOpen(true)
             onReady?()
         case "input_audio_buffer.committed":
@@ -292,8 +305,7 @@ public final class OpenAIControlRealtimeSession {
         let goal = rawGoal.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !goal.isEmpty, goal.utf8.count <= 512, !goal.contains("://"),
               !goal.utf8.contains(where: { $0 < 32 || $0 == 127 }) else { throw RealtimeError.invalidEvent }
-        guard !handledCalls.contains(id) else { return }
-        guard handledCalls.count < 40 else { throw RealtimeError.invalidEvent }
+        guard !handledCalls.contains(id), handledCalls.count < 40 else { throw RealtimeError.invalidEvent }
         handledCalls.insert(id)
         pendingCall = id
         onProposal?(.init(id: id, goal: goal))
