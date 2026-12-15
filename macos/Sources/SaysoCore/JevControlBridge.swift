@@ -367,6 +367,9 @@ public enum JevControlBridge {
         installedApplications: [InstalledDesktopApplication]? = nil
     ) throws -> ControlPlanStep {
         let candidate = try decision.selectedCandidate(from: candidates)
+        guard let confidence = decision.answers["action"]?.confidence else {
+            throw JevDecisionError.invalidResponse
+        }
         let parts = candidate.id.split(separator: ":", maxSplits: 1).map(String.init)
         guard parts.count == 2 else {
             throw JevDecisionError.invalidResponse
@@ -379,7 +382,7 @@ public enum JevControlBridge {
             let element = snapshot.elements.first(where: { $0.id == targetId })
             return ControlPlanStep(
                 action: .press(elementID: targetId, expectedFingerprint: snapshot.fingerprint),
-                confidence: decision.answers["action"]?.confidence ?? 0.85,
+                confidence: confidence,
                 reason: "Jev: Click \(candidate.label)",
                 planningSource: .jev,
                 candidateTitle: element?.title ?? candidate.label
@@ -388,7 +391,7 @@ public enum JevControlBridge {
             let element = snapshot.elements.first(where: { $0.id == targetId })
             return ControlPlanStep(
                 action: .focus(elementID: targetId, expectedFingerprint: snapshot.fingerprint),
-                confidence: decision.answers["action"]?.confidence ?? 0.85,
+                confidence: confidence,
                 reason: "Jev: Focus \(candidate.label)",
                 planningSource: .jev,
                 candidateTitle: element?.title ?? candidate.label
@@ -397,7 +400,7 @@ public enum JevControlBridge {
             let element = snapshot.elements.first(where: { $0.id == targetId })
             return ControlPlanStep(
                 action: .select(elementID: targetId, expectedFingerprint: snapshot.fingerprint),
-                confidence: decision.answers["action"]?.confidence ?? 0.85,
+                confidence: confidence,
                 reason: "Jev: Select \(candidate.label)",
                 planningSource: .jev,
                 candidateTitle: element?.title ?? candidate.label
@@ -414,7 +417,7 @@ public enum JevControlBridge {
             }
             return ControlPlanStep(
                 action: .key(key, expectedFingerprint: snapshot.fingerprint),
-                confidence: decision.answers["action"]?.confidence ?? 0.9,
+                confidence: confidence,
                 reason: "Jev: Press \(key.rawValue)",
                 planningSource: .jev
             )
@@ -422,7 +425,7 @@ public enum JevControlBridge {
             let lines = targetId == "up" ? 6 : -6
             return ControlPlanStep(
                 action: .scroll(lines: lines, expectedFingerprint: snapshot.fingerprint),
-                confidence: decision.answers["action"]?.confidence ?? 0.9,
+                confidence: confidence,
                 reason: "Jev: Scroll \(targetId)",
                 planningSource: .jev
             )
@@ -430,14 +433,14 @@ public enum JevControlBridge {
             if let app = installedApplications?.first(where: { $0.bundleIdentifier == targetId }) {
                 return ControlPlanStep(
                     action: .activateApplication(bundleIdentifier: targetId, applicationURL: app.applicationURL),
-                    confidence: decision.answers["action"]?.confidence ?? 0.9,
+                    confidence: confidence,
                     reason: "Jev: Open \(app.name)",
                     planningSource: .jev
                 )
             } else {
                 return ControlPlanStep(
                     action: .activate(bundleIdentifier: targetId),
-                    confidence: decision.answers["action"]?.confidence ?? 0.85,
+                    confidence: confidence,
                     reason: "Jev: Open \(targetId)",
                     planningSource: .jev
                 )

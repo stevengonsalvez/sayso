@@ -144,8 +144,11 @@ public final class AXCandidateCapture: @unchecked Sendable {
         ).first(where: { $0.candidate.id == candidateID }), target.candidate.state.isTargetable else {
             throw SaysoError.staleTarget
         }
-        guard AXUIElementPerformAction(target.element, kAXPressAction as CFString) == .success else {
-            throw SaysoError.invalidAction("Visible control rejected click")
+        try ControlAXMessaging.write(
+            settingTimeout: ControlAXMessaging.applyTimeout(to: target.element),
+            rejection: "Visible control rejected click"
+        ) {
+            AXUIElementPerformAction(target.element, kAXPressAction as CFString)
         }
     }
 
@@ -163,8 +166,11 @@ public final class AXCandidateCapture: @unchecked Sendable {
         ).first(where: { $0.candidate.id == candidateID }), target.candidate.state.isSelectable else {
             throw SaysoError.staleTarget
         }
-        guard AXUIElementSetAttributeValue(target.element, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success else {
-            throw SaysoError.invalidAction("Visible field rejected focus")
+        try ControlAXMessaging.write(
+            settingTimeout: ControlAXMessaging.applyTimeout(to: target.element),
+            rejection: "Visible field rejected focus"
+        ) {
+            AXUIElementSetAttributeValue(target.element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
         }
     }
 
@@ -185,9 +191,12 @@ public final class AXCandidateCapture: @unchecked Sendable {
         guard !boolAttribute(kAXSelectedAttribute as CFString, from: target.element, defaultValue: false) else {
             return false
         }
-        guard AXUIElementSetAttributeValue(target.element, kAXSelectedAttribute as CFString, kCFBooleanTrue) == .success,
-              boolAttribute(kAXSelectedAttribute as CFString, from: target.element, defaultValue: false) else {
-            throw SaysoError.invalidAction("Visible row rejected selection")
+        try ControlAXMessaging.write(
+            settingTimeout: ControlAXMessaging.applyTimeout(to: target.element),
+            rejection: "Visible row rejected selection",
+            verify: { boolAttribute(kAXSelectedAttribute as CFString, from: target.element, defaultValue: false) }
+        ) {
+            AXUIElementSetAttributeValue(target.element, kAXSelectedAttribute as CFString, kCFBooleanTrue)
         }
         return true
     }
@@ -405,13 +414,15 @@ public final class AXCandidateCapture: @unchecked Sendable {
 
     private func supportsAction(_ action: String, on element: AXUIElement) -> Bool {
         var names: CFArray?
-        guard AXUIElementCopyActionNames(element, &names) == .success else { return false }
+        guard ControlAXMessaging.applyTimeout(to: element),
+              AXUIElementCopyActionNames(element, &names) == .success else { return false }
         return (names as? [String] ?? []).contains(action)
     }
 
     private func attributeIsSettable(_ attribute: CFString, on element: AXUIElement) -> Bool {
         var settable = DarwinBoolean(false)
-        return AXUIElementIsAttributeSettable(element, attribute, &settable) == .success && settable.boolValue
+        return ControlAXMessaging.applyTimeout(to: element)
+            && AXUIElementIsAttributeSettable(element, attribute, &settable) == .success && settable.boolValue
     }
 
     private func boolAttribute(_ attribute: CFString, from element: AXUIElement, defaultValue: Bool) -> Bool {
@@ -424,7 +435,8 @@ public final class AXCandidateCapture: @unchecked Sendable {
 
     private func copyAttribute(_ attribute: CFString, from element: AXUIElement) -> CFTypeRef? {
         var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, attribute, &value) == .success else { return nil }
+        guard ControlAXMessaging.applyTimeout(to: element),
+              AXUIElementCopyAttributeValue(element, attribute, &value) == .success else { return nil }
         return value
     }
 
@@ -441,8 +453,10 @@ public final class AXCandidateCapture: @unchecked Sendable {
 
     private func hitDecision(target: AXUIElement, in root: AXUIElement, at point: CGPoint) throws -> PointerRowHitDecision {
         var element: AXUIElement?
-        guard AXUIElementCopyElementAtPosition(root, Float(point.x), Float(point.y), &element) == .success,
-              let deepest = element else {
+        let hit = try ControlAXMessaging.withTimeout(using: root) {
+            AXUIElementCopyElementAtPosition(root, Float(point.x), Float(point.y), &element)
+        }
+        guard hit == .success, let deepest = element else {
             throw SaysoError.invalidAction("Visible row no longer accepts clicks")
         }
         guard !CFEqual(deepest, target) else { return .pointer }
