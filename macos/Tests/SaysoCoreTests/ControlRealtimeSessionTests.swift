@@ -1,0 +1,166 @@
+import Foundation
+import Testing
+@testable import SaysoCore
+
+@Suite
+struct ControlRealtimeSessionTests {
+    @MainActor
+    @Test func noSocketIsCreatedWithoutMicrophoneConsent() {
+        #expect(throws: SaysoError.self) {
+            try OpenAIControlRealtimeSession(apiKey: "fixture-key", microphoneConsent: false)
+        }
+    }
+
+    @MainActor
+    @Test func twoTurnsUseOneSocketAndOnlyReviewedTasksReachControl() async throws {
+        let socket = FixtureRealtimeSocket()
+        let realtime = OpenAIControlRealtimeSession(socket: socket)
+        var preview = ControlLiveVoicePreview()
+        let session = preview.begin(enabled: true)
+        let id = try #require(session)
+        var submitted: [String] = []
+        var failure: String?
+        realtime.start(
+            onReady: { preview.started(id) },
+            onProposal: { preview.offer($0, session: id) },
+            onFeedback: { preview.feedback($0, session: id) },
+            onEnd: { failure = $0 }
+        )
+        defer { realtime.stop() }
+
+        try await waitUntil { socket.count("session.update") == 1 }
+        socket.event(#"{"type":"session.updated"}"#)
+        try await waitUntil { preview.phase == .listening }
+        realtime.audioSink(Data([0, 1, 2, 3]))
+        try await waitUntil { socket.count("input_audio_buffer.append") == 1 }
+
+        socket.speech()
+        try await waitUntil { socket.count("response.create") == 1 }
+        socket.created("one")
+        socket.event(#"{"type":"response.function_call_arguments.delta","delta":"scroll"}"#)
+        socket.done("one", call: "a", goal: "scroll down")
+        try await waitUntil { preview.phase == .review }
+        #expect(submitted.isEmpty)
+        let approved = preview.submit()
+        let first = try #require(approved)
+        submitted.append(first.goal)
+        #expect(preview.submit() == nil)
+        #expect(socket.count("conversation.item.create") == 0)
+        let completed = preview.settled()
+        realtime.complete(try #require(completed), result: .completed)
+        try await waitUntil { socket.count("response.create") == 2 }
+        #expect(socket.lastToolOutput?["call_id"] as? String == "a")
+        #expect(socket.lastToolOutput?["output"] as? String == #"{"result":"completed"}"#)
+        #expect(socket.lastResponse?["tool_choice"] as? String == "none")
+        socket.created("feedback")
+        socket.textDone("feedback", text: "Task finished")
+        try await waitUntil { preview.text == "Task finished" }
+
+        socket.speech()
+        try await waitUntil { socket.count("response.create") == 3 }
+        socket.created("two")
+        socket.done("two", call: "b", goal: "next tab")
+        try await waitUntil { preview.phase == .review }
+        let declined = preview.decline()
+        let second = try #require(declined)
+        realtime.complete(second, result: .declined)
+        try await waitUntil { socket.count("response.create") == 4 }
+        #expect(socket.lastToolOutput?["call_id"] as? String == "b")
+        #expect(socket.lastToolOutput?["output"] as? String == #"{"result":"declined"}"#)
+        #expect(submitted == ["scroll down"])
+        #expect(socket.opens == 1)
+        #expect(failure == nil)
+    }
+
+    @MainActor
+    @Test func stopRejectsLateToolsAndDropsSubsequentAudio() async throws {
+        let socket = FixtureRealtimeSocket()
+        let realtime = OpenAIControlRealtimeSession(socket: socket)
+        var ready = false
+        var proposals: [ControlRealtimeProposal] = []
+        realtime.start(
+            onReady: { ready = true },
+            onProposal: { proposals.append($0) },
+            onFeedback: { _ in },
+            onEnd: { _ in }
+        )
+        try await waitUntil { socket.count("session.update") == 1 }
+        socket.event(#"{"type":"session.updated"}"#)
+        try await waitUntil { ready }
+        socket.speech()
+        try await waitUntil { socket.count("response.create") == 1 }
+        socket.created("late")
+        realtime.stop()
+        socket.done("late", call: "late", goal: "scroll down")
+        realtime.audioSink(Data([0, 1]))
+        realtime.complete(.init(id: "late", goal: "scroll down"), result: .completed)
+        await Task.yield()
+        #expect(socket.closes == 1)
+        #expect(proposals.isEmpty)
+        #expect(socket.count("input_audio_buffer.append") == 0)
+        #expect(socket.count("conversation.item.create") == 0)
+    }
+
+    @MainActor
+    private func waitUntil(_ matches: () -> Bool) async throws {
+        for _ in 0 ..< 250 {
+            if matches() { return }
+            try await Task.sleep(for: .milliseconds(4))
+        }
+        throw CocoaError(.coderValueNotFound)
+    }
+}
+
+@MainActor
+private final class FixtureRealtimeSocket: ControlRealtimeSocket {
+    private var frames: [String] = []
+    private var receiver: CheckedContinuation<String, Error>?
+    private var outbound: [[String: Any]] = []
+    private(set) var opens = 0
+    private(set) var closes = 0
+
+    func open() { opens += 1 }
+    func close() {
+        closes += 1
+        receiver?.resume(throwing: CancellationError())
+        receiver = nil
+    }
+
+    func send(_ message: String) async throws {
+        let object = try #require(JSONSerialization.jsonObject(with: Data(message.utf8)) as? [String: Any])
+        outbound.append(object)
+    }
+
+    func receive() async throws -> String {
+        if !frames.isEmpty { return frames.removeFirst() }
+        if closes > 0 { throw CancellationError() }
+        return try await withCheckedThrowingContinuation { receiver = $0 }
+    }
+
+    func count(_ type: String) -> Int { outbound.filter { $0["type"] as? String == type }.count }
+    var lastToolOutput: [String: Any]? {
+        outbound.last { $0["type"] as? String == "conversation.item.create" }?["item"] as? [String: Any]
+    }
+    var lastResponse: [String: Any]? {
+        outbound.last { $0["type"] as? String == "response.create" }?["response"] as? [String: Any]
+    }
+
+    func event(_ frame: String) {
+        if let receiver {
+            self.receiver = nil
+            receiver.resume(returning: frame)
+        } else {
+            frames.append(frame)
+        }
+    }
+    func speech() { event(#"{"type":"input_audio_buffer.committed"}"#) }
+    func created(_ id: String) {
+        event(#"{"type":"response.created","response":{"id":"\#(id)","status":"in_progress","output":[]}}"#)
+    }
+    func done(_ id: String, call: String, goal: String) {
+        event(#"{"type":"response.done","response":{"id":"\#(id)","status":"completed","output":[{"type":"function_call","status":"completed","name":"task","call_id":"\#(call)","arguments":"{\"goal\":\"\#(goal)\"}"}]}}"#)
+    }
+    func textDone(_ id: String, text: String) {
+        event(#"{"type":"response.done","response":{"id":"\#(id)","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"\#(text)"}]}]}}"#)
+    }
+}

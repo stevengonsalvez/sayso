@@ -196,6 +196,7 @@ final class SaysoAppModel: ObservableObject {
     @Published var slmStates: [String: LocalSlmState] = [:]
     @Published var slmDownloadProgress: [String: Double] = [:]
     @Published public var livePreviewText: String = ""
+    @Published private(set) var controlLiveVoice = ControlLiveVoicePreview()
 
     let permissions = PermissionCenter()
     let transcriber: LiveTranscriber
@@ -367,6 +368,9 @@ final class SaysoAppModel: ObservableObject {
     private var controlPreparationTask: Task<Void, Never>?
     private var controlPreparationID: UUID?
     private var controlTryNowArmed = false
+    @Published private var controlLiveVoiceStartTask: Task<Void, Never>?
+    private var controlLiveVoiceTarget: NSRunningApplication?
+    private var controlLiveVoiceSession: OpenAIControlRealtimeSession?
     private var controlReadinessTask: Task<Void, Never>?
     private var controlReadinessID: UUID?
     private var historyAudioTask: Task<Void, Never>?
@@ -429,7 +433,10 @@ final class SaysoAppModel: ObservableObject {
             forName: NSApplication.willTerminateNotification, object: nil, queue: .main
         ) { [weak self] _ in
             // The system also drops the assertion when the process exits; this releases it on a clean quit first.
-            MainActor.assumeIsolated { self?.stopCaffeineForQuit() }
+            MainActor.assumeIsolated {
+                self?.discardControlLiveVoice()
+                self?.stopCaffeineForQuit()
+            }
         }
         // World clocks only read the clock and need no permission; with an empty list they arm nothing.
         modules.enable(worldClocks.descriptor.id)
@@ -950,7 +957,8 @@ final class SaysoAppModel: ObservableObject {
     }
 
     func startControlTryNow() {
-        guard transcriber.canStart, !isStartingDictation, controlReadinessTask == nil else { return }
+        guard !isControlLiveVoiceActive, transcriber.canStart, !isStartingDictation,
+              controlReadinessTask == nil else { return }
         switch ControlTryNowPolicy.readinessIssue(
             mode: settings.mode,
             desktopControlEnabled: settings.desktopControlEnabled,
@@ -1190,7 +1198,7 @@ final class SaysoAppModel: ObservableObject {
             transcriber.stop()
             return
         }
-        guard !isStartingDictation, transcriber.canStart else {
+        guard !isStartingDictation, !isControlLiveVoiceActive, transcriber.canStart else {
             notice = "Finish current dictation before voice edit."
             return
         }
@@ -1276,7 +1284,7 @@ final class SaysoAppModel: ObservableObject {
     }
 
     private func reserveDictationStart(onboardingTest: Bool = false) -> DictationStartReservation {
-        guard !isStartingDictation, transcriber.canStart else {
+        guard !isStartingDictation, !isControlLiveVoiceActive, transcriber.canStart else {
             let message = isStartingDictation || transcriber.isStarting ? "Dictation is already starting." : "Finishing current dictation."
             return .rejected(.alreadyRecording, message)
         }
@@ -1982,6 +1990,7 @@ final class SaysoAppModel: ObservableObject {
             return
         }
         if mode != .control {
+            discardControlLiveVoice()
             controlReadinessTask?.cancel()
             controlReadinessTask = nil
             controlReadinessID = nil
@@ -2470,6 +2479,7 @@ final class SaysoAppModel: ObservableObject {
         if enabled {
             startAutomation()
         } else {
+            discardControlLiveVoice(cancelTask: false)
             automation.stop()
             clearPendingControlStep()
             controlPreparationTask?.cancel()
@@ -2885,6 +2895,119 @@ final class SaysoAppModel: ObservableObject {
         return true
     }
 
+    var canStartControlLiveVoice: Bool {
+        settings.controlLiveVoicePreviewEnabled && settings.desktopControlEnabled && settings.mode == .control
+            && !isControlLiveVoiceActive && transcriber.canStart
+            && !isStartingDictation && activeRecordingSession == nil && !handsFreeCycle.isArmed && !historyGate.blocksDictation
+            && controlRun == nil && controlPreparationTask == nil && controlReadinessTask == nil
+    }
+
+    var isControlLiveVoiceActive: Bool {
+        controlLiveVoiceStartTask != nil || controlLiveVoice.phase != .idle
+    }
+
+    var controlLiveVoiceTargetName: String? { controlLiveVoiceTarget?.localizedName }
+
+    func setControlLiveVoicePreview(_ enabled: Bool) {
+        settings.controlLiveVoicePreviewEnabled = enabled
+        if !enabled { discardControlLiveVoice() }
+        save()
+    }
+
+    func startControlLiveVoice() {
+        guard canStartControlLiveVoice else { return }
+        guard let target = try? controlTarget(), !target.isTerminated, target.launchDate != nil else {
+            controlStatus = "Choose a target app before starting Live voice."
+            return
+        }
+        let keyName = CloudProviderCatalog.openAI.keychainServiceIdentifier
+        guard let key = secrets.secret(named: keyName),
+              let realtime = try? OpenAIControlRealtimeSession(apiKey: key, microphoneConsent: true) else {
+            controlStatus = "Save an OpenAI API key in Settings to use Live voice."
+            return
+        }
+        guard let id = controlLiveVoice.begin(enabled: settings.controlLiveVoicePreviewEnabled) else { return }
+        controlLiveVoiceTarget = target
+        controlLiveVoiceSession = realtime
+        realtime.start(
+            onReady: { [weak self, weak realtime] in
+                guard let realtime else { return }
+                self?.startControlLiveAudio(id: id, realtime: realtime)
+            },
+            onProposal: { [weak self] task in self?.controlLiveVoice.offer(task, session: id) },
+            onFeedback: { [weak self] text in self?.controlLiveVoice.feedback(text, session: id) },
+            onEnd: { [weak self] message in
+                guard let self, self.controlLiveVoice.isCurrent(id) else { return }
+                self.discardControlLiveVoice()
+                self.controlStatus = message
+            }
+        )
+    }
+
+    private func startControlLiveAudio(id: UUID, realtime: OpenAIControlRealtimeSession) {
+        guard controlLiveVoice.isCurrent(id), controlLiveVoiceStartTask == nil else { return }
+        let input = settings.preferredAudioInputUID
+        let sendAudio = realtime.audioSink
+        controlLiveVoiceStartTask = Task { [weak self] in
+            guard let self else { return }
+            defer { self.controlLiveVoiceStartTask = nil }
+            guard self.controlLiveVoice.isCurrent(id) else { return }
+            let started = await self.transcriber.startRealtimeControlAudio(
+                preferredAudioInputUID: input, onAudio: sendAudio
+            )
+            guard self.controlLiveVoice.isCurrent(id) else { return }
+            if started {
+                self.controlLiveVoice.started(id)
+            } else {
+                self.discardControlLiveVoice()
+                self.controlStatus = self.transcriber.error?.localizedDescription ?? "Live voice could not start."
+            }
+        }
+    }
+
+    func declineControlLiveVoice() {
+        guard let proposal = controlLiveVoice.decline() else { return }
+        controlLiveVoiceSession?.complete(proposal, result: .declined)
+    }
+
+    func discardControlLiveVoice(cancelTask: Bool = true) {
+        guard controlLiveVoice.phase != .idle else { return }
+        let ownsControlRun = controlLiveVoice.phase == .running
+        controlLiveVoice.cancel()
+        controlLiveVoiceTarget = nil
+        controlLiveVoiceSession?.stop()
+        controlLiveVoiceSession = nil
+        if transcriber.canStop { transcriber.stop() }
+        if cancelTask, ownsControlRun { cancelControl() }
+    }
+
+    func submitControlLiveVoice() {
+        guard settings.controlLiveVoicePreviewEnabled, settings.mode == .control, desktopControlEnabled(),
+              controlLiveVoice.phase == .review, controlLiveVoiceStartTask == nil,
+              controlRun == nil, controlPreparationTask == nil else { return }
+        guard let current = try? controlTarget(), matchesControlLiveVoiceTarget(current) else {
+            discardControlLiveVoice()
+            controlStatus = "Live voice target changed. Start a new preview."
+            return
+        }
+        guard let proposal = controlLiveVoice.submit() else { return }
+        beginControlCommand(proposal.goal, isTryNow: false, fromLiveVoice: true)
+        if controlPreparationTask == nil, controlRun == nil {
+            finishControlLiveVoiceTurn(.failed)
+        }
+    }
+
+    private func finishControlLiveVoiceTurn(_ result: ControlRealtimeTaskResult) {
+        guard let proposal = controlLiveVoice.settled() else { return }
+        controlLiveVoiceSession?.complete(proposal, result: result)
+    }
+
+    private func matchesControlLiveVoiceTarget(_ app: NSRunningApplication) -> Bool {
+        guard let target = controlLiveVoiceTarget, let launchedAt = target.launchDate,
+              !target.isTerminated, !app.isTerminated else { return false }
+        return target.processIdentifier == app.processIdentifier && launchedAt == app.launchDate
+    }
+
     func relaunchApp() {
         let bundleURL = Bundle.main.bundleURL
         let process = Process()
@@ -2903,7 +3026,7 @@ final class SaysoAppModel: ObservableObject {
     }
 
     func captureDesktop() {
-        guard desktopControlEnabled() else { return }
+        guard !isControlLiveVoiceActive, desktopControlEnabled() else { return }
         if !AXIsProcessTrusted() {
             promptAccessibilityPermission()
             controlStatus = "Accessibility permission needed. If enabled in System Settings, relaunch Sayso Notch to activate."
@@ -2918,7 +3041,7 @@ final class SaysoAppModel: ObservableObject {
     }
 
     func runSafeDemoControl() {
-        guard desktopControlEnabled() else { return }
+        guard !isControlLiveVoiceActive, desktopControlEnabled() else { return }
         captureDesktop()
         guard let snapshot = currentSnapshot else { return }
         Task {
@@ -2932,7 +3055,25 @@ final class SaysoAppModel: ObservableObject {
     }
 
     func runControl(_ command: String, isTryNow: Bool = false) {
+        beginControlCommand(command, isTryNow: isTryNow, fromLiveVoice: false)
+    }
+
+    private func answerControlClarification(_ choice: String) {
+        guard controlLiveVoice.phase == .running else {
+            runControl(choice)
+            return
+        }
+        guard let pending = controlRun?.clarification,
+              ControlClarification.isAnswer(choice, to: pending.choices, askedAt: pending.askedAt) else { return }
+        beginControlCommand(choice, isTryNow: false, fromLiveVoice: true)
+    }
+
+    private func beginControlCommand(_ command: String, isTryNow: Bool, fromLiveVoice: Bool) {
         guard desktopControlEnabled() else { return }
+        guard !isControlLiveVoiceActive || (fromLiveVoice && controlLiveVoice.phase == .running) else {
+            controlStatus = "Review or discard Live voice before running another command."
+            return
+        }
         guard !isTryNow || ControlTryNowPolicy.acceptsTranscript(command) else {
             controlStatus = "Try now expected Open Calculator."
             return
@@ -3054,12 +3195,13 @@ final class SaysoAppModel: ObservableObject {
                 MainActor.assumeIsolated { self?.cancelControl() }
             },
             moduleEvents.subscribe(ControlClarificationChosen.self) { [weak self] chosen in
-                MainActor.assumeIsolated { self?.runControl(chosen.choice) }
+                MainActor.assumeIsolated { self?.answerControlClarification(chosen.choice) }
             },
         ]
     }
 
     func cancelControl() {
+        discardControlLiveVoice(cancelTask: false)
         clearPendingControlStep()
         pendingControlFinishes = false
         if controlPreparationTask != nil {
@@ -3337,6 +3479,11 @@ final class SaysoAppModel: ObservableObject {
     private func endControl(_ outcome: ControlRunFinished.Outcome, message: String) {
         pendingControlStep = nil
         controlCoordinator.end(outcome, message: message)
+        switch outcome {
+        case .completed: finishControlLiveVoiceTurn(.completed)
+        case .failed: finishControlLiveVoiceTurn(.failed)
+        case .cancelled: finishControlLiveVoiceTurn(.cancelled)
+        }
     }
 
     private func finishControlRun() {
@@ -3358,6 +3505,7 @@ final class SaysoAppModel: ObservableObject {
         if let bundleIdentifier = step.action.validatedNextTargetBundleIdentifier,
            target.bundleIdentifier != bundleIdentifier { return }
         run.target = target
+        if controlLiveVoice.phase == .running { controlLiveVoiceTarget = target }
     }
 
     private func requestControlCancellation(_ run: ControlCommandRun, status: String) {
@@ -3394,7 +3542,13 @@ final class SaysoAppModel: ObservableObject {
             guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
                   app.bundleIdentifier != ownBundleIdentifier else { return }
             Task { @MainActor [weak self] in
-                self?.lastExternalApplication = app
+                guard let self else { return }
+                if self.controlLiveVoice.phase != .running,
+                   self.controlLiveVoiceTarget != nil, !self.matchesControlLiveVoiceTarget(app) {
+                    self.discardControlLiveVoice()
+                    self.controlStatus = "Live voice target changed. Start a new preview."
+                }
+                self.lastExternalApplication = app
             }
         }
     }
@@ -4880,7 +5034,7 @@ private struct ControlWorkspace: View {
                             .buttonStyle(.bordered)
                             .tint(SaysoPalette.amber)
                         }
-                        .disabled(!model.settings.desktopControlEnabled)
+                        .disabled(!model.settings.desktopControlEnabled || model.isControlLiveVoiceActive)
 
                         HStack(spacing: 10) {
                             TextField("e.g. click Settings, scroll down, open Safari...", text: $command)
@@ -4892,6 +5046,7 @@ private struct ControlWorkspace: View {
                                     RoundedRectangle(cornerRadius: 8)
                                         .strokeBorder(LinearGradient(colors: [Color.black.opacity(0.8), Color.white.opacity(0.06)], startPoint: .top, endPoint: .bottom), lineWidth: 1)
                                 )
+                                .disabled(model.isControlLiveVoiceActive)
 
                             Button {
                                 model.runControl(command)
@@ -4900,6 +5055,7 @@ private struct ControlWorkspace: View {
                             }
                             .buttonStyle(.borderedProminent)
                             .tint(SaysoPalette.cobalt)
+                            .disabled(model.isControlLiveVoiceActive)
 
                             Button("Cancel", role: .cancel) { model.cancelControl() }
                                 .buttonStyle(.bordered)
@@ -4911,6 +5067,21 @@ private struct ControlWorkspace: View {
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(SaysoPalette.muted)
                         }
+
+                        ControlLiveVoiceOptions(
+                            enabled: Binding(
+                                get: { model.settings.controlLiveVoicePreviewEnabled },
+                                set: { model.setControlLiveVoicePreview($0) }
+                            ),
+                            controlEnabled: model.settings.desktopControlEnabled,
+                            canStart: model.canStartControlLiveVoice,
+                            preview: model.controlLiveVoice,
+                            targetName: model.controlLiveVoiceTargetName,
+                            start: { model.startControlLiveVoice() },
+                            decline: { model.declineControlLiveVoice() },
+                            stop: { model.discardControlLiveVoice() },
+                            submit: { model.submitControlLiveVoice() }
+                        )
                     }
                 }
 
@@ -5046,11 +5217,78 @@ private struct ControlWorkspace: View {
         }
         .background(SaysoPalette.brandNavyDark)
         .navigationTitle("Desktop Control")
+        .onDisappear { model.discardControlLiveVoice() }
     }
 
     private var statusTint: Color {
         if model.currentSnapshot?.isProtected == true { return SaysoPalette.crimson }
         return model.currentSnapshot == nil ? SaysoPalette.amber : SaysoPalette.cobalt
+    }
+}
+
+private struct ControlLiveVoiceOptions: View {
+    @Binding var enabled: Bool
+    let controlEnabled: Bool
+    let canStart: Bool
+    let preview: ControlLiveVoicePreview
+    let targetName: String?
+    let start: () -> Void
+    let decline: () -> Void
+    let stop: () -> Void
+    let submit: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Toggle("Live voice preview", isOn: $enabled)
+                .disabled(!controlEnabled && !enabled)
+            if enabled {
+                Text("Starting shares microphone audio with OpenAI using your API key. Running a reviewed task may send its text and accessibility context to your selected Control planner.")
+                    .font(.caption)
+                    .foregroundStyle(SaysoPalette.muted)
+                if let targetName {
+                    Label(targetName, systemImage: "scope")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(SaysoPalette.muted)
+                }
+                if !preview.text.isEmpty {
+                    Text(preview.text)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .lineLimit(4)
+                        .padding(10)
+                        .background(SaysoPalette.brandNavyWell, in: RoundedRectangle(cornerRadius: 8))
+                }
+                HStack {
+                    switch preview.phase {
+                    case .idle:
+                        Button("Share microphone with OpenAI", systemImage: "mic", action: start)
+                            .buttonStyle(.borderedProminent)
+                            .tint(SaysoPalette.cobalt)
+                            .disabled(!canStart)
+                    case .starting:
+                        Text("Connecting Live voice…")
+                            .foregroundStyle(SaysoPalette.muted)
+                    case .listening:
+                        Label("Listening", systemImage: "waveform")
+                            .foregroundStyle(SaysoPalette.muted)
+                    case .review:
+                        Button("Run task", systemImage: "arrow.up.right", action: submit)
+                            .buttonStyle(.borderedProminent)
+                            .tint(SaysoPalette.cobalt)
+                            .disabled(!controlEnabled)
+                        Button("Decline", action: decline)
+                            .buttonStyle(.bordered)
+                    case .running:
+                        Label("Task is in Control", systemImage: "scope")
+                            .foregroundStyle(SaysoPalette.muted)
+                    }
+                    if preview.phase != .idle {
+                        Button("Stop Live", role: .cancel, action: stop)
+                            .buttonStyle(.bordered)
+                    }
+                }
+            }
+        }
+        .padding(.top, 6)
     }
 }
 
@@ -9730,7 +9968,8 @@ extension SaysoAppModel {
                 result: .init(model: settings.route.displayName, sessionActive: false)
             )
         case .stopDictation:
-            guard transcriber.canStop || isStartingDictation || handsFreeCycle.isArmed else {
+            guard !isControlLiveVoiceActive,
+                  transcriber.canStop || isStartingDictation || handsFreeCycle.isArmed else {
                 return .failure(id: request.id, command: request.command, error: .init(code: .notRecording, message: "Sayso is not listening."))
             }
             startOrStopDictation()
