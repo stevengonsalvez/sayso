@@ -94,6 +94,8 @@ public protocol ControlPlannerLineProvider: Sendable {
 
 /// Command-line planner inspired by Freefall 0.2.0 (MIT), https://github.com/walidboulanouar/freefall.
 /// The caller selects the typed Jev path or uses these lines to replan against a fresh snapshot and run ControlPolicy.
+/// Each request has a 2,048-token output cap, including reasoning tokens on OpenAI. A provider-reported
+/// output limit throws ControlModelPlannerError.outputTokenLimit.
 public struct ControlModelPlanner: ControlPlannerLineProvider {
     private let model: ControlPlannerModel
     private let apiKey: String?

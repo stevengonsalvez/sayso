@@ -55,27 +55,33 @@ struct ControlModelPlannerTests {
             #expect(request.value(forHTTPHeaderField: "x-api-key") == "fixture-key")
             #expect(request.value(forHTTPHeaderField: "anthropic-version") == "2023-06-01")
             #expect(json["system"] as? String == "fixture system")
+            #expect(json["max_tokens"] as? Int == 2048)
         case .openai:
             #expect(url.absoluteString == "https://api.openai.com/v1/chat/completions")
             #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer fixture-key")
+            #expect(json["max_completion_tokens"] as? Int == 2048)
         case .openrouter:
             #expect(url.absoluteString == "https://openrouter.ai/api/v1/chat/completions")
             #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer fixture-key")
             #expect((json["provider"] as? [String: Bool])?["allow_fallbacks"] == false)
+            #expect(json["max_tokens"] as? Int == 2048)
         case .gemini:
             #expect(url.absoluteString ==
                 "https://generativelanguage.googleapis.com/v1beta/models/fixture:streamGenerateContent?alt=sse")
             #expect(request.value(forHTTPHeaderField: "x-goog-api-key") == "fixture-key")
             #expect(json["contents"] != nil)
+            #expect((json["generationConfig"] as? [String: Int])?["maxOutputTokens"] == 2048)
             #expect(model.apiKeyServiceIdentifier == CloudProviderCatalog.google.keychainServiceIdentifier)
         case .ollama:
             #expect(url.absoluteString == "http://127.0.0.1:11434/api/chat")
             #expect(request.value(forHTTPHeaderField: "Accept") == "application/x-ndjson")
             #expect(request.value(forHTTPHeaderField: "Authorization") == nil)
             #expect(json["model"] as? String == "fixture:small")
+            #expect((json["options"] as? [String: Int])?["num_predict"] == 2048)
         case .lmstudio:
             #expect(url.absoluteString == "http://127.0.0.1:1234/v1/chat/completions")
             #expect(model.apiKeyServiceIdentifier == nil)
+            #expect(json["max_tokens"] as? Int == 2048)
         }
         if model.vendor != .gemini {
             #expect(json["stream"] as? Bool == true)
@@ -125,7 +131,6 @@ struct ControlModelPlannerTests {
         ("fixture-wire-oversize", .streamLimit),
         ("fixture-truncated", .malformedStream),
         ("fixture-midstream-error", .malformedStream),
-        ("fixture-output-token-limit", .outputTokenLimit),
         ("fixture-redirect", .httpStatus(302)),
     ])
     func rejectsMalformedOrUntrustedOutput(input: String, error: ControlModelPlannerError) async throws {
@@ -133,6 +138,19 @@ struct ControlModelPlannerTests {
         await #expect(throws: error) {
             try await Self.collect(planner.lines(goal: input, snapshot: Self.snapshot, recentActions: []))
         }
+    }
+
+    @Test(arguments: ControlModelPlannerTests.selections)
+    func reportsOutputTokenLimitWithoutEmittingCommands(selection: String) async throws {
+        let planner = Self.planner(model: try .init(parsing: selection), key: "fixture-key")
+        var observed: [String] = []
+        await #expect(throws: ControlModelPlannerError.outputTokenLimit) {
+            for try await line in planner.lines(goal: "fixture-output-token-limit", snapshot: Self.snapshot,
+                                                recentActions: []) {
+                observed.append(line)
+            }
+        }
+        #expect(observed.isEmpty)
     }
 
     @Test(arguments: [
@@ -329,7 +347,7 @@ private final class FixturePlannerProtocol: URLProtocol, @unchecked Sendable {
             client?.urlProtocolDidFinishLoading(self)
             return
         case "fixture-output-token-limit":
-            try sendJSON(["choices": [["delta": [:], "finish_reason": "length"]]])
+            try sendEnd(url: url, exhausted: true)
             client?.urlProtocolDidFinishLoading(self)
             return
         case "fixture-valid-then-malformed", "fixture-valid-then-truncated", "fixture-observe-again":
@@ -371,16 +389,18 @@ private final class FixturePlannerProtocol: URLProtocol, @unchecked Sendable {
         }
     }
 
-    private func sendEnd(url: URL) throws {
+    private func sendEnd(url: URL, exhausted: Bool = false) throws {
         switch (url.host, url.port) {
         case ("api.anthropic.com", _):
-            try sendJSON(["type": "message_delta", "delta": ["stop_reason": "end_turn"]])
+            try sendJSON(["type": "message_delta", "delta": ["stop_reason": exhausted ? "max_tokens" : "end_turn"]])
             try sendJSON(["type": "message_stop"])
         case ("generativelanguage.googleapis.com", _):
-            try sendJSON(["candidates": [["finishReason": "STOP"]]])
+            try sendJSON(["candidates": [["finishReason": exhausted ? "MAX_TOKENS" : "STOP"]]])
         case (_, 11434):
-            try sendJSON(["message": ["content": ""], "done": true, "done_reason": "stop"], sse: false)
+            try sendJSON(["message": ["content": ""], "done": true, "done_reason": exhausted ? "length" : "stop"],
+                         sse: false)
         default:
+            try sendJSON(["choices": [["delta": [:], "finish_reason": exhausted ? "length" : "stop"]]])
             send(Data("data: [DONE]\r\n\r\n".utf8))
         }
     }

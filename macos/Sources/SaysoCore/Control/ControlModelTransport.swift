@@ -1,6 +1,8 @@
 import Foundation
 
 struct ControlModelTransport {
+    private static let outputTokenCap = 2048
+
     let vendor: ControlPlannerModel.Vendor
     private let model: String
     private let apiKey: String?
@@ -37,15 +39,15 @@ struct ControlModelTransport {
             headers["anthropic-version"] = "2023-06-01"
             body["system"] = system
             body["messages"] = [user]
-            body["max_tokens"] = 2048
+            body["max_tokens"] = Self.outputTokenCap
         case .openai:
             endpoint = "\(cloudBaseURL)/chat/completions"
             headers["Authorization"] = apiKey.map { "Bearer \($0)" }
-            body["max_completion_tokens"] = 2048
+            body["max_completion_tokens"] = Self.outputTokenCap
         case .openrouter:
             endpoint = "\(cloudBaseURL)/chat/completions"
             headers["Authorization"] = apiKey.map { "Bearer \($0)" }
-            body["max_tokens"] = 2048
+            body["max_tokens"] = Self.outputTokenCap
             body["provider"] = ["allow_fallbacks": false]
         case .gemini:
             endpoint = "\(cloudBaseURL)/models/\(model):streamGenerateContent?alt=sse"
@@ -53,14 +55,14 @@ struct ControlModelTransport {
             body = [
                 "systemInstruction": ["parts": [["text": system]]],
                 "contents": [["role": "user", "parts": [["text": prompt]]]],
-                "generationConfig": ["maxOutputTokens": 2048],
+                "generationConfig": ["maxOutputTokens": Self.outputTokenCap],
             ]
         case .ollama:
             endpoint = "http://127.0.0.1:11434/api/chat"
-            body["options"] = ["num_predict": 2048]
+            body["options"] = ["num_predict": Self.outputTokenCap]
         case .lmstudio:
             endpoint = "http://127.0.0.1:1234/v1/chat/completions"
-            body["max_tokens"] = 2048
+            body["max_tokens"] = Self.outputTokenCap
             if let apiKey, !apiKey.isEmpty, apiKey.utf8.allSatisfy({ (33 ... 126).contains($0) }) {
                 headers["Authorization"] = "Bearer \(apiKey)"
             }
@@ -197,8 +199,11 @@ struct ControlModelWire {
             case "ping", "message_start", "content_block_stop": return .init()
             case "message_delta":
                 guard let delta = object["delta"] as? Object,
-                      let reason = delta["stop_reason"] as? String,
-                      ["end_turn", "stop_sequence"].contains(reason) else {
+                      let reason = delta["stop_reason"] as? String else {
+                    throw ControlModelPlannerError.malformedStream
+                }
+                if reason == "max_tokens" { throw ControlModelPlannerError.outputTokenLimit }
+                guard ["end_turn", "stop_sequence"].contains(reason) else {
                     throw ControlModelPlannerError.malformedStream
                 }
                 return .init()
@@ -228,6 +233,7 @@ struct ControlModelWire {
             guard let candidates, candidates.count == 1,
                   let candidate = candidates.first else { throw ControlModelPlannerError.malformedStream }
             let reason = candidate["finishReason"] as? String
+            if reason == "MAX_TOKENS" { throw ControlModelPlannerError.outputTokenLimit }
             guard reason == nil || reason == "STOP" else { throw ControlModelPlannerError.malformedStream }
             let content = candidate["content"] as? Object
             let parts = content?["parts"] as? [Object] ?? []
@@ -239,9 +245,13 @@ struct ControlModelWire {
         case .ollama:
             guard let done = object["done"] as? Bool, let message = object["message"] as? Object,
                   message["tool_calls"] == nil,
-                  let content = message["content"] as? String,
-                  !done || object["done_reason"] as? String == "stop" else {
+                  let content = message["content"] as? String else {
                 throw ControlModelPlannerError.malformedStream
+            }
+            if done {
+                let reason = object["done_reason"] as? String
+                if reason == "length" { throw ControlModelPlannerError.outputTokenLimit }
+                guard reason == "stop" else { throw ControlModelPlannerError.malformedStream }
             }
             return .init(text: content, finished: done)
         }
