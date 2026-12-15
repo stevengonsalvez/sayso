@@ -25,6 +25,7 @@ public final class ControlRunEngine {
     private var cycle: JevControlRunState
     private let installedApplications: [InstalledDesktopApplication]
     private let isTryNow: Bool
+    private let mode: ControlExecutionMode
     private let calculatorTask: CalculatorControlTask?
     private let session: ControlSession
     private let plan: Planner
@@ -33,6 +34,7 @@ public final class ControlRunEngine {
     private let pause: (Duration) async throws -> Void
     private let onStatus: (String) -> Void
     private let onPlanned: (String) -> Void
+    private let onGuideHint: (String) throws -> Void
     private var started = false
     private var running = false
     private var terminal: Outcome?
@@ -49,17 +51,20 @@ public final class ControlRunEngine {
         cycle: JevControlRunState,
         installedApplications: [InstalledDesktopApplication] = [],
         isTryNow: Bool = false,
+        mode: ControlExecutionMode = .dryRun,
         limits: ControlSessionLimits = .init(),
         plan: @escaping Planner,
         capture: @escaping Capture,
         execute: @escaping Execute,
         pause: @escaping (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
         onStatus: @escaping (String) -> Void = { _ in },
-        onPlanned: @escaping (String) -> Void = { _ in }
+        onPlanned: @escaping (String) -> Void = { _ in },
+        onGuideHint: @escaping (String) throws -> Void = { _ in }
     ) throws {
         self.cycle = cycle
         self.installedApplications = installedApplications
         self.isTryNow = isTryNow
+        self.mode = mode
         calculatorTask = try Self.validatedCalculatorTask(for: cycle, limits: limits)
         session = ControlSession(limits: limits)
         self.plan = plan
@@ -68,6 +73,7 @@ public final class ControlRunEngine {
         self.pause = pause
         self.onStatus = onStatus
         self.onPlanned = onPlanned
+        self.onGuideHint = onGuideHint
     }
 
     public static func validatedCalculatorTask(
@@ -133,6 +139,7 @@ public final class ControlRunEngine {
                     isApproved = true
                 } else {
                     var (snapshot, bundleIdentifier) = try capture()
+                    if mode == .guide, snapshot.isProtected { throw SaysoError.protectedTarget }
                     if let task = calculatorTask, bundleIdentifier == ControlTryNowPolicy.calculatorBundleIdentifier {
                         if nextCalculatorCommandIndex >= task.commands.count {
                             guard task.resultIsVisible(in: snapshot.observations) else {
@@ -188,7 +195,10 @@ public final class ControlRunEngine {
                         try checkCancellation()
                         switch result.plan {
                         case .done:
-                            return await complete("Control completed")
+                            switch mode {
+                            case .dryRun, .guide: return await complete("No further action suggested.")
+                            case .background, .drive: return await complete("Control completed")
+                            }
                         case .blocked:
                             throw SaysoError.invalidAction("Jev could not find a safe next action.")
                         case .wait:
@@ -226,7 +236,7 @@ public final class ControlRunEngine {
                         if isTryNow, !ControlTryNowPolicy.canApprove(step) {
                             throw SaysoError.invalidAction("Try now refused an unexpected Jev action.")
                         }
-                        if ControlPolicy.requiresConfirmation(step) {
+                        if mode.allowsDispatch(for: step.action), ControlPolicy.requiresConfirmation(step) {
                             if !isTryNow {
                                 review = (step, finishes)
                                 return .review(step)
@@ -236,6 +246,17 @@ public final class ControlRunEngine {
                     }
                 }
                 try checkCancellation()
+                if !mode.allowsDispatch(for: step.action) {
+                    switch mode {
+                    case .dryRun:
+                        return await complete("Dry-run: \(step.reason)")
+                    case .guide:
+                        try onGuideHint(step.reason)
+                        return await complete("Guide: \(step.reason)")
+                    case .background, .drive:
+                        throw SaysoError.invalidAction("Action unavailable in \(mode.title) mode.")
+                    }
+                }
                 // Charge skipped duplicate requests to both budgets so a looping planner cannot run indefinitely.
                 if lastOpen == step.action {
                     cycle.record(action: step.reason, result: "Skipped duplicate open", screenChanged: false)

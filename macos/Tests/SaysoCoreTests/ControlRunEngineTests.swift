@@ -261,7 +261,7 @@ private final class Desktop {
 
     func engine(goal: String, isTryNow: Bool = false) throws -> ControlRunEngine {
         try .init(
-            cycle: .init(goal: goal), isTryNow: isTryNow,
+            cycle: .init(goal: goal), isTryNow: isTryNow, mode: .drive,
             plan: { request in
                 self.requests.append(request)
                 return try await self.decide(request)

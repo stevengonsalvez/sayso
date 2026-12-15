@@ -1328,17 +1328,24 @@ public final class AXDesktopController: @unchecked Sendable {
     public func execute(
         _ step: ControlPlanStep,
         approved: Bool = false,
-        targetApplication: NSRunningApplication? = nil
+        targetApplication: NSRunningApplication? = nil,
+        mode: ControlExecutionMode
     ) async throws -> ControlAuditEntry {
+        guard mode.allowsDispatch(for: step.action) else {
+            throw SaysoError.invalidAction("Action unavailable in \(mode.title) mode.")
+        }
         guard step.confidence >= ControlPolicy.minimumConfidence else {
             throw SaysoError.invalidAction("Confidence below Sayso control threshold")
         }
         guard approved || !ControlPolicy.requiresConfirmation(step) else {
             throw SaysoError.invalidAction("Review required before this action can run")
         }
+        if mode == .background, targetApplication?.isTerminated != false {
+            throw SaysoError.staleTarget
+        }
         var before = try capture(application: targetApplication)
         guard !before.isProtected else { throw SaysoError.protectedTarget }
-        if ControlPolicy.requiresActiveTarget(for: step.action) {
+        if mode == .drive, ControlPolicy.requiresActiveTarget(for: step.action) {
             try await activateInteractionTarget(
                 processIdentifier: before.processIdentifier,
                 applicationName: before.applicationName
@@ -1346,6 +1353,7 @@ public final class AXDesktopController: @unchecked Sendable {
             before = try capture(application: targetApplication)
             guard !before.isProtected else { throw SaysoError.protectedTarget }
         }
+        try Task.checkCancellation()
         var targetProcessIdentifier: Int32?
         var openTargetBundleIdentifier: String?
         var openTargetWasFrontmost = false

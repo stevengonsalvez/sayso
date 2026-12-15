@@ -583,7 +583,7 @@ import Testing
     )
 
     await #expect(throws: SaysoError.invalidAction("Confidence below Sayso control threshold")) {
-        _ = try await AXDesktopController().execute(step, approved: true)
+        _ = try await AXDesktopController().execute(step, approved: true, mode: .drive)
     }
 }
 

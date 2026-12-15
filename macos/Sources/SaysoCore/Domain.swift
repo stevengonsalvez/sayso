@@ -296,6 +296,7 @@ public struct SaysoSettings: Codable, Equatable, Sendable {
     public var byokConsentGranted = false
     public var voiceEditCloudConsent = false
     public var desktopControlEnabled = false
+    public var controlExecutionMode: ControlExecutionMode = .dryRun
     /// Opt-in: the clipboard module polls the pasteboard while this is on.
     public var clipboardModuleEnabled = false
     /// Opt-in: the file shelf holds read access to files the user adds while this is on.
@@ -403,6 +404,7 @@ public struct SaysoSettings: Codable, Equatable, Sendable {
         case mode, overlayPresentation, language, route, transcriptionExecutionMode, translationEnabled, outputLanguage, speechLanguage, speechVoiceIdentifier, speechRate
         case autoInsert, livePartialInsertion, restoreClipboardAfterPaste, handsFree, handsFreeContinuous, handsFreeSilenceSeconds, handsFreeMaximumDurationSeconds, handsFreeMaximumSessionDurationSeconds, hotKeyActivation, hotKeyHoldThresholdSeconds, preferredAudioInputUID, saveSessionAudio, soundCues, onboardingCompleted
         case cloudConsentGranted, byokConsentGranted, voiceEditCloudConsent, desktopControlEnabled, clipboardModuleEnabled, fileShelfEnabled, nowPlayingEnabled, systemStatsEnabled, calculatorEnabled, colorPickerEnabled, fileToolsEnabled, privacyGuardEnabled, snippetsEnabled, batteryHealthEnabled
+        case controlExecutionMode
         case byokBaseURL, byokTranscriptionModel, byokTranslationModel, byokRewriteModel, cleanupEnabled, formatSpokenNumbers, cloudCleanupEnabled, byokCleanupBaseURL, byokCleanupModel
         case lexicon, legacyLexiconMigrated, autoCorrectionsEnabled, autoCorrectionsPromotionThreshold
         case dictationProfile, dictationProfileOverrides
@@ -467,6 +469,7 @@ public struct SaysoSettings: Codable, Equatable, Sendable {
         byokConsentGranted = decoded(Bool.self, .byokConsentGranted, fallback: cloudConsentGranted)
         voiceEditCloudConsent = decoded(Bool.self, .voiceEditCloudConsent, fallback: voiceEditCloudConsent)
         desktopControlEnabled = decoded(Bool.self, .desktopControlEnabled, fallback: desktopControlEnabled)
+        controlExecutionMode = decoded(ControlExecutionMode.self, .controlExecutionMode, fallback: .dryRun)
         clipboardModuleEnabled = decoded(Bool.self, .clipboardModuleEnabled, fallback: clipboardModuleEnabled)
         fileShelfEnabled = decoded(Bool.self, .fileShelfEnabled, fallback: fileShelfEnabled)
         nowPlayingEnabled = decoded(Bool.self, .nowPlayingEnabled, fallback: nowPlayingEnabled)

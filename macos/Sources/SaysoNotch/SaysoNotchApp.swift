@@ -338,6 +338,7 @@ final class SaysoAppModel: ObservableObject {
     }()
     private var transcriberChangeObserver: AnyCancellable?
     private var controlRun: ControlRunEngine?
+    private let controlGuide = ControlGuidePanel()
     private var controlExecutionTask: Task<Void, Never>?
     private var controlPreparationTask: Task<Void, Never>?
     private var controlPreparationID: UUID?
@@ -2446,6 +2447,7 @@ final class SaysoAppModel: ObservableObject {
             startAutomation()
         } else {
             automation.stop()
+            controlGuide.hide()
             clearPendingControlStep()
             controlPreparationTask?.cancel()
             controlPreparationTask = nil
@@ -2453,6 +2455,14 @@ final class SaysoAppModel: ObservableObject {
             endControl(.cancelled, message: "Desktop control disabled.")
             if let run = controlRun { requestControlCancellation(run, status: "Desktop control disabled.") }
         }
+        save()
+    }
+
+    func setControlExecutionMode(_ mode: ControlExecutionMode) {
+        guard mode != settings.controlExecutionMode else { return }
+        controlGuide.hide()
+        if controlRun != nil || controlPreparationTask != nil { cancelControl() }
+        settings.controlExecutionMode = mode
         save()
     }
 
@@ -2931,8 +2941,10 @@ final class SaysoAppModel: ObservableObject {
             controlStatus = "Control command already active."
             return
         }
+        controlGuide.hide()
         do {
             let target = try controlTarget()
+            let mode = settings.controlExecutionMode
             let cycle = try JevControlRunState(goal: command)
             _ = try ControlRunEngine.validatedCalculatorTask(for: cycle)
             let preparationID = UUID()
@@ -2956,7 +2968,7 @@ final class SaysoAppModel: ObservableObject {
                 guard self.controlRun == nil else { return }
                 do {
                     let run = try self.makeControlRun(
-                        cycle: cycle, target: target, applications: applications, isTryNow: isTryNow
+                        cycle: cycle, target: target, applications: applications, isTryNow: isTryNow, mode: mode
                     )
                     self.controlRun = run
                     self.executeControlRun(run)
@@ -3024,6 +3036,7 @@ final class SaysoAppModel: ObservableObject {
     }
 
     func cancelControl() {
+        controlGuide.hide()
         clearPendingControlStep()
         if controlPreparationTask != nil {
             controlPreparationTask?.cancel()
@@ -3044,11 +3057,13 @@ final class SaysoAppModel: ObservableObject {
         cycle: JevControlRunState,
         target: NSRunningApplication,
         applications: [InstalledDesktopApplication],
-        isTryNow: Bool
+        isTryNow: Bool,
+        mode: ControlExecutionMode
     ) throws -> ControlRunEngine {
         let desktop = ControlDesktopContext(target: target)
+        var capturedSnapshot: DesktopSnapshot?
         return try ControlRunEngine(
-            cycle: cycle, installedApplications: applications, isTryNow: isTryNow,
+            cycle: cycle, installedApplications: applications, isTryNow: isTryNow, mode: mode,
             plan: { [weak self] request in
                 guard let self else { throw CancellationError() }
                 return try await self.planWithJevCycle(request, desktop: desktop)
@@ -3056,12 +3071,15 @@ final class SaysoAppModel: ObservableObject {
             capture: { [weak self] in
                 guard let self else { throw CancellationError() }
                 let snapshot = try self.controller.capture(application: desktop.target)
+                if mode == .guide { capturedSnapshot = snapshot }
                 self.currentSnapshot = snapshot
                 return (snapshot, desktop.target.bundleIdentifier)
             },
             execute: { [weak self] step, approved in
                 guard let self else { throw CancellationError() }
-                let entry = try await self.controller.execute(step, approved: approved, targetApplication: desktop.target)
+                let entry = try await self.controller.execute(
+                    step, approved: approved, targetApplication: desktop.target, mode: mode
+                )
                 await self.controlAudit.append(entry)
                 self.controlEntries = await self.controlAudit.entries()
                 if !Task.isCancelled {
@@ -3070,7 +3088,16 @@ final class SaysoAppModel: ObservableObject {
                 return entry
             },
             onStatus: { [weak self] status in self?.controlStatus = status },
-            onPlanned: { [weak self] reason in self?.controlCoordinator.plan(reason: reason) }
+            onPlanned: { [weak self] reason in self?.controlCoordinator.plan(reason: reason) },
+            onGuideHint: { [weak self] reason in
+                guard let self else { throw CancellationError() }
+                guard let capturedSnapshot, !desktop.target.isTerminated,
+                      self.lastExternalApplication?.processIdentifier == desktop.target.processIdentifier else {
+                    throw SaysoError.staleTarget
+                }
+                _ = try self.controller.verify(capturedSnapshot, targetApplication: desktop.target)
+                self.controlGuide.show(reason)
+            }
         )
     }
 
@@ -3203,6 +3230,9 @@ final class SaysoAppModel: ObservableObject {
             guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
                   app.bundleIdentifier != ownBundleIdentifier else { return }
             Task { @MainActor [weak self] in
+                if self?.lastExternalApplication?.processIdentifier != app.processIdentifier {
+                    self?.controlGuide.hide()
+                }
                 self?.lastExternalApplication = app
             }
         }
@@ -4690,6 +4720,11 @@ private struct ControlWorkspace: View {
                             .tint(SaysoPalette.amber)
                         }
                         .disabled(!model.settings.desktopControlEnabled)
+
+                        ControlExecutionModePicker(mode: Binding(
+                            get: { model.settings.controlExecutionMode },
+                            set: { model.setControlExecutionMode($0) }
+                        ))
 
                         HStack(spacing: 10) {
                             TextField("e.g. click Settings, scroll down, open Safari...", text: $command)
