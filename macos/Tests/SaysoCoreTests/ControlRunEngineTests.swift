@@ -134,20 +134,43 @@ struct ControlRunEngineTests {
         #expect(clicks.allSatisfy { $0.approved })
     }
 
+    @Test func repeatedPlannerStepRequiresTwoDifferentApprovals() async throws {
+        let desktop = Desktop()
+        let step = click()
+        desktop.decide = { [unowned desktop] _ in
+            (.execute(step, finishes: !desktop.executed.isEmpty), [])
+        }
+        let run = try desktop.engine(goal: "Select a fixture twice")
+
+        guard case let .review(first) = await run.run(),
+              case let .review(second) = await run.run(approving: first.id) else {
+            Issue.record("Expected two reviews")
+            return
+        }
+
+        #expect(first.id != second.id)
+        #expect(first.action == second.action)
+        #expect(await run.run(approving: first.id) == .unchanged)
+        #expect(desktop.executed.count == 1)
+        #expect(await run.run(approving: second.id) == .finished(.completed, message: "Control completed"))
+        #expect(desktop.executed.map { $0.step.id } == [first.id, second.id])
+    }
+
     @Test func pointerClickRequiresExactApprovalAndExecutesOnce() async throws {
         let desktop = Desktop()
         let step = click()
         desktop.decide = { _ in (.execute(step, finishes: true), []) }
         let run = try desktop.engine(goal: "Select a fixture")
 
-        #expect(await run.run() == .review(step))
+        let offered = try #require(await offerReview(run))
+        #expect(offered.action == step.action)
         #expect(await run.run() == .unchanged)
         #expect(await run.run(approving: UUID()) == .unchanged)
         #expect(desktop.executed.isEmpty)
-        #expect(await run.run(approving: step.id) == .finished(.completed, message: "Control completed"))
-        #expect(await run.run(approving: step.id) == .finished(.completed, message: "Control completed"))
+        #expect(await run.run(approving: offered.id) == .finished(.completed, message: "Control completed"))
+        #expect(await run.run(approving: offered.id) == .finished(.completed, message: "Control completed"))
         #expect(desktop.executed.count == 1)
-        #expect(desktop.executed.first?.step == step)
+        #expect(desktop.executed.first?.step == offered)
         #expect(desktop.executed.first?.approved == true)
     }
 
@@ -157,10 +180,11 @@ struct ControlRunEngineTests {
         desktop.decide = { _ in (.execute(step, finishes: true), []) }
         let run = try desktop.engine(goal: "Select a fixture")
 
-        #expect(await run.run() == .review(step))
+        let offered = try #require(await offerReview(run))
+        #expect(offered.action == step.action)
         let cancelled = await run.cancel(message: "Action discarded")
         #expect(cancelled == .finished(.cancelled, message: "Action discarded"))
-        #expect(await run.run(approving: step.id) == cancelled)
+        #expect(await run.run(approving: offered.id) == cancelled)
         #expect(await run.sessionState().result == .cancelled)
         #expect(desktop.executed.isEmpty)
     }
@@ -186,8 +210,9 @@ struct ControlRunEngineTests {
         let run = try desktop.engine(goal: "Select a fixture")
         desktop.afterExecute = { [weak run] in _ = await run?.cancel() }
 
-        #expect(await run.run() == .review(step))
-        #expect(await run.run(approving: step.id) == .finished(.cancelled, message: "Control command cancelled."))
+        let offered = try #require(await offerReview(run))
+        #expect(offered.action == step.action)
+        #expect(await run.run(approving: offered.id) == .finished(.cancelled, message: "Control command cancelled."))
         #expect(desktop.executed.count == 1)
         #expect(desktop.audit.count == 1)
         #expect(desktop.requests.count == 1)
@@ -235,6 +260,11 @@ struct ControlRunEngineTests {
         #expect(await executeFailure.run(approving: step.id) == failed)
         #expect(desktop.requests.count == 1)
         #expect(await executeFailure.sessionState().actionCount == 1)
+    }
+
+    private func offerReview(_ run: ControlRunEngine) async -> ControlPlanStep? {
+        guard case let .review(step) = await run.run() else { return nil }
+        return step
     }
 
     private func click(confidence: Double = 0.9) -> ControlPlanStep {

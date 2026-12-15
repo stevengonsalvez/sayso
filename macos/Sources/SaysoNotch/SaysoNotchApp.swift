@@ -2970,23 +2970,21 @@ final class SaysoAppModel: ObservableObject {
         }
     }
 
-    func approvePendingControl() {
+    func approvePendingControl(stepID: UUID) {
+        guard pendingControlStep?.id == stepID else { return }
         guard desktopControlEnabled() else {
             clearPendingControlStep()
             if let run = controlRun { requestControlCancellation(run, status: "Desktop control disabled.") }
             return
         }
-        guard let step = pendingControlStep, let run = controlRun else { return }
+        guard let run = controlRun else { return }
         clearPendingControlStep()
-        executeControlRun(run, approving: step.id)
+        executeControlRun(run, approving: stepID)
     }
 
-    func discardPendingControl() {
+    func discardPendingControl(stepID: UUID) {
+        guard pendingControlStep?.id == stepID, let run = controlRun else { return }
         clearPendingControlStep()
-        guard let run = controlRun else {
-            controlStatus = "Action discarded"
-            return
-        }
         requestControlCancellation(run, status: "Action discarded")
     }
 
@@ -3008,9 +3006,13 @@ final class SaysoAppModel: ObservableObject {
     private func startControlModule() {
         modules.enable("control")
         // Answers are checked against the exact reviewed step inside the coordinator before they reach here.
-        controlCoordinator.onDecision = { [weak self] decision, _ in
+        controlCoordinator.onDecision = { [weak self] decision, _, stepID in
             MainActor.assumeIsolated {
-                if decision == .approved { self?.approvePendingControl() } else { self?.discardPendingControl() }
+                if decision == .approved {
+                    self?.approvePendingControl(stepID: stepID)
+                } else {
+                    self?.discardPendingControl(stepID: stepID)
+                }
             }
         }
         controlAnswerSubscriptions = [
@@ -3126,7 +3128,7 @@ final class SaysoAppModel: ObservableObject {
             case let .review(step):
                 self.pendingControlStep = step
                 self.controlStatus = "Review required: \(step.reason)"
-                self.controlCoordinator.requestReview(reason: step.reason)
+                self.controlCoordinator.requestReview(reason: step.reason, stepID: step.id)
             case let .clarification(question):
                 self.controlStatus = question.question
                 self.moduleEvents.publish(question)
@@ -4810,8 +4812,8 @@ private struct ControlWorkspace: View {
                             Label("Review required: \(pending.reason)", systemImage: "exclamationmark.shield")
                                 .foregroundStyle(SaysoPalette.amber)
                             Spacer()
-                            Button("Discard") { model.discardPendingControl() }
-                            Button("Approve") { model.approvePendingControl() }
+                            Button("Discard") { model.discardPendingControl(stepID: pending.id) }
+                            Button("Approve") { model.approvePendingControl(stepID: pending.id) }
                                 .buttonStyle(.borderedProminent)
                                 .tint(SaysoPalette.crimson)
                         }
