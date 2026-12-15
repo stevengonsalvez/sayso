@@ -297,6 +297,8 @@ public struct SaysoSettings: Codable, Equatable, Sendable {
     public var voiceEditCloudConsent = false
     public var desktopControlEnabled = false
     public var controlPlannerModel: String?
+    /// Grants the selected provider access to Control's AX text context.
+    public var controlPlannerCloudConsentProvider: String?
     /// Opt-in: the clipboard module polls the pasteboard while this is on.
     public var clipboardModuleEnabled = false
     /// Opt-in: the file shelf holds read access to files the user adds while this is on.
@@ -409,7 +411,7 @@ public struct SaysoSettings: Codable, Equatable, Sendable {
         case dictationProfile, dictationProfileOverrides
         case hints, autoLanguageRouting, transliterateIndicToLatin, silenceTimeoutSeconds, maxRecordingSeconds, audioDuckingEnabled
         case cleanupMode, cleanupPreset, customCleanupPrompt, appContextAwarenessEnabled, pronunciations
-        case controlPlannerModel
+        case controlPlannerModel, controlPlannerCloudConsentProvider
         case selectedCloudProviderId, selectedCloudModelId, selectedCloudCleanupProviderId, selectedCloudCleanupModelId
         case selectedLocalSlmModelId, selectedLocalAsrModelId
     }
@@ -473,6 +475,7 @@ public struct SaysoSettings: Codable, Equatable, Sendable {
             // A malformed value must fail planner selection instead of implicitly choosing Jev.
             controlPlannerModel = (try? values.decode(String.self, forKey: .controlPlannerModel)) ?? ""
         }
+        controlPlannerCloudConsentProvider = decoded(String?.self, .controlPlannerCloudConsentProvider, fallback: nil)
         clipboardModuleEnabled = decoded(Bool.self, .clipboardModuleEnabled, fallback: clipboardModuleEnabled)
         fileShelfEnabled = decoded(Bool.self, .fileShelfEnabled, fallback: fileShelfEnabled)
         nowPlayingEnabled = decoded(Bool.self, .nowPlayingEnabled, fallback: nowPlayingEnabled)

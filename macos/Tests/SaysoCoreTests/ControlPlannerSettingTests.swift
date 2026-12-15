@@ -26,4 +26,28 @@ struct ControlPlannerSettingTests {
             #expect(settings.controlPlannerModel == "")
         }
     }
+
+    @Test func legacyConsentsDoNotGrantControlCloudConsent() throws {
+        let data = Data(#"{"controlPlannerModel":"openai:fixture","cloudConsentGranted":true,"byokConsentGranted":true,"voiceEditCloudConsent":true}"#.utf8)
+        let settings = try JSONDecoder().decode(SaysoSettings.self, from: data)
+        #expect(settings.byokConsentGranted)
+        #expect(settings.controlPlannerCloudConsentProvider == nil)
+    }
+
+    @Test func controlCloudConsentPersistsProviderAndRevocation() throws {
+        var settings = SaysoSettings()
+        settings.controlPlannerCloudConsentProvider = "fixture.apiKey"
+        let allowed = try JSONDecoder().decode(SaysoSettings.self, from: JSONEncoder().encode(settings))
+        #expect(allowed.controlPlannerCloudConsentProvider == "fixture.apiKey")
+        settings.controlPlannerCloudConsentProvider = nil
+        let revoked = try JSONDecoder().decode(SaysoSettings.self, from: JSONEncoder().encode(settings))
+        #expect(revoked.controlPlannerCloudConsentProvider == nil)
+    }
+
+    @Test func malformedControlCloudConsentFailsClosedWithoutResettingSettings() throws {
+        let data = Data(#"{"controlPlannerModel":"openai:fixture","controlPlannerCloudConsentProvider":true}"#.utf8)
+        let settings = try JSONDecoder().decode(SaysoSettings.self, from: data)
+        #expect(settings.controlPlannerModel == "openai:fixture")
+        #expect(settings.controlPlannerCloudConsentProvider == nil)
+    }
 }
