@@ -144,9 +144,11 @@ public final class AXCandidateCapture: @unchecked Sendable {
         ).first(where: { $0.candidate.id == candidateID }), target.candidate.state.isTargetable else {
             throw SaysoError.staleTarget
         }
-        guard ControlAXMessaging.applyTimeout(to: target.element),
-              AXUIElementPerformAction(target.element, kAXPressAction as CFString) == .success else {
-            throw SaysoError.invalidAction("Visible control rejected click")
+        try ControlAXMessaging.write(
+            settingTimeout: ControlAXMessaging.applyTimeout(to: target.element),
+            rejection: "Visible control rejected click"
+        ) {
+            AXUIElementPerformAction(target.element, kAXPressAction as CFString)
         }
     }
 
@@ -164,9 +166,11 @@ public final class AXCandidateCapture: @unchecked Sendable {
         ).first(where: { $0.candidate.id == candidateID }), target.candidate.state.isSelectable else {
             throw SaysoError.staleTarget
         }
-        guard ControlAXMessaging.applyTimeout(to: target.element),
-              AXUIElementSetAttributeValue(target.element, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success else {
-            throw SaysoError.invalidAction("Visible field rejected focus")
+        try ControlAXMessaging.write(
+            settingTimeout: ControlAXMessaging.applyTimeout(to: target.element),
+            rejection: "Visible field rejected focus"
+        ) {
+            AXUIElementSetAttributeValue(target.element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
         }
     }
 
@@ -187,10 +191,12 @@ public final class AXCandidateCapture: @unchecked Sendable {
         guard !boolAttribute(kAXSelectedAttribute as CFString, from: target.element, defaultValue: false) else {
             return false
         }
-        guard ControlAXMessaging.applyTimeout(to: target.element),
-              AXUIElementSetAttributeValue(target.element, kAXSelectedAttribute as CFString, kCFBooleanTrue) == .success,
-              boolAttribute(kAXSelectedAttribute as CFString, from: target.element, defaultValue: false) else {
-            throw SaysoError.invalidAction("Visible row rejected selection")
+        try ControlAXMessaging.write(
+            settingTimeout: ControlAXMessaging.applyTimeout(to: target.element),
+            rejection: "Visible row rejected selection",
+            verify: { boolAttribute(kAXSelectedAttribute as CFString, from: target.element, defaultValue: false) }
+        ) {
+            AXUIElementSetAttributeValue(target.element, kAXSelectedAttribute as CFString, kCFBooleanTrue)
         }
         return true
     }

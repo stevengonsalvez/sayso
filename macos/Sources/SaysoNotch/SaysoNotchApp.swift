@@ -935,7 +935,7 @@ final class SaysoAppModel: ObservableObject {
             controlStatus = "Choose Control before Try now. Nothing executed."
             return
         case .enableDesktopControl:
-            controlStatus = "Try now needs Desktop Control enabled in Settings. Nothing executed."
+            controlStatus = "Try now needs Desktop Control enabled in the Control pane. Nothing executed."
             return
         case .accessibilityPermission:
             controlStatus = "Try now needs Accessibility permission. Nothing executed."
@@ -2854,7 +2854,7 @@ final class SaysoAppModel: ObservableObject {
 
     private func desktopControlEnabled() -> Bool {
         guard settings.desktopControlEnabled else {
-            controlStatus = "Enable desktop control in Settings before acting."
+            controlStatus = "Enable Desktop Control in the Control pane before acting."
             return false
         }
         return true
@@ -2970,23 +2970,21 @@ final class SaysoAppModel: ObservableObject {
         }
     }
 
-    func approvePendingControl() {
+    func approvePendingControl(stepID: UUID) {
+        guard pendingControlStep?.id == stepID else { return }
         guard desktopControlEnabled() else {
             clearPendingControlStep()
             if let run = controlRun { requestControlCancellation(run, status: "Desktop control disabled.") }
             return
         }
-        guard let step = pendingControlStep, let run = controlRun else { return }
+        guard let run = controlRun else { return }
         clearPendingControlStep()
-        executeControlRun(run, approving: step.id)
+        executeControlRun(run, approving: stepID)
     }
 
-    func discardPendingControl() {
+    func discardPendingControl(stepID: UUID) {
+        guard pendingControlStep?.id == stepID, let run = controlRun else { return }
         clearPendingControlStep()
-        guard let run = controlRun else {
-            controlStatus = "Action discarded"
-            return
-        }
         requestControlCancellation(run, status: "Action discarded")
     }
 
@@ -3008,9 +3006,13 @@ final class SaysoAppModel: ObservableObject {
     private func startControlModule() {
         modules.enable("control")
         // Answers are checked against the exact reviewed step inside the coordinator before they reach here.
-        controlCoordinator.onDecision = { [weak self] decision, _ in
+        controlCoordinator.onDecision = { [weak self] decision, _, stepID in
             MainActor.assumeIsolated {
-                if decision == .approved { self?.approvePendingControl() } else { self?.discardPendingControl() }
+                if decision == .approved {
+                    self?.approvePendingControl(stepID: stepID)
+                } else {
+                    self?.discardPendingControl(stepID: stepID)
+                }
             }
         }
         controlAnswerSubscriptions = [
@@ -3126,7 +3128,7 @@ final class SaysoAppModel: ObservableObject {
             case let .review(step):
                 self.pendingControlStep = step
                 self.controlStatus = "Review required: \(step.reason)"
-                self.controlCoordinator.requestReview(reason: step.reason)
+                self.controlCoordinator.requestReview(reason: step.reason, stepID: step.id)
             case let .clarification(question):
                 self.controlStatus = question.question
                 self.moduleEvents.publish(question)
@@ -4672,6 +4674,17 @@ private struct ControlWorkspace: View {
                 SaysoSectionHeader(text: "Command & Actions")
                 SaysoCard {
                     VStack(alignment: .leading, spacing: 14) {
+                        Toggle("Enable Desktop Control", isOn: Binding(
+                            get: { model.settings.desktopControlEnabled },
+                            set: { model.setAutomation($0) }
+                        ))
+                        .toggleStyle(.switch)
+                        .accessibilityIdentifier("settings-desktop-control-toggle")
+
+                        Text("Sayso can move the pointer and press keys in other apps. Risky steps show review cards.")
+                            .font(.caption)
+                            .foregroundStyle(SaysoPalette.muted)
+
                         HStack(spacing: 12) {
                             Button {
                                 model.captureDesktop()
@@ -4716,7 +4729,7 @@ private struct ControlWorkspace: View {
                         .disabled(!model.settings.desktopControlEnabled)
 
                         if !model.settings.desktopControlEnabled {
-                            Label("Enable desktop control in Settings before acting.", systemImage: "lock.fill")
+                            Label("Enable Desktop Control above before acting.", systemImage: "lock.fill")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(SaysoPalette.muted)
                         }
@@ -4810,8 +4823,8 @@ private struct ControlWorkspace: View {
                             Label("Review required: \(pending.reason)", systemImage: "exclamationmark.shield")
                                 .foregroundStyle(SaysoPalette.amber)
                             Spacer()
-                            Button("Discard") { model.discardPendingControl() }
-                            Button("Approve") { model.approvePendingControl() }
+                            Button("Discard") { model.discardPendingControl(stepID: pending.id) }
+                            Button("Approve") { model.approvePendingControl(stepID: pending.id) }
                                 .buttonStyle(.borderedProminent)
                                 .tint(SaysoPalette.crimson)
                         }

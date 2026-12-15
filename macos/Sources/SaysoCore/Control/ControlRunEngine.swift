@@ -228,8 +228,13 @@ public final class ControlRunEngine {
                         }
                         if ControlPolicy.requiresConfirmation(step) {
                             if !isTryNow {
-                                review = (step, finishes)
-                                return .review(step)
+                                let offered = ControlPlanStep(
+                                    action: step.action, confidence: step.confidence, reason: step.reason,
+                                    planningSource: step.planningSource, candidateTitle: step.candidateTitle,
+                                    requiresConfirmation: step.requiresConfirmation
+                                )
+                                review = (offered, finishes)
+                                return .review(offered)
                             }
                             isApproved = true
                         }
