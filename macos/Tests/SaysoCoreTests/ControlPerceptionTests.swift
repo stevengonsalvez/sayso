@@ -186,6 +186,79 @@ import Testing
         }
     }
 
+    @Test func visualClickUsesOneDestinationGrantAndOneExactReview() async throws {
+        let fixture = Fixture()
+        let perception = fixture.perception()
+        try perception.grantPreview(for: fixture.binding)
+        let frame = try #require(try await perception.capture(binding: fixture.binding))
+        var sends = 0
+        var clicks: [CGPoint] = []
+        try await perception.authorizeExport(of: frame, to: "fixture:model A")
+        await #expect(throws: ControlPerceptionError.consentRequired) {
+            _ = try await perception.startVisualExport(of: frame, to: "fixture:model B", validateAccess: {}) { _, validate in
+                try validate()
+                sends += 1
+            }
+        }
+        try await perception.authorizeExport(of: frame, to: "fixture:model A")
+        let export = try await perception.startVisualExport(of: frame, to: "fixture:model A", validateAccess: {}) { _, validate in
+            try validate()
+            sends += 1
+        }
+        let review = try #require(try await perception.reviewVisualClick(exportID: export, reply: "click 40 20"))
+        await #expect(throws: ControlVisionError.reviewRequired) {
+            try await perception.dispatchReviewedVisualClick(reviewID: UUID()) { _, point, _ in clicks.append(point) }
+        }
+        #expect(clicks.isEmpty)
+        try await perception.dispatchReviewedVisualClick(reviewID: review.id) { window, point, verify in
+            try verify()
+            #expect(window.binding == fixture.binding)
+            clicks.append(point)
+        }
+        await #expect(throws: ControlVisionError.reviewRequired) {
+            try await perception.dispatchReviewedVisualClick(reviewID: review.id) { _, point, _ in clicks.append(point) }
+        }
+        #expect(sends == 1)
+        #expect(clicks == [CGPoint(x: -597.5, y: 222.5)])
+        #expect(fixture.captures == 3)
+    }
+
+    @Test func visualApprovalFailsClosedOnPrivateModePixelChangeOrReadOnlyMode() async throws {
+        for change in ["private", "pixels", "mode"] {
+            let fixture = Fixture()
+            let perception = fixture.perception()
+            try perception.grantPreview(for: fixture.binding)
+            let frame = try #require(try await perception.capture(binding: fixture.binding))
+            try await perception.authorizeExport(of: frame, to: "fixture:model")
+            let export = try await perception.startVisualExport(of: frame, to: "fixture:model", validateAccess: {
+                guard fixture.permitsDriveAction else { throw ControlVisionError.unavailable }
+            }) { _, validate in try validate() }
+            let review = try #require(try await perception.reviewVisualClick(exportID: export, reply: "click 12 13"))
+            fixture.isPrivate = change == "private"
+            fixture.white = change == "pixels" ? 0.1 : 0
+            fixture.permitsDriveAction = change != "mode"
+            var dispatched = false
+            do {
+                try await perception.dispatchReviewedVisualClick(reviewID: review.id) { _, _, verify in try verify(); dispatched = true }
+                Issue.record("Visual click ran after \(change) changed")
+            } catch let error as ControlPerceptionError {
+                #expect(change == "private" && error == .privateApplication)
+            } catch let error as ControlVisionError {
+                #expect(error == (change == "pixels" ? .staleReview : .unavailable))
+            }
+            #expect(!dispatched)
+        }
+    }
+
+    @Test func visualProposalRejectsOutOfFrameAndMultipleActions() throws {
+        for answer in ["click 80 2", "click 1 40", "click -1 3", "click 1 2\nclick 2 3"] {
+            #expect(throws: ControlVisionError.invalidProposal) {
+                try ControlVisionPoint.parse(answer, width: 80, height: 40)
+            }
+        }
+        #expect(try ControlVisionPoint.parse("blocked", width: 80, height: 40) == nil)
+    }
+
     @Test func privateApplicationSettingsRoundTripAndDefaultOff() throws {
         let decoder = JSONDecoder()
         let oldSettings = try decoder.decode(SaysoSettings.self, from: Data("{}".utf8))
@@ -212,6 +285,7 @@ import Testing
         lazy var window = makeWindow(binding)
         var isPrivate = false
         var protectedContent = false
+        var permitsDriveAction = true
         var verificationLimit = false
         var white: CGFloat = 0
         var captures = 0

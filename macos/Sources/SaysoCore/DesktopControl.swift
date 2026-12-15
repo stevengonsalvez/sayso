@@ -1517,6 +1517,20 @@ public final class AXDesktopController: @unchecked Sendable {
         return current
     }
 
+    public func requireUnresolvedVisualTarget(_ label: String, binding: ControlWindowBinding) throws {
+        let pid = binding.processIdentifier
+        guard let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated,
+              app.bundleIdentifier == binding.bundleIdentifier,
+              TextOutputTargetIdentity.processStartTime(of: pid) == binding.processStart else {
+            throw ControlVisionError.staleReview
+        }
+        let snapshot = try capture(application: app)
+        guard !snapshot.isProtected else { throw SaysoError.protectedTarget }
+        if (try? ControlPlanner.plan(command: "click \(label)", snapshot: snapshot, installedApplications: [])) != nil {
+            throw ControlVisionError.accessibilityTargetAvailable
+        }
+    }
+
     private func setFocusedText(_ text: String, in processIdentifier: Int32) async throws {
         let result = await MainActor.run { () -> TextOutput.DeliveryResult? in
             // Refuse unsafe targets before insertOrCopy, whose fallback would overwrite the clipboard.

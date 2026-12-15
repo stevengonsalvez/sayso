@@ -67,6 +67,16 @@ public final class ControlPerception {
         case full
     }
 
+    private struct VisualExport {
+        let id: UUID
+        let frame: ControlPerceptionFrame
+        let window: Window
+        let raster: ControlVisionRaster
+        let revision: UUID
+        let deadline: ContinuousClock.Instant
+        let validateAccess: @MainActor () throws -> Void
+    }
+
     private let inspect: @MainActor (ControlWindowBinding, Verification) async throws -> Window
     private let screenshot: @MainActor (
         Window, @MainActor () async throws -> Void, @MainActor () throws -> Void
@@ -79,6 +89,8 @@ public final class ControlPerception {
     private var sample: Sample?
     private var preview: Preview?
     private var exportConsent: (frame: UUID, destination: String)?
+    private var visualExport: VisualExport?
+    private var clickReview: (id: UUID, point: ControlVisionPoint)?
 
     public convenience init(isPrivate: @escaping @MainActor (String) -> Bool) {
         self.init(
@@ -125,6 +137,8 @@ public final class ControlPerception {
     public func discardFrame() {
         preview = nil
         exportConsent = nil
+        visualExport = nil
+        clickReview = nil
     }
 
     public func capture(binding: ControlWindowBinding) async throws -> ControlPerceptionFrame? {
@@ -193,6 +207,109 @@ public final class ControlPerception {
         exportConsent = nil
         guard authorized else { throw ControlPerceptionError.consentRequired }
         try await withValidatedPreview(of: frame, verification: .full, consume)
+    }
+
+    /// Hand off immediately to the approved planner. The returned ID authorizes no click by itself.
+    public func startVisualExport(
+        of frame: ControlPerceptionFrame, to destination: String,
+        validateAccess: @escaping @MainActor () throws -> Void,
+        send: (CGImage, @MainActor () throws -> Void) throws -> Void
+    ) async throws -> UUID {
+        visualExport = nil
+        clickReview = nil
+        let id = UUID()
+        try await withAuthorizedExport(of: frame, to: destination) { image in
+            try validateAccess()
+            guard let current = preview, current.frame == frame else { throw ControlVisionError.staleReview }
+            let raster = try ControlVisionRaster(image)
+            let revision = revision
+            try send(image) {
+                try validateAccess()
+                try self.checkAccess(frame.binding, revision: revision)
+                guard self.preview?.frame == frame, self.now() - current.instant < .seconds(5) else {
+                    throw ControlVisionError.staleReview
+                }
+            }
+            visualExport = VisualExport(id: id, frame: frame, window: current.window, raster: raster,
+                                        revision: revision, deadline: now() + .seconds(45),
+                                        validateAccess: validateAccess)
+        }
+        return id
+    }
+
+    /// Revalidates the exact pixels before displaying a single proposed point for human review.
+    public func reviewVisualClick(exportID: UUID, reply: String) async throws -> ControlVisionClickReview? {
+        guard let export = visualExport, export.id == exportID, clickReview == nil else {
+            throw ControlVisionError.staleReview
+        }
+        do {
+            guard let point = try ControlVisionPoint.parse(reply, width: export.frame.pixelWidth,
+                                                           height: export.frame.pixelHeight) else {
+                visualExport = nil
+                return nil
+            }
+            let image = try await recheckVisualFrame(export)
+            let id = UUID()
+            clickReview = (id, point)
+            return .init(id: id, image: image, normalizedPoint: CGPoint(
+                x: point.pixelCentre.x / CGFloat(image.width), y: point.pixelCentre.y / CGFloat(image.height)
+            ))
+        } catch {
+            if visualExport?.id == exportID { visualExport = nil }
+            throw error
+        }
+    }
+
+    /// Call only for an explicit approval of the displayed point. The review is consumed before recapture.
+    public func dispatchReviewedVisualClick(reviewID: UUID) async throws {
+        try await dispatchReviewedVisualClick(reviewID: reviewID,
+                                              activateTarget: ControlWindowCapture.activateVisualClickTarget,
+                                              perform: ControlWindowCapture.postVisualClick)
+    }
+
+    func dispatchReviewedVisualClick(
+        reviewID: UUID, activateTarget: (ControlWindowBinding) async throws -> Void = { _ in },
+        perform: (Window, CGPoint, @MainActor () throws -> Void) async throws -> Void
+    ) async throws {
+        guard let review = clickReview, review.id == reviewID, let export = visualExport else {
+            throw ControlVisionError.reviewRequired
+        }
+        clickReview = nil
+        defer { if visualExport?.id == export.id { visualExport = nil } }
+        try export.validateAccess()
+        try await validate(export.window, revision: export.revision, verification: .full)
+        try await activateTarget(export.window.binding)
+        _ = try await recheckVisualFrame(export)
+        guard let point = export.frame.quartzPoint(for: review.point.pixelCentre) else {
+            throw ControlVisionError.invalidProposal
+        }
+        try await perform(export.window, point) {
+            try self.checkVisualExport(export)
+        }
+    }
+
+    private func checkVisualExport(_ export: VisualExport) throws {
+        guard visualExport?.id == export.id, now() < export.deadline else { throw ControlVisionError.staleReview }
+        try export.validateAccess()
+        try checkAccess(export.frame.binding, revision: export.revision)
+    }
+
+    private func recheckVisualFrame(_ export: VisualExport) async throws -> CGImage {
+        guard !capturing else { throw ControlPerceptionError.busy }
+        capturing = true
+        defer { capturing = false }
+        func recheckFullWindow() async throws {
+            try checkVisualExport(export)
+            try await validate(export.window, revision: export.revision, verification: .full)
+            try checkVisualExport(export)
+        }
+        try await recheckFullWindow()
+        let image = try await screenshot(export.window, recheckFullWindow) {
+            try self.checkVisualExport(export)
+        }
+        guard try ControlVisionRaster(image) == export.raster else { throw ControlVisionError.staleReview }
+        try await recheckFullWindow()
+        return image
     }
 
     private func withValidatedPreview<Value>(

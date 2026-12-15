@@ -22,6 +22,84 @@ public enum ControlWindowCapture {
         )
     }
 
+    static func activateVisualClickTarget(_ binding: ControlWindowBinding) async throws {
+        _ = try await inspect(binding, .identity)
+        let pid = binding.processIdentifier
+        if NSWorkspace.shared.frontmostApplication?.processIdentifier != pid {
+            guard let app = NSRunningApplication(processIdentifier: pid), app.activate() else {
+                throw ControlPerceptionError.staleWindow
+            }
+            for _ in 0..<8 {
+                if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid { break }
+                try await Task.sleep(for: .milliseconds(125))
+            }
+        }
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
+            throw ControlPerceptionError.staleWindow
+        }
+        _ = try await inspect(binding, .identity)
+    }
+
+
+    static func postVisualClick(
+        to reviewedWindow: ControlPerception.Window, at point: CGPoint,
+        verifyAccess: @MainActor () throws -> Void
+    ) async throws {
+        let binding = reviewedWindow.binding
+        let pid = binding.processIdentifier
+        guard reviewedWindow.bounds.contains(point),
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+              topWindowMatches(reviewedWindow, at: point) else { throw ControlPerceptionError.staleWindow }
+        try await checkAX {
+            let (_, axWindow, id, bounds) = try focusedWindow(pid: pid)
+            guard id == binding.windowID, bounds == reviewedWindow.bounds else {
+                throw ControlPerceptionError.staleWindow
+            }
+            let systemWide = AXUIElementCreateSystemWide()
+            AXUIElementSetMessagingTimeout(systemWide, 0.15)
+            var hit: AXUIElement?
+            guard AXUIElementCopyElementAtPosition(systemWide, Float(point.x), Float(point.y), &hit) == .success,
+                  var ancestor = hit else { throw ControlPerceptionError.staleWindow }
+            let deadline = ContinuousClock.now + .milliseconds(200)
+            for _ in 0..<32 {
+                guard ContinuousClock.now < deadline else { throw ControlPerceptionError.staleWindow }
+                try checkRole(ancestor, pid: pid)
+                if CFEqual(ancestor, axWindow) { return }
+                guard let parent = try optionalElement(kAXParentAttribute, from: ancestor) else { break }
+                ancestor = parent
+            }
+            throw ControlPerceptionError.staleWindow
+        }
+        try verifyAccess()
+        guard !IsSecureEventInputEnabled(), NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+              TextOutputTargetIdentity.processStartTime(of: pid) == binding.processStart,
+              topWindowMatches(reviewedWindow, at: point),
+              let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left),
+              let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: point, mouseButton: .left) else {
+            throw ControlPerceptionError.staleWindow
+        }
+        try Task.checkCancellation()
+        for event in [down, up] {
+            event.flags = []
+            event.setIntegerValueField(.mouseEventClickState, value: 1)
+            event.postToPid(pid)
+        }
+    }
+
+    private static func topWindowMatches(_ window: ControlPerception.Window, at point: CGPoint) -> Bool {
+        guard let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+                as? [[String: Any]] else { return false }
+        for info in windows {
+            guard (info[kCGWindowAlpha as String] as? Double) != 0,
+                  let dictionary = info[kCGWindowBounds as String] as? NSDictionary,
+                  let bounds = CGRect(dictionaryRepresentation: dictionary as CFDictionary),
+                  bounds.contains(point) else { continue }
+            return info[kCGWindowNumber as String] as? CGWindowID == window.binding.windowID
+                && info[kCGWindowOwnerPID as String] as? pid_t == window.binding.processIdentifier && bounds == window.bounds
+        }
+        return false
+    }
+
     static func inspect(
         _ binding: ControlWindowBinding, _ verification: ControlPerception.Verification
     ) async throws -> ControlPerception.Window {
