@@ -45,7 +45,7 @@ private enum SaysoMCP {
         ["name": "run_task", "description": "Request local approval, then repeat with its token to start a task.", "inputSchema": ["type": "object", "properties": ["goal": ["type": "string"], "approval": ["type": "string"]], "required": ["goal"], "additionalProperties": false]]
     ] }
 
-    static func handle(_ line: String, client: UnixSocketAutomationClient) -> String? {
+    static func handle(_ line: String, client: UnixSocketAutomationClient, controlClient: ControlInteropClient) -> String? {
         let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         guard trimmed.utf8.count <= AutomationLimits.maxFrameBytes else {
@@ -72,13 +72,13 @@ private enum SaysoMCP {
         case "tools/list":
             return encode(result(id: id, value: ["tools": tools]))
         case "tools/call":
-            return encode(call(id: id, params: params, client: client))
+            return encode(call(id: id, params: params, client: client, controlClient: controlClient))
         default:
             return encode(error(id: id, code: -32601, message: "Method not found: \(method)."))
         }
     }
 
-    private static func call(id: Any, params: [String: Any], client: UnixSocketAutomationClient) -> [String: Any] {
+    private static func call(id: Any, params: [String: Any], client: UnixSocketAutomationClient, controlClient: ControlInteropClient) -> [String: Any] {
         guard let name = params["name"] as? String else {
             return error(id: id, code: -32602, message: "Unknown tool.")
         }
@@ -102,7 +102,7 @@ private enum SaysoMCP {
                     }
                 }
                 _ = try ControlInteropRequest.decode(JSONSerialization.data(withJSONObject: validation))
-                let response = try ControlInteropClient().send(data)
+                let response = try controlClient.send(data)
                 guard let object = try JSONSerialization.jsonObject(with: response) as? [String: Any] else {
                     throw SaysoError.invalidAction("Invalid Control response")
                 }
@@ -178,8 +178,13 @@ private enum SaysoMCP {
 }
 
 let client = UnixSocketAutomationClient(socketPath: SaysoAutomationEndpoint.socketPath)
+#if DEBUG
+let controlClient = ControlInteropClient(socketPath: ProcessInfo.processInfo.environment["SAYSO_MCP_TEST_SOCKET"] ?? ControlInteropEndpoint.socketPath)
+#else
+let controlClient = ControlInteropClient()
+#endif
 while let line = readLine() {
-    if let response = SaysoMCP.handle(line, client: client) {
+    if let response = SaysoMCP.handle(line, client: client, controlClient: controlClient) {
         fputs(response, stdout)
         fputc(10, stdout)
         fflush(stdout)
