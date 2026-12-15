@@ -30,7 +30,7 @@ Scripted planner ──▶ ControlRunEngine ──▶ AXDesktopController
 
 Use local-mac, macOS 14 or later, with Xcode and Swift 6. Run from a clean checkout at the revision you are testing. If several worktrees share a Mac, use the same **absolute** `SAYSO_CONTROL_BUILD_ROOT` for all of them. When a lead has supplied a shared build directory and lock, set it to the directory **containing** `build/` and `swift.lock`. Otherwise the default is `~/Library/Caches/sayso-control`.
 
-Run in one Terminal session from the repository root.
+Run in one Terminal session from the repository root. Switching worktrees can cause SwiftPM to recompile even with a shared cache.
 
 ```sh
 git status --short
@@ -50,7 +50,7 @@ cat "$proof/head.txt" "$proof/status.txt" "$proof/host.txt"
 grep -E 'approvalExecutesOnceAndObservesResult|denialDoesNotExecute|bindsOnlyLiveExpectedPIDAndApplicationPaths|Test run with' "$proof/tests.log"
 ```
 
-On failure, stop. The script prints its evidence directory to stderr before testing. Inspect the log there. A dirty `status.txt` means local edits contributed to the result. Record them or repeat on a clean revision before reporting evidence for that commit.
+On failure, stop. The script prints its evidence directory to stderr before testing. Inspect the log there. A dirty `status.txt` means the checkout contained local changes. Record them or repeat on a clean revision before reporting evidence for that commit. The directory is temporary. Save sanitized results and fixture-only images with the PR before ending the session.
 
 ## 2. Live fixture (visible, opt in)
 

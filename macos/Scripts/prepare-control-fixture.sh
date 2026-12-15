@@ -2,8 +2,8 @@
 # Prepare a matched pair of offline tools. Never launch a window from this script.
 set -eu
 test "$#" -eq 0 || { echo "Usage: macos/Scripts/prepare-control-fixture.sh" >&2; exit 2; }
-repo=$(git rev-parse --show-toplevel)
-cd "$repo/macos"
+cd "$(dirname "$0")/.."
+test "$(git rev-parse --show-prefix)" = "macos/" || exit 2
 export SAYSO_CONTROL_BUILD_ROOT="${SAYSO_CONTROL_BUILD_ROOT:-$HOME/Library/Caches/sayso-control}"
 root=$SAYSO_CONTROL_BUILD_ROOT
 case "$root" in
@@ -51,7 +51,7 @@ bin=$(control_swift build --show-bin-path)
 # SwiftPM's native build description ties these binaries to this checkout.
 for source in SaysoControlFixture/SaysoControlFixtureApp.swift SaysoControlDemoRunner/SaysoControlDemoRunner.swift; do
     grep -Fq "$(pwd -P)/Sources/$source" "$bin/description.json" || {
-        echo "Cannot verify current worktree for $source" >&2
+        echo "Cannot verify $source. Check the worktree and SwiftPM build description." >&2
         exit 1
     }
 done
