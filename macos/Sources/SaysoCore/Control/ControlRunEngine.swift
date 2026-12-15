@@ -127,7 +127,7 @@ public final class ControlRunEngine {
                 try checkCancellation()
                 let step: ControlPlanStep
                 let finishes: Bool
-                var isApproved = false
+                let isApproved: Bool
                 var calculatorFingerprint: String?
                 var reviewedFingerprint: String?
                 var isExplicitFolder = false
@@ -138,6 +138,7 @@ public final class ControlRunEngine {
                     isApproved = true
                     reviewedFingerprint = carried.fingerprint
                 } else {
+                    isApproved = false
                     var (snapshot, bundleIdentifier) = try capture()
                     if let task = calculatorTask, bundleIdentifier == ControlTryNowPolicy.calculatorBundleIdentifier {
                         if nextCalculatorCommandIndex >= task.commands.count {
@@ -256,8 +257,6 @@ public final class ControlRunEngine {
                           bundleIdentifier == ControlTryNowPolicy.calculatorBundleIdentifier else {
                         throw SaysoError.staleTarget
                     }
-                    // Keep the existing verified Calculator path for ordinary keys.
-                    isApproved = assessment.verdict == .allow
                 }
                 if assessment.verdict == .confirm, !isApproved {
                     await audit?.append(.init(step: step, decision: assessment))

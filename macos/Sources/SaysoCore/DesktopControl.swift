@@ -1218,7 +1218,7 @@ public final class AXDesktopController: @unchecked Sendable {
                     supportsPointerClick: $0.state.supportsPointerClick
                 )
             },
-            focusedTitle: isProtected ? nil : focused.flatMap { focusedTitle(of: $0) }
+            focusedTitle: isProtected ? nil : focused.map { candidateCapture.title(for: $0) }
         )
     }
 
@@ -1264,8 +1264,10 @@ public final class AXDesktopController: @unchecked Sendable {
         do {
             return try await dispatch(step, before: before, decision: decision,
                                       virtualKey: virtualKey, targetApplication: targetApplication)
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
-            await audit?.append(.init(step: step, decision: decision))
+            await audit?.append(.init(step: step, decision: decision, dispatchFailed: true))
             throw error
         }
     }
@@ -1481,17 +1483,27 @@ public final class AXDesktopController: @unchecked Sendable {
                 let app = AXUIElementCreateApplication(processIdentifier)
                 let field = copyElement(kAXFocusedUIElementAttribute as CFString, from: app)
                 let role = field.flatMap { copyAttribute(kAXRoleAttribute as CFString, from: $0) as? String } ?? ""
-                let title = field.flatMap { focusedTitle(of: $0) } ?? ""
-                guard role == expectedRole, title == (expectedTitle ?? "") else { throw SaysoError.staleTarget }
-                // Refuse unsafe targets before insertOrCopy, whose fallback would overwrite the clipboard.
-                guard let destination = TextOutput.captureDestination(targetProcessIdentifier: processIdentifier),
-                      TextOutput.canPaste(into: destination) else { return nil }
-                return TextOutput.insertOrCopy(text, destination: destination)
+                let title = field.map { candidateCapture.title(for: $0) } ?? ""
+                return try Self.deliverToVerifiedFocus(
+                    role: role, title: title, expectedRole: expectedRole, expectedTitle: expectedTitle
+                ) {
+                    // Refuse unsafe targets before insertOrCopy, whose fallback would overwrite the clipboard.
+                    guard let destination = TextOutput.captureDestination(targetProcessIdentifier: processIdentifier),
+                          TextOutput.canPaste(into: destination) else { return nil }
+                    return TextOutput.insertOrCopy(text, destination: destination)
+                }
             }
         }
         guard case let .delivered(method)? = result, method != TextDeliveryMethod.clipboard else {
             throw SaysoError.invalidAction("Text field rejected insertion")
         }
+    }
+
+    static func deliverToVerifiedFocus<Result>(
+        role: String, title: String, expectedRole: String, expectedTitle: String?, deliver: () -> Result
+    ) throws -> Result {
+        guard role == expectedRole, title == (expectedTitle ?? "") else { throw SaysoError.staleTarget }
+        return deliver()
     }
 
     private func activateInteractionTarget(
@@ -1704,14 +1716,6 @@ public final class AXDesktopController: @unchecked Sendable {
     private func urlAttribute(from element: AXUIElement) -> URL? {
         guard let value = copyAttribute(kAXURLAttribute as CFString, from: element) else { return nil }
         return value as? URL ?? (value as? String).flatMap(URL.init(string:))
-    }
-
-    private func focusedTitle(of element: AXUIElement) -> String? {
-        for attribute in [kAXTitleAttribute, kAXDescriptionAttribute] {
-            if let name = copyAttribute(attribute as CFString, from: element) as? String,
-               !name.isEmpty { return name.trimmingCharacters(in: .whitespacesAndNewlines) }
-        }
-        return nil
     }
 
     private func copyAttribute(_ attribute: CFString, from element: AXUIElement) -> CFTypeRef? {

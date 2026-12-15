@@ -137,7 +137,7 @@ struct ControlRunEngineTests {
         #expect(desktop.executed.first?.step == launch)
         let clicks = Array(desktop.executed.dropFirst())
         #expect(clicks.map { $0.step.candidateTitle } == titles.map(Optional.some))
-        #expect(clicks.allSatisfy { $0.approved })
+        #expect(clicks.filter(\.approved).map { $0.step.candidateTitle } == ["Clear"])
     }
 
     @Test func pointerClickRequiresExactApprovalAndExecutesOnce() async throws {

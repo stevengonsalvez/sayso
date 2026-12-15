@@ -57,6 +57,38 @@ struct ControlSafetyTests {
         #expect(terminal.rule == .shellTarget)
     }
 
+    @Test func typeIntoReachesDeliveryAfterFocusingDescriptionOnlyField() throws {
+        let role = "AXTextField"
+        let capturedTitle = AXCandidateCapturePolicy.controlTitle(title: "", description: "Fixture Search")
+        let focusedTitle = AXCandidateCapturePolicy.controlTitle(title: " \n", description: " Fixture Search ")
+        #expect(capturedTitle == "Fixture Search")
+
+        let delivered = try AXDesktopController.deliverToVerifiedFocus(
+            role: role, title: focusedTitle, expectedRole: role, expectedTitle: capturedTitle
+        ) { "Fixture text" }
+        #expect(delivered == "Fixture text")
+        #expect(throws: SaysoError.staleTarget) {
+            try AXDesktopController.deliverToVerifiedFocus(
+                role: role, title: "Other fixture", expectedRole: role, expectedTitle: capturedTitle
+            ) { Issue.record("Stale field reached delivery") }
+        }
+    }
+
+    @Test func auditRetainsDispatchFailureWithoutErrorDetail() throws {
+        let marker = "Private-fixture-marker"
+        let step = step(.type(text: marker, expectedFingerprint: marker), label: marker)
+        let decision = ControlPolicy.evaluate(step)
+        #expect(decision.verdict == .allow)
+        let entry = ControlAuditEntry(step: step, decision: decision, dispatchFailed: true)
+        let encoded = try JSONEncoder().encode(entry)
+        let decoded = try JSONDecoder().decode(ControlAuditEntry.self, from: encoded)
+        #expect(decoded == entry)
+        #expect(decoded.dispatchFailed)
+        #expect(decoded.decision?.verdict == .allow)
+        #expect(decoded.result == "Control dispatch failed")
+        #expect(!String(decoding: encoded, as: UTF8.self).contains(marker))
+    }
+
     @Test func auditOmitsActionPayloadAndLegacyPersonalText() throws {
         let marker = "Private-fixture-marker"
         let action = DesktopAction.typeInto(elementID: marker, text: marker, expectedFingerprint: marker)

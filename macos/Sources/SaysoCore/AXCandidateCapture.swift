@@ -24,6 +24,13 @@ public enum AXCandidateCapturePolicy {
         isProtected(role: role, subrole: subrole) ? "" : value
     }
 
+    static func controlTitle(title: String?, description: @autoclosure () -> String?) -> String {
+        if let title = title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
+            return title
+        }
+        return description()?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
     public static func visibleObservation(
         role: String,
         value: String?,
@@ -411,10 +418,11 @@ public final class AXCandidateCapture: @unchecked Sendable {
         return observations
     }
 
-    private func title(for element: AXUIElement) -> String {
-        let title = stringAttribute(kAXTitleAttribute as CFString, from: element)
-        let description = stringAttribute(kAXDescriptionAttribute as CFString, from: element)
-        return (title ?? description ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    func title(for element: AXUIElement) -> String {
+        AXCandidateCapturePolicy.controlTitle(
+            title: stringAttribute(kAXTitleAttribute as CFString, from: element),
+            description: stringAttribute(kAXDescriptionAttribute as CFString, from: element)
+        )
     }
 
     private func supportsAction(_ action: String, on element: AXUIElement) -> Bool {

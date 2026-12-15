@@ -31,6 +31,7 @@ public struct ControlAuditEntry: Codable, Equatable, Identifiable, Sendable {
     public let planningSource: ControlPlanningSource
     public let executionMethod: ControlExecutionMethod
     public let decision: ControlSafetyDecision?
+    public let dispatchFailed: Bool
     public let result: String
     private let decisionOnly: Bool
 
@@ -46,11 +47,12 @@ public struct ControlAuditEntry: Codable, Equatable, Identifiable, Sendable {
         planningSource = step.planningSource
         self.executionMethod = executionMethod
         self.decision = decision
+        dispatchFailed = false
         self.result = result
         decisionOnly = false
     }
 
-    init(step: ControlPlanStep, decision: ControlSafetyDecision) {
+    init(step: ControlPlanStep, decision: ControlSafetyDecision, dispatchFailed: Bool = false) {
         id = UUID()
         timestamp = .now
         actionKind = .init(step.action)
@@ -58,9 +60,12 @@ public struct ControlAuditEntry: Codable, Equatable, Identifiable, Sendable {
         planningSource = step.planningSource
         executionMethod = .unspecified
         self.decision = decision
-        result = Self.decisionResult(decision.verdict)
+        self.dispatchFailed = dispatchFailed
+        result = dispatchFailed ? Self.failureResult : Self.decisionResult(decision.verdict)
         decisionOnly = true
     }
+
+    private static let failureResult = "Control dispatch failed"
 
     private static func decisionResult(_ verdict: ControlSafetyDecision.Verdict) -> String {
         switch verdict {
@@ -72,6 +77,7 @@ public struct ControlAuditEntry: Codable, Equatable, Identifiable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case id, timestamp, actionKind, action, effect, planningSource, executionMethod, decision, result, decisionOnly
+        case dispatchFailed
     }
 
     public init(from decoder: Decoder) throws {
@@ -88,6 +94,7 @@ public struct ControlAuditEntry: Codable, Equatable, Identifiable, Sendable {
         planningSource = try container.decodeIfPresent(ControlPlanningSource.self, forKey: .planningSource) ?? .unknown
         executionMethod = try container.decodeIfPresent(ControlExecutionMethod.self, forKey: .executionMethod) ?? .unspecified
         decision = try container.decodeIfPresent(ControlSafetyDecision.self, forKey: .decision)
+        dispatchFailed = try container.decodeIfPresent(Bool.self, forKey: .dispatchFailed) ?? false
         result = try container.decode(String.self, forKey: .result)
         decisionOnly = try container.decodeIfPresent(Bool.self, forKey: .decisionOnly) ?? false
     }
@@ -101,7 +108,11 @@ public struct ControlAuditEntry: Codable, Equatable, Identifiable, Sendable {
         try container.encode(planningSource, forKey: .planningSource)
         try container.encode(executionMethod, forKey: .executionMethod)
         try container.encodeIfPresent(decision, forKey: .decision)
-        if decisionOnly, let decision {
+        if dispatchFailed {
+            try container.encode(true, forKey: .dispatchFailed)
+            try container.encode(true, forKey: .decisionOnly)
+            try container.encode(Self.failureResult, forKey: .result)
+        } else if decisionOnly, let decision {
             try container.encode(Self.decisionResult(decision.verdict), forKey: .result)
             try container.encode(true, forKey: .decisionOnly)
         } else {
