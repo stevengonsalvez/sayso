@@ -926,6 +926,10 @@ final class SaysoAppModel: ObservableObject {
     }
 
     func startControlTryNow() {
+        guard controlTryNowAllowedInMode else {
+            controlStatus = controlTryNowReadiness
+            return
+        }
         guard transcriber.canStart, !isStartingDictation, controlReadinessTask == nil else { return }
         switch ControlTryNowPolicy.readinessIssue(
             mode: settings.mode,
@@ -992,7 +996,12 @@ final class SaysoAppModel: ObservableObject {
         return controlTryNowPreviewsOnly ? "Try now: Preview Open Calculator" : "Try now: Open Calculator"
     }
 
+    var controlTryNowAllowedInMode: Bool {
+        ControlTryNowPolicy.supportsExecutionMode(settings.controlExecutionMode)
+    }
+
     var controlTryNowReadiness: String {
+        if !controlTryNowAllowedInMode { return "Background cannot open Calculator." }
         if !settings.desktopControlEnabled { return "Enable Desktop Control before trying." }
         if !AXIsProcessTrusted() { return "Accessibility permission required; no action will run." }
         if controlTryNowPreviewsOnly { return "\(settings.controlExecutionMode.title) previews the action without opening Calculator." }

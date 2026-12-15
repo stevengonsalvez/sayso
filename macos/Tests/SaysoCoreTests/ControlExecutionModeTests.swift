@@ -28,6 +28,11 @@ struct ControlExecutionModeTests {
         #expect(try JSONDecoder().decode(SaysoSettings.self, from: encoded).controlExecutionMode == mode)
     }
 
+    @Test(arguments: ControlExecutionMode.allCases)
+    func tryNowIsUnavailableOnlyInBackground(mode: ControlExecutionMode) {
+        #expect(ControlTryNowPolicy.supportsExecutionMode(mode) == (mode != .background))
+    }
+
     @Test(arguments: [ControlExecutionMode.dryRun, .guide])
     func previewModesNeverDispatchOrOfferApproval(mode: ControlExecutionMode) async throws {
         let fixture = Fixture()

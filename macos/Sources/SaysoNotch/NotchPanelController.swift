@@ -559,7 +559,7 @@ private struct VoiceWorkspaceContent: View {
                 .buttonStyle(.bordered)
                 .tint(SaysoPalette.amber)
                 .controlSize(.small)
-                .disabled(model.isCheckingControlTryNowReadiness)
+                .disabled(model.isCheckingControlTryNowReadiness || !model.controlTryNowAllowedInMode)
                 .accessibilityHint("Starts listening for the spoken command Open Calculator")
                 Text(model.controlTryNowReadiness)
                     .font(.caption)

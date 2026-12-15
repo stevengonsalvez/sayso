@@ -423,6 +423,10 @@ public enum ControlTryNowPolicy {
     public static let expectedCommand = "open calculator"
     public static let calculatorBundleIdentifier = "com.apple.calculator"
 
+    public static func supportsExecutionMode(_ mode: ControlExecutionMode) -> Bool {
+        mode != .background
+    }
+
     public static func acceptsTranscript(_ transcript: String) -> Bool {
         transcript.lowercased()
             .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
