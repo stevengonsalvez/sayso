@@ -13,15 +13,19 @@ final class DesktopControlSettingUITests: XCTestCase {
         tab.click()
         let toggle = app.descendants(matching: .any)["settings-desktop-control-toggle"]
         XCTAssertTrue(toggle.waitForExistence(timeout: 5))
-        XCTAssertEqual(isOn(toggle), false)
         let capture = app.buttons["Capture desktop"]
-        XCTAssertFalse(capture.isEnabled)
+        XCTAssertTrue(waitForState(false, toggle: toggle, capture: capture))
         toggle.click()
-        XCTAssertEqual(isOn(toggle), true)
-        XCTAssertTrue(capture.isEnabled)
+        XCTAssertTrue(waitForState(true, toggle: toggle, capture: capture))
         toggle.click()
-        XCTAssertEqual(isOn(toggle), false)
-        XCTAssertFalse(capture.isEnabled)
+        XCTAssertTrue(waitForState(false, toggle: toggle, capture: capture))
+    }
+
+    private func waitForState(_ enabled: Bool, toggle: XCUIElement, capture: XCUIElement) -> Bool {
+        let predicate = NSPredicate { _, _ in
+            capture.exists && self.isOn(toggle) == enabled && capture.isEnabled == enabled
+        }
+        return XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: predicate, object: nil)], timeout: 5) == .completed
     }
 
     private func isOn(_ toggle: XCUIElement) -> Bool? {
