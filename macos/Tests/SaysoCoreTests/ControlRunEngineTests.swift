@@ -179,6 +179,98 @@ struct ControlRunEngineTests {
         #expect(await run.sessionState().result == .cancelled)
     }
 
+    @Test func emergencyCancelStopsAnInFlightPlannerAndRejectsItsLateAction() async throws {
+        let desktop = Desktop()
+        let planner = SuspendedPlanner()
+        desktop.decide = { _ in await planner.waitForOutput() }
+        let run = try desktop.engine(goal: "Click the fixture")
+        let running = Task { await run.run() }
+        await planner.waitUntilStarted()
+
+        #expect(run.pauseForUserTakeover())
+        let cancelled = await run.cancel(message: "Control cancelled by Esc Esc.")
+        #expect(cancelled == .finished(.cancelled, message: "Control cancelled by Esc Esc."))
+        #expect(await run.sessionState().result == .cancelled)
+        #expect(!run.resumeAfterUserTakeover())
+        planner.send(.execute(click(), finishes: true))
+
+        #expect(await running.value == cancelled)
+        #expect(planner.wasCancelled)
+        #expect(desktop.executed.isEmpty)
+    }
+
+    @Test func resumeDropsBufferedOutputAndCapturesAgainBeforeReview() async throws {
+        let desktop = Desktop()
+        let planner = SuspendedPlanner()
+        let stale = ControlPlanStep(action: .scroll(lines: 2, expectedFingerprint: "old"),
+                                    confidence: 0.9, reason: "Stale buffered scroll", planningSource: .jev)
+        let fresh = click()
+        var captures = 0
+        desktop.read = {
+            captures += 1
+            return (Desktop.snapshot(observations: ["Capture \(captures)"]), nil)
+        }
+        desktop.decide = { request in
+            if request.snapshot.observations == ["Capture 1"] { return await planner.waitForOutput() }
+            return (.execute(fresh, finishes: true), [])
+        }
+        let run = try desktop.engine(goal: "Click the fixture")
+        let running = Task { await run.run() }
+        await planner.waitUntilStarted()
+
+        #expect(run.pauseForUserTakeover())
+        #expect(await run.run() == .paused)
+        #expect(run.resumeAfterUserTakeover())
+        planner.send(.execute(stale, finishes: true))
+
+        guard case let .review(reviewed) = await running.value else {
+            Issue.record("Expected fresh review after discarding buffered output")
+            return
+        }
+        #expect(reviewed.action == fresh.action)
+        #expect(captures == 2)
+        #expect(planner.wasCancelled)
+        #expect(desktop.executed.isEmpty)
+        #expect(await run.run() == .unchanged)
+    }
+
+    @Test func takeoverInvalidatesReviewAndResumeRequiresFreshApproval() async throws {
+        let desktop = Desktop()
+        let repeatedClick = click()
+        desktop.decide = { _ in (.execute(repeatedClick, finishes: true), []) }
+        let run = try desktop.engine(goal: "Click the fixture")
+        #expect(await run.run() == .review(repeatedClick))
+
+        #expect(run.pauseForUserTakeover())
+        #expect(await run.run(approving: repeatedClick.id) == .paused)
+        #expect(run.resumeAfterUserTakeover())
+        #expect(await run.run(approving: repeatedClick.id) == .unchanged)
+        guard case let .review(fresh) = await run.run() else {
+            Issue.record("Expected another click review")
+            return
+        }
+        #expect(fresh.id != repeatedClick.id)
+        #expect(await run.run(approving: repeatedClick.id) == .unchanged)
+        #expect(desktop.executed.isEmpty)
+        #expect(await run.run(approving: fresh.id) == .finished(.completed, message: "Control completed"))
+        #expect(desktop.executed.map { $0.step } == [fresh])
+        #expect(desktop.executed.map { $0.approved } == [true])
+    }
+
+    @Test func cancelFromPausedReviewNeverDispatches() async throws {
+        let desktop = Desktop()
+        let step = click()
+        desktop.decide = { _ in (.execute(step, finishes: true), []) }
+        let run = try desktop.engine(goal: "Click the fixture")
+        #expect(await run.run() == .review(step))
+
+        #expect(run.pauseForUserTakeover())
+        let cancelled = await run.cancel()
+        #expect(!run.resumeAfterUserTakeover())
+        #expect(await run.run(approving: step.id) == cancelled)
+        #expect(desktop.executed.isEmpty)
+    }
+
     @Test func cancellationDuringExecutionCannotReportCompletionOrReplan() async throws {
         let desktop = Desktop()
         let step = click()
@@ -279,5 +371,32 @@ private final class Desktop {
             },
             pause: { self.pauses.append($0) }
         )
+    }
+}
+
+/// A planner whose already-buffered output is released by the test even after cancellation.
+@MainActor
+private final class SuspendedPlanner {
+    private var started: CheckedContinuation<Void, Never>?
+    private var output: CheckedContinuation<ControlRunEngine.PlanResult, Never>?
+    private(set) var wasCancelled = false
+
+    func waitUntilStarted() async {
+        if output == nil { await withCheckedContinuation { started = $0 } }
+    }
+
+    func waitForOutput() async -> ControlRunEngine.PlanResult {
+        let result: ControlRunEngine.PlanResult = await withCheckedContinuation { continuation in
+            output = continuation
+            started?.resume()
+            started = nil
+        }
+        wasCancelled = Task.isCancelled
+        return result
+    }
+
+    func send(_ plan: JevCyclePlan) {
+        output?.resume(returning: (plan, []))
+        output = nil
     }
 }

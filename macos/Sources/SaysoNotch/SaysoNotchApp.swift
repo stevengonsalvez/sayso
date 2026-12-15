@@ -134,6 +134,7 @@ final class SaysoAppModel: ObservableObject {
     @Published var settings: SaysoSettings
     @Published var lastTranscript: Transcript?
     @Published var controlStatus = "Ready"
+    @Published private(set) var isControlPaused = false
     @Published var currentSnapshot: DesktopSnapshot?
     @Published var controlEntries: [ControlAuditEntry] = []
     @Published var pendingControlStep: ControlPlanStep?
@@ -337,6 +338,13 @@ final class SaysoAppModel: ObservableObject {
         return installer
     }()
     private var transcriberChangeObserver: AnyCancellable?
+    private lazy var controlInputMonitor = ControlInputMonitor(
+        acceptsLocalInput: { [weak self] in
+            guard let self else { return false }
+            return self.pendingControlStep != nil || self.controlRun?.isAwaitingClarification == true
+        },
+        onSignal: { [weak self] in self?.handleControlInput($0) }
+    )
     private var controlRun: ControlRunEngine?
     private var controlExecutionTask: Task<Void, Never>?
     private var controlPreparationTask: Task<Void, Never>?
@@ -2912,6 +2920,7 @@ final class SaysoAppModel: ObservableObject {
             controlStatus = "Try now expected Open Calculator."
             return
         }
+        guard !isControlPaused else { return }
         if let run = controlRun, run.isAwaitingClarification, controlExecutionTask == nil {
             do {
                 if try run.answerClarification(command) {
@@ -2935,6 +2944,9 @@ final class SaysoAppModel: ObservableObject {
             let target = try controlTarget()
             let cycle = try JevControlRunState(goal: command)
             _ = try ControlRunEngine.validatedCalculatorTask(for: cycle)
+            guard controlInputMonitor.start() else {
+                throw SaysoError.permissionDenied("Input Monitoring for Desktop Control")
+            }
             let preparationID = UUID()
             controlPreparationID = preparationID
             controlStatus = "Preparing control command"
@@ -2959,7 +2971,11 @@ final class SaysoAppModel: ObservableObject {
                         cycle: cycle, target: target, applications: applications, isTryNow: isTryNow
                     )
                     self.controlRun = run
-                    self.executeControlRun(run)
+                    if self.isControlPaused {
+                        run.pauseForUserTakeover()
+                    } else {
+                        self.executeControlRun(run)
+                    }
                 } catch {
                     self.controlStatus = error.localizedDescription
                     self.finishControlRun(.failed)
@@ -2976,7 +2992,7 @@ final class SaysoAppModel: ObservableObject {
             if let run = controlRun { requestControlCancellation(run, status: "Desktop control disabled.") }
             return
         }
-        guard let step = pendingControlStep, let run = controlRun else { return }
+        guard !isControlPaused, let step = pendingControlStep, let run = controlRun else { return }
         clearPendingControlStep()
         executeControlRun(run, approving: step.id)
     }
@@ -3017,19 +3033,47 @@ final class SaysoAppModel: ObservableObject {
             moduleEvents.subscribe(ControlCancelRequested.self) { [weak self] _ in
                 MainActor.assumeIsolated { self?.cancelControl() }
             },
+            moduleEvents.subscribe(ControlResumeRequested.self) { [weak self] _ in
+                MainActor.assumeIsolated { self?.resumeControl() }
+            },
             moduleEvents.subscribe(ControlClarificationChosen.self) { [weak self] chosen in
                 MainActor.assumeIsolated { self?.runControl(chosen.choice) }
             },
         ]
     }
 
-    func cancelControl() {
+    private func handleControlInput(_ signal: ControlInputMonitor.Signal) {
+        switch signal {
+        case .takeover:
+            guard !isControlPaused, controlRun != nil || controlPreparationTask != nil else { return }
+            if let run = controlRun, !run.pauseForUserTakeover() { return }
+            isControlPaused = true
+            clearPendingControlStep()
+            controlStatus = "Control paused after keyboard or mouse input."
+            moduleEvents.publish(ControlRunPaused())
+        case .emergencyCancel:
+            cancelControl(status: "Control cancelled by Esc Esc.")
+        case .unavailable:
+            cancelControl(status: "Control cancelled because input monitoring stopped.")
+        }
+    }
+
+    func resumeControl() {
+        guard isControlPaused, desktopControlEnabled() else { return }
+        if let run = controlRun, !run.resumeAfterUserTakeover() { return }
+        isControlPaused = false
+        controlStatus = "Resuming Control"
+        controlCoordinator.plan(reason: "Resuming")
+        if let run = controlRun { executeControlRun(run) }
+    }
+
+    func cancelControl(status: String = "Control command cancelled.") {
         clearPendingControlStep()
         if controlPreparationTask != nil {
             controlPreparationTask?.cancel()
             controlPreparationTask = nil
             controlPreparationID = nil
-            controlStatus = "Control command cancelled."
+            controlStatus = status
             endControl(.cancelled, message: controlStatus)
             return
         }
@@ -3037,7 +3081,7 @@ final class SaysoAppModel: ObservableObject {
             controlStatus = "No active control task"
             return
         }
-        requestControlCancellation(run, status: "Cancellation requested. Current macOS action may still finish.")
+        requestControlCancellation(run, status: status)
     }
 
     private func makeControlRun(
@@ -3069,7 +3113,10 @@ final class SaysoAppModel: ObservableObject {
                 }
                 return entry
             },
-            onStatus: { [weak self] status in self?.controlStatus = status },
+            onStatus: { [weak self] status in
+                guard let self, !self.isControlPaused else { return }
+                self.controlStatus = status
+            },
             onPlanned: { [weak self] reason in self?.controlCoordinator.plan(reason: reason) }
         )
     }
@@ -3112,7 +3159,7 @@ final class SaysoAppModel: ObservableObject {
     }
 
     private func executeControlRun(_ run: ControlRunEngine, approving stepID: UUID? = nil) {
-        guard controlRun === run, controlExecutionTask == nil else { return }
+        guard controlRun === run, controlExecutionTask == nil, !isControlPaused else { return }
         guard desktopControlEnabled() else {
             requestControlCancellation(run, status: "Desktop control disabled.")
             return
@@ -3124,15 +3171,26 @@ final class SaysoAppModel: ObservableObject {
             self.controlExecutionTask = nil
             switch outcome {
             case let .review(step):
+                guard run.pendingReviewID == step.id else {
+                    self.executeControlRun(run)
+                    return
+                }
                 self.pendingControlStep = step
                 self.controlStatus = "Review required: \(step.reason)"
                 self.controlCoordinator.requestReview(reason: step.reason)
             case let .clarification(question):
+                guard run.isAwaitingClarification else {
+                    self.executeControlRun(run)
+                    return
+                }
                 self.controlStatus = question.question
                 self.moduleEvents.publish(question)
             case let .finished(result, message):
                 self.controlStatus = message
                 self.finishControlRun(result)
+            case .paused:
+                // Resume may arrive while the cancelled planner is unwinding.
+                if !self.isControlPaused { self.executeControlRun(run) }
             case .unchanged:
                 break
             }
@@ -3148,6 +3206,8 @@ final class SaysoAppModel: ObservableObject {
     /// The only place a Control run is announced as finished; the coordinator ignores later calls for the same run,
     /// so a cancel followed by a late completion cannot show "completed" after the user cancelled.
     private func endControl(_ outcome: ControlRunFinished.Outcome, message: String) {
+        controlInputMonitor.stop()
+        isControlPaused = false
         pendingControlStep = nil
         controlCoordinator.end(outcome, message: message)
     }
@@ -4702,16 +4762,12 @@ private struct ControlWorkspace: View {
                                         .strokeBorder(LinearGradient(colors: [Color.black.opacity(0.8), Color.white.opacity(0.06)], startPoint: .top, endPoint: .bottom), lineWidth: 1)
                                 )
 
-                            Button {
-                                model.runControl(command)
-                            } label: {
-                                Label("Run", systemImage: "arrow.up.right")
+                            ControlRunButtons(isPaused: model.isControlPaused) {
+                                if model.isControlPaused { model.resumeControl() }
+                                else { model.runControl(command) }
+                            } cancel: {
+                                model.cancelControl()
                             }
-                            .buttonStyle(.borderedProminent)
-                            .tint(SaysoPalette.cobalt)
-
-                            Button("Cancel", role: .cancel) { model.cancelControl() }
-                                .buttonStyle(.bordered)
                         }
                         .disabled(!model.settings.desktopControlEnabled)
 

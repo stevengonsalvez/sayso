@@ -1,0 +1,153 @@
+import AppKit
+import CoreGraphics
+import Foundation
+
+/// Listen-only tap and double-Escape design inspired by Freefall (MIT),
+/// Copyright (c) 2026 Freefall contributors, revision 38935eb473e6.
+@MainActor
+public final class ControlInputMonitor {
+    public enum Signal: Equatable {
+        case takeover
+        case emergencyCancel
+        case unavailable
+    }
+
+    private static let types: [CGEventType] = [
+        .keyDown, .flagsChanged, .leftMouseDown, .rightMouseDown, .otherMouseDown,
+        .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged, .scrollWheel,
+    ]
+    private let onSignal: (Signal) -> Void
+    private let acceptsLocalInput: () -> Bool
+    private var tap: CFMachPort?
+    private var source: CFRunLoopSource?
+    private var input = ControlInputClassifier()
+
+    public init(acceptsLocalInput: @escaping () -> Bool, onSignal: @escaping (Signal) -> Void) {
+        self.acceptsLocalInput = acceptsLocalInput
+        self.onSignal = onSignal
+    }
+
+    public func start() -> Bool {
+        guard tap == nil else { return true }
+        guard CGPreflightListenEventAccess() else { return false }
+        let mask = Self.types.reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
+        guard let tap = CGEvent.tapCreate(
+            tap: .cgAnnotatedSessionEventTap, place: .headInsertEventTap, options: .listenOnly,
+            eventsOfInterest: mask, callback: Self.receive,
+            userInfo: Unmanaged.passUnretained(self).toOpaque()
+        ) else { return false }
+        guard let source = CFMachPortCreateRunLoopSource(nil, tap, 0) else {
+            CFMachPortInvalidate(tap)
+            return false
+        }
+        self.tap = tap
+        self.source = source
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        return true
+    }
+
+    public func stop() {
+        if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
+        if let tap { CFMachPortInvalidate(tap) }
+        source = nil
+        tap = nil
+        input = ControlInputClassifier()
+    }
+
+    private static let receive: CGEventTapCallBack = { _, type, event, context in
+        if let context {
+            let monitor = Unmanaged<ControlInputMonitor>.fromOpaque(context).takeUnretainedValue()
+            let sample = ControlInputSample(type, event: event)
+            // This tap runs on the main run loop. Keep pause synchronous with input delivery.
+            MainActor.assumeIsolated { monitor.handle(sample) }
+        }
+        return Unmanaged.passUnretained(event)
+    }
+
+    private func handle(_ sample: ControlInputSample) {
+        if sample.type == .tapDisabledByTimeout || sample.type == .tapDisabledByUserInput {
+            onSignal(.unavailable)
+            return
+        }
+        if let signal = input.observe(sample, allowLocal: acceptsLocalInput() && targetsSayso(sample)) {
+            onSignal(signal)
+        }
+    }
+
+    private func targetsSayso(_ sample: ControlInputSample) -> Bool {
+        if sample.target != 0 { return sample.target == Int64(ProcessInfo.processInfo.processIdentifier) }
+        if sample.type == .keyDown || sample.type == .flagsChanged { return NSApp.isActive }
+        if sample.window > 0 { return NSApp.window(withWindowNumber: sample.window) != nil }
+        // Annotated taps can omit a target, including over nonactivating panels.
+        let point = NSPoint(x: sample.point.x, y: CGDisplayBounds(CGMainDisplayID()).height - sample.point.y)
+        let window = NSWindow.windowNumber(at: point, belowWindowWithWindowNumber: 0)
+        return window > 0 && NSApp.window(withWindowNumber: window) != nil
+    }
+}
+
+struct ControlInputSample: Sendable {
+    let type: CGEventType
+    let time: CGEventTimestamp
+    let hardware: Bool
+    let escape: Bool
+    let repeats: Bool
+    let target: Int64
+    let window: Int
+    let point: CGPoint
+
+    init(_ type: CGEventType, event: CGEvent) {
+        self.type = type
+        time = event.timestamp
+        // Reject process-posted events even when they use the HID state table.
+        hardware = event.getIntegerValueField(.eventSourceUnixProcessID) == 0
+            && event.getIntegerValueField(.eventSourceStateID) == Int64(CGEventSourceStateID.hidSystemState.rawValue)
+        escape = type == .keyDown && event.getIntegerValueField(.keyboardEventKeycode) == 53
+        repeats = escape && event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+        target = event.getIntegerValueField(.eventTargetUnixProcessID)
+        window = Int(event.getIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent))
+        point = event.location
+    }
+}
+
+struct ControlInputClassifier {
+    private let second: UInt64 = 1_000_000_000
+    private var lastEscape: UInt64?
+    private var motionStart: UInt64?
+    private var motionCount = 0
+
+    mutating func observe(_ sample: ControlInputSample, allowLocal: @autoclosure () -> Bool = false) -> ControlInputMonitor.Signal? {
+        guard sample.hardware else { return nil }
+        let time = sample.time
+        if sample.escape {
+            guard !sample.repeats else { return nil }
+            if let previous = lastEscape, time >= previous, time - previous <= second {
+                lastEscape = nil
+                return .emergencyCancel
+            }
+            lastEscape = time
+            return .takeover
+        }
+        guard !allowLocal() else {
+            motionStart = nil
+            return nil
+        }
+        switch sample.type {
+        case .mouseMoved:
+            // Ignore isolated pointer jitter. Use event timestamps even if delivery is delayed.
+            if let start = motionStart, time >= start, time - start <= second / 4 {
+                motionCount += 1
+            } else {
+                motionStart = time
+                motionCount = 1
+            }
+            guard motionCount >= 3 else { return nil }
+            motionStart = nil
+            return .takeover
+        case .keyDown, .flagsChanged, .leftMouseDown, .rightMouseDown, .otherMouseDown,
+             .leftMouseDragged, .rightMouseDragged, .otherMouseDragged, .scrollWheel:
+            return .takeover
+        default:
+            return nil
+        }
+    }
+}
