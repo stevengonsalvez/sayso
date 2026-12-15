@@ -960,7 +960,7 @@ final class SaysoAppModel: ObservableObject {
             controlStatus = "Choose Control before Try now. Nothing executed."
             return
         case .enableDesktopControl:
-            controlStatus = "Try now needs Desktop Control enabled in Settings. Nothing executed."
+            controlStatus = "Try now needs Desktop Control enabled in the Control pane. Nothing executed."
             return
         case .accessibilityPermission:
             controlStatus = "Try now needs Accessibility permission. Nothing executed."
@@ -2879,7 +2879,7 @@ final class SaysoAppModel: ObservableObject {
 
     private func desktopControlEnabled() -> Bool {
         guard settings.desktopControlEnabled else {
-            controlStatus = "Enable desktop control in Settings before acting."
+            controlStatus = "Enable Desktop Control in the Control pane before acting."
             return false
         }
         return true
@@ -4863,6 +4863,17 @@ private struct ControlWorkspace: View {
                 SaysoSectionHeader(text: "Command & Actions")
                 SaysoCard {
                     VStack(alignment: .leading, spacing: 14) {
+                        Toggle("Enable Desktop Control", isOn: Binding(
+                            get: { model.settings.desktopControlEnabled },
+                            set: { model.setAutomation($0) }
+                        ))
+                        .toggleStyle(.switch)
+                        .accessibilityIdentifier("settings-desktop-control-toggle")
+
+                        Text("Sayso can move the pointer and press keys in other apps. Risky steps show review cards.")
+                            .font(.caption)
+                            .foregroundStyle(SaysoPalette.muted)
+
                         HStack(spacing: 12) {
                             Button {
                                 model.captureDesktop()
@@ -4907,7 +4918,7 @@ private struct ControlWorkspace: View {
                         .disabled(!model.settings.desktopControlEnabled)
 
                         if !model.settings.desktopControlEnabled {
-                            Label("Enable desktop control in Settings before acting.", systemImage: "lock.fill")
+                            Label("Enable Desktop Control above before acting.", systemImage: "lock.fill")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(SaysoPalette.muted)
                         }
