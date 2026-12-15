@@ -6,7 +6,7 @@ import Testing
 @MainActor
 @Suite struct ControlPerceptionRenderTests {
     @Test func renderSanitizedWindowPreviewBeforeAndAfter() throws {
-        guard let directory = ProcessInfo.processInfo.environment["SAYSO_PERCEPTION_PNG_DIR"] else { return }
+        let directory = ProcessInfo.processInfo.environment["SAYSO_PERCEPTION_PNG_DIR"]
         let example = ImageRenderer(content:
             VStack(alignment: .leading, spacing: 10) {
                 Label("Fixture Checklist", systemImage: "checklist").font(.title2.bold())
@@ -25,7 +25,7 @@ import Testing
         try render(named: "after", in: directory, showPreview: true, image: sample)
     }
 
-    private func render(named name: String, in directory: String, showPreview: Bool, image: CGImage?) throws {
+    private func render(named name: String, in directory: String?, showPreview: Bool, image: CGImage?) throws {
         let content = VStack(alignment: .leading, spacing: 18) {
             SaysoSectionHeader(text: "Control Status")
             SaysoCard {
@@ -52,7 +52,9 @@ import Testing
         host.cacheDisplay(in: host.bounds, to: bitmap)
         let png = try #require(bitmap.representation(using: .png, properties: [:]))
         #expect(png.count > 10_000)
-        let url = URL(fileURLWithPath: directory).appendingPathComponent("control-perception-\(name).png")
-        try png.write(to: url)
+        if let directory {
+            let url = URL(fileURLWithPath: directory).appendingPathComponent("control-perception-\(name).png")
+            try png.write(to: url)
+        }
     }
 }

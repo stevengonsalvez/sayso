@@ -6,14 +6,14 @@ import Carbon
 @MainActor
 public enum ControlWindowCapture {
     /// Resolve only the focused window of the chosen process. A geometry collision refuses the binding.
-    public static func bindFocusedWindow(of application: NSRunningApplication) throws -> ControlWindowBinding {
+    public static func bindFocusedWindow(of application: NSRunningApplication) async throws -> ControlWindowBinding {
         let pid = application.processIdentifier
         guard !application.isTerminated, application.activationPolicy == .regular,
               let bundleID = application.bundleIdentifier,
               let start = TextOutputTargetIdentity.processStartTime(of: pid) else {
             throw ControlPerceptionError.unavailable
         }
-        let (_, _, windowID, _) = try focusedWindow(pid: pid)
+        let windowID = try await checkAX { try focusedWindow(pid: pid).2 }
         guard TextOutputTargetIdentity.processStartTime(of: pid) == start else {
             throw ControlPerceptionError.staleWindow
         }
@@ -22,7 +22,9 @@ public enum ControlWindowCapture {
         )
     }
 
-    static func inspect(_ binding: ControlWindowBinding) throws -> ControlPerception.Window {
+    static func inspect(
+        _ binding: ControlWindowBinding, _ verification: ControlPerception.Verification
+    ) async throws -> ControlPerception.Window {
         guard CGPreflightScreenCaptureAccess() else { throw ControlPerceptionError.screenPermissionRequired }
         let pid = binding.processIdentifier
         guard let application = NSRunningApplication(processIdentifier: pid), !application.isTerminated,
@@ -31,19 +33,10 @@ public enum ControlWindowCapture {
               TextOutputTargetIdentity.processStartTime(of: pid) == binding.processStart else {
             throw ControlPerceptionError.staleWindow
         }
-        guard !IsSecureEventInputEnabled() else { throw ControlPerceptionError.protectedContent }
-        let (root, window, id, bounds) = try focusedWindow(pid: pid)
-        guard id == binding.windowID else { throw ControlPerceptionError.staleWindow }
-        let focused = try element(kAXFocusedUIElementAttribute, from: root)
-        try checkRole(focused, pid: pid)
-        try checkSecureDescendants(of: window, pid: pid)
-        guard !IsSecureEventInputEnabled() else { throw ControlPerceptionError.protectedContent }
-        let (_, currentWindow, currentID, currentBounds) = try focusedWindow(pid: pid)
-        guard CFEqual(currentWindow, window), currentID == id, currentBounds == bounds,
-              CFEqual(try element(kAXFocusedUIElementAttribute, from: root), focused),
-              TextOutputTargetIdentity.processStartTime(of: pid) == binding.processStart else {
-            throw ControlPerceptionError.staleWindow
+        let bounds = try await checkAX {
+            try verifiedBounds(binding, verification: verification)
         }
+        guard CGPreflightScreenCaptureAccess() else { throw ControlPerceptionError.screenPermissionRequired }
         var displays = [CGDirectDisplayID](repeating: 0, count: 2)
         var count: UInt32 = 0
         guard CGGetDisplaysWithRect(bounds, 2, &displays, &count) == .success, count == 1,
@@ -57,8 +50,45 @@ public enum ControlWindowCapture {
         )
     }
 
+    private static func checkAX<Value: Sendable>(
+        _ operation: @escaping @Sendable () throws -> Value
+    ) async throws -> Value {
+        try Task.checkCancellation()
+        let task = Task.detached(priority: .userInitiated) { try operation() }
+        return try await withTaskCancellationHandler {
+            let value = try await task.value
+            try Task.checkCancellation()
+            return value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    private nonisolated static func verifiedBounds(
+        _ binding: ControlWindowBinding, verification: ControlPerception.Verification
+    ) throws -> CGRect {
+        let pid = binding.processIdentifier
+        guard !IsSecureEventInputEnabled() else { throw ControlPerceptionError.secureInputActive }
+        let (root, window, id, bounds) = try focusedWindow(pid: pid)
+        guard id == binding.windowID else { throw ControlPerceptionError.staleWindow }
+        let focused = try optionalElement(kAXFocusedUIElementAttribute, from: root)
+        if let focused { try checkRole(focused, pid: pid) }
+        if verification == .full { try checkSecureDescendants(of: window, pid: pid) }
+        let (_, currentWindow, currentID, currentBounds) = try focusedWindow(pid: pid)
+        let currentFocus = try optionalElement(kAXFocusedUIElementAttribute, from: root)
+        guard CFEqual(currentWindow, window), currentID == id, currentBounds == bounds,
+              currentFocus == focused,
+              TextOutputTargetIdentity.processStartTime(of: pid) == binding.processStart else {
+            throw ControlPerceptionError.staleWindow
+        }
+        if let currentFocus { try checkRole(currentFocus, pid: pid) }
+        guard !IsSecureEventInputEnabled() else { throw ControlPerceptionError.secureInputActive }
+        return bounds
+    }
+
     static func screenshot(
-        _ window: ControlPerception.Window, _ validate: @MainActor () throws -> Void
+        _ window: ControlPerception.Window, _ validate: @MainActor () async throws -> Void,
+        _ authorize: @MainActor () throws -> Void
     ) async throws -> CGImage {
         guard CGPreflightScreenCaptureAccess() else { throw ControlPerceptionError.screenPermissionRequired }
         let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
@@ -92,7 +122,8 @@ public enum ControlWindowCapture {
             configuration.includeChildWindows = false
         }
 
-        try validate()
+        try await validate()
+        try authorize()
         // Cancelling the iterator drops a late framework callback without publishing its pixels.
         let (frames, continuation) = AsyncThrowingStream<CGImage, Error>.makeStream()
         let timeout = Task {
@@ -117,11 +148,13 @@ public enum ControlWindowCapture {
         return image
     }
 
-    private static func focusedWindow(pid: pid_t) throws -> (AXUIElement, AXUIElement, CGWindowID, CGRect) {
+    private nonisolated static func focusedWindow(pid: pid_t) throws -> (AXUIElement, AXUIElement, CGWindowID, CGRect) {
         guard AXIsProcessTrusted() else { throw ControlPerceptionError.unavailable }
         let root = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(root, 0.15)
-        let window = try element(kAXFocusedWindowAttribute, from: root)
+        guard let window = try optionalElement(kAXFocusedWindowAttribute, from: root) else {
+            throw ControlPerceptionError.staleWindow
+        }
         AXUIElementSetMessagingTimeout(window, 0.15)
         var origin = CGPoint.zero
         var size = CGSize.zero
@@ -153,28 +186,34 @@ public enum ControlWindowCapture {
         return (root, window, id, bounds)
     }
 
-    private static func checkSecureDescendants(of window: AXUIElement, pid: pid_t) throws {
+    private nonisolated static func checkSecureDescendants(of window: AXUIElement, pid: pid_t) throws {
         var pending = [window]
         var visited = Set<AXUIElement>()
         let deadline = ContinuousClock.now + .milliseconds(750)
         while let item = pending.popLast() {
+            try Task.checkCancellation()
             guard visited.insert(item).inserted else { continue }
-            guard visited.count <= 512, ContinuousClock.now < deadline else { throw ControlPerceptionError.protectedContent }
+            guard visited.count <= 512, ContinuousClock.now < deadline else {
+                throw ControlPerceptionError.verificationLimit
+            }
             try checkRole(item, pid: pid)
             if let children = try attribute(kAXChildrenAttribute, from: item) {
-                guard let elements = children as? [AXUIElement],
-                      pending.count + elements.count <= 512 else { throw ControlPerceptionError.protectedContent }
+                guard let elements = children as? [AXUIElement] else {
+                    throw ControlPerceptionError.verificationUnavailable
+                }
+                guard pending.count + elements.count <= 512 else { throw ControlPerceptionError.verificationLimit }
                 pending.append(contentsOf: elements)
             }
         }
+        guard ContinuousClock.now < deadline else { throw ControlPerceptionError.verificationLimit }
     }
 
-    private static func checkRole(_ item: AXUIElement, pid: pid_t) throws {
+    private nonisolated static func checkRole(_ item: AXUIElement, pid: pid_t) throws {
         AXUIElementSetMessagingTimeout(item, 0.15)
         var owner: pid_t = 0
         guard AXUIElementGetPid(item, &owner) == .success, owner == pid,
               let role = try attribute(kAXRoleAttribute, from: item) as? String, !role.isEmpty else {
-            throw ControlPerceptionError.protectedContent
+            throw ControlPerceptionError.verificationUnavailable
         }
         let subrole = try attribute(kAXSubroleAttribute, from: item) as? String ?? ""
         guard !AXCandidateCapturePolicy.isProtected(role: role, subrole: subrole) else {
@@ -182,18 +221,20 @@ public enum ControlWindowCapture {
         }
     }
 
-    private static func attribute(_ name: String, from item: AXUIElement) throws -> CFTypeRef? {
+    private nonisolated static func attribute(_ name: String, from item: AXUIElement) throws -> CFTypeRef? {
+        try Task.checkCancellation()
         var value: CFTypeRef?
         switch AXUIElementCopyAttributeValue(item, name as CFString, &value) {
         case .success: return value
         case .attributeUnsupported, .noValue: return nil
-        default: throw ControlPerceptionError.protectedContent
+        default: throw ControlPerceptionError.verificationUnavailable
         }
     }
 
-    private static func element(_ name: String, from item: AXUIElement) throws -> AXUIElement {
-        guard let value = try attribute(name, from: item), CFGetTypeID(value) == AXUIElementGetTypeID() else {
-            throw ControlPerceptionError.unavailable
+    private nonisolated static func optionalElement(_ name: String, from item: AXUIElement) throws -> AXUIElement? {
+        guard let value = try attribute(name, from: item) else { return nil }
+        guard CFGetTypeID(value) == AXUIElementGetTypeID() else {
+            throw ControlPerceptionError.verificationUnavailable
         }
         return unsafeDowncast(value, to: AXUIElement.self)
     }

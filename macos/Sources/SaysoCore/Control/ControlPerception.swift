@@ -31,6 +31,9 @@ public enum ControlPerceptionError: Error, Equatable {
     case screenPermissionRequired
     case unavailable
     case protectedContent
+    case secureInputActive
+    case verificationLimit
+    case verificationUnavailable
     case privateApplication
     case consentRequired
     case staleWindow
@@ -39,7 +42,7 @@ public enum ControlPerceptionError: Error, Equatable {
 
 @MainActor
 public final class ControlPerception {
-    struct Window: Equatable {
+    struct Window: Equatable, Sendable {
         let binding: ControlWindowBinding
         let bounds: CGRect
         let displayID: CGDirectDisplayID
@@ -59,8 +62,15 @@ public final class ControlPerception {
         let instant: ContinuousClock.Instant
     }
 
-    private let inspect: @MainActor (ControlWindowBinding) throws -> Window
-    private let screenshot: @MainActor (Window, @MainActor () throws -> Void) async throws -> CGImage
+    enum Verification: Equatable, Sendable {
+        case identity
+        case full
+    }
+
+    private let inspect: @MainActor (ControlWindowBinding, Verification) async throws -> Window
+    private let screenshot: @MainActor (
+        Window, @MainActor () async throws -> Void, @MainActor () throws -> Void
+    ) async throws -> CGImage
     private let now: @MainActor () -> ContinuousClock.Instant
     private let isPrivate: @MainActor (String) -> Bool
     private var consent: ControlWindowBinding?
@@ -79,8 +89,10 @@ public final class ControlPerception {
     }
 
     init(
-        inspect: @escaping @MainActor (ControlWindowBinding) throws -> Window,
-        screenshot: @escaping @MainActor (Window, @MainActor () throws -> Void) async throws -> CGImage,
+        inspect: @escaping @MainActor (ControlWindowBinding, Verification) async throws -> Window,
+        screenshot: @escaping @MainActor (
+            Window, @MainActor () async throws -> Void, @MainActor () throws -> Void
+        ) async throws -> CGImage,
         isPrivate: @escaping @MainActor (String) -> Bool,
         now: @escaping @MainActor () -> ContinuousClock.Instant = { .now }
     ) {
@@ -92,8 +104,13 @@ public final class ControlPerception {
 
     /// Call only after the user explicitly chooses local preview for this binding.
     public func grantPreview(for binding: ControlWindowBinding) throws {
-        revoke()
-        guard !isPrivate(binding.bundleIdentifier) else { throw ControlPerceptionError.privateApplication }
+        guard !isPrivate(binding.bundleIdentifier) else {
+            revoke()
+            throw ControlPerceptionError.privateApplication
+        }
+        if consent != binding { revoke() }
+        discardFrame()
+        revision = UUID()
         consent = binding
     }
 
@@ -101,6 +118,11 @@ public final class ControlPerception {
         consent = nil
         revision = UUID()
         sample = nil
+        discardFrame()
+    }
+
+    /// Drop preview pixels and export consent while retaining the local luma baseline.
+    public func discardFrame() {
         preview = nil
         exportConsent = nil
     }
@@ -109,19 +131,22 @@ public final class ControlPerception {
         guard !capturing else { throw ControlPerceptionError.busy }
         capturing = true
         defer { capturing = false }
-        preview = nil
-        exportConsent = nil
+        discardFrame()
         let revision = revision
         do {
             try checkAccess(binding, revision: revision)
-            let window = try inspect(binding)
+            let window = try await inspect(binding, .identity)
+            try checkAccess(binding, revision: revision)
             guard window.binding == binding else { throw ControlPerceptionError.staleWindow }
             let captureBegan = now()
-            let image = try await screenshot(window) {
-                try self.validate(window, revision: revision)
-            }
+            let image = try await screenshot(window, {
+                try await self.validate(window, revision: revision, verification: .full)
+            }, {
+                try self.checkAccess(binding, revision: revision)
+            })
             let capturedAt = Date()
-            try validate(window, revision: revision)
+            try await validate(window, revision: revision, verification: .full)
+            try checkAccess(binding, revision: revision)
             guard now() - captureBegan < .seconds(5),
                   let luma = Self.lumaThumbnail(image) else { throw ControlPerceptionError.unavailable }
 
@@ -145,41 +170,51 @@ public final class ControlPerception {
     }
 
     /// For on-device display only. A local preview grant never authorizes planner transport.
-    public func localPreview(of frame: ControlPerceptionFrame) throws -> CGImage {
-        try validatedPreview(of: frame).image
+    public func localPreview(of frame: ControlPerceptionFrame) async throws -> CGImage {
+        try await withValidatedPreview(of: frame, verification: .identity) { $0 }
     }
 
     /// Call only from a distinct user confirmation for this exact frame and destination.
-    public func authorizeExport(of frame: ControlPerceptionFrame, to destination: String) throws {
+    public func authorizeExport(of frame: ControlPerceptionFrame, to destination: String) async throws {
         exportConsent = nil
         guard !destination.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw ControlPerceptionError.consentRequired
         }
-        _ = try validatedPreview(of: frame)
-        exportConsent = (frame.id, destination)
+        try await withValidatedPreview(of: frame, verification: .identity) { _ in
+            self.exportConsent = (frame.id, destination)
+        }
     }
 
     /// The consumer must hand off immediately. Queued work needs a new grant and revalidation.
     public func withAuthorizedExport(
         of frame: ControlPerceptionFrame, to destination: String, _ consume: (CGImage) throws -> Void
-    ) throws {
+    ) async throws {
         let authorized = exportConsent?.frame == frame.id && exportConsent?.destination == destination
         exportConsent = nil
         guard authorized else { throw ControlPerceptionError.consentRequired }
-        try consume(validatedPreview(of: frame).image)
+        try await withValidatedPreview(of: frame, verification: .full, consume)
     }
 
-    private func validatedPreview(of frame: ControlPerceptionFrame) throws -> Preview {
-        guard let preview, preview.frame == frame, now() - preview.instant < .seconds(5) else {
+    private func withValidatedPreview<Value>(
+        of frame: ControlPerceptionFrame, verification: Verification, _ consume: (CGImage) throws -> Value
+    ) async throws -> Value {
+        guard let candidate = preview, candidate.frame == frame, now() - candidate.instant < .seconds(5) else {
             throw ControlPerceptionError.staleWindow
         }
-        try validate(preview.window, revision: revision)
-        return preview
+        let revision = revision
+        try await validate(candidate.window, revision: revision, verification: verification)
+        try checkAccess(frame.binding, revision: revision)
+        guard preview?.frame == frame, now() - candidate.instant < .seconds(5) else {
+            throw ControlPerceptionError.staleWindow
+        }
+        return try consume(candidate.image)
     }
 
-    private func validate(_ window: Window, revision: UUID) throws {
+    private func validate(_ window: Window, revision: UUID, verification: Verification) async throws {
         try checkAccess(window.binding, revision: revision)
-        guard try inspect(window.binding) == window else { throw ControlPerceptionError.staleWindow }
+        let current = try await inspect(window.binding, verification)
+        try checkAccess(window.binding, revision: revision)
+        guard current == window else { throw ControlPerceptionError.staleWindow }
     }
 
     private func checkAccess(_ binding: ControlWindowBinding, revision: UUID) throws {

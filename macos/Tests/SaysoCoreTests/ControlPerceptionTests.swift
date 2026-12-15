@@ -74,15 +74,62 @@ import Testing
         let perception = fixture.perception()
         try perception.grantPreview(for: fixture.binding)
         let first = try #require(try await perception.capture(binding: fixture.binding))
+        try perception.grantPreview(for: fixture.binding)
         let unchanged = try await perception.capture(binding: fixture.binding)
         #expect(unchanged == nil)
-        #expect(throws: ControlPerceptionError.staleWindow) { try perception.localPreview(of: first) }
+        await #expect(throws: ControlPerceptionError.staleWindow) { try await perception.localPreview(of: first) }
         fixture.white = 1
         let changed = try #require(try await perception.capture(binding: fixture.binding))
         #expect(changed.id != first.id)
         fixture.instant += .seconds(2)
         let heartbeat = try #require(try await perception.capture(binding: fixture.binding))
         #expect(heartbeat.id != changed.id)
+    }
+
+    @Test func revocationDuringPreflightNeverStartsScreenshot() async throws {
+        let fixture = Fixture()
+        let perception = fixture.perception()
+        try perception.grantPreview(for: fixture.binding)
+        fixture.onInspect = { verification in
+            guard verification == .full else { return }
+            await Task.yield()
+            perception.revoke()
+        }
+        await #expect(throws: ControlPerceptionError.consentRequired) {
+            try await perception.capture(binding: fixture.binding)
+        }
+        #expect(fixture.captures == 0)
+    }
+
+    @Test func privacyChangeDuringExportVerificationPreventsHandoff() async throws {
+        let fixture = Fixture()
+        let perception = fixture.perception()
+        try perception.grantPreview(for: fixture.binding)
+        let frame = try #require(try await perception.capture(binding: fixture.binding))
+        _ = try await perception.localPreview(of: frame)
+        #expect(fixture.verifications == [.identity, .full, .full, .identity])
+        try await perception.authorizeExport(of: frame, to: "Fixture destination")
+        fixture.onInspect = { [unowned fixture] verification in
+            guard verification == .full else { return }
+            await Task.yield()
+            fixture.isPrivate = true
+        }
+        await #expect(throws: ControlPerceptionError.privateApplication) {
+            try await perception.withAuthorizedExport(of: frame, to: "Fixture destination") { _ in
+                Issue.record("Privacy changed before transport handoff.")
+            }
+        }
+    }
+
+    @Test func verificationLimitIsDistinctFromProtectedContent() async throws {
+        let fixture = Fixture()
+        let perception = fixture.perception()
+        try perception.grantPreview(for: fixture.binding)
+        fixture.verificationLimit = true
+        await #expect(throws: ControlPerceptionError.verificationLimit) {
+            try await perception.capture(binding: fixture.binding)
+        }
+        #expect(fixture.captures == 0)
     }
 
     @Test func frameTransformUsesDownscaledPixelsAndQuartzOrigin() async throws {
@@ -100,19 +147,19 @@ import Testing
         let perception = fixture.perception()
         try perception.grantPreview(for: fixture.binding)
         let frame = try #require(try await perception.capture(binding: fixture.binding))
-        #expect(try perception.localPreview(of: frame).width == 80)
+        #expect(try await perception.localPreview(of: frame).width == 80)
         var sends = 0
-        #expect(throws: ControlPerceptionError.consentRequired) {
-            try perception.withAuthorizedExport(of: frame, to: "Fixture destination") { _ in sends += 1 }
+        await #expect(throws: ControlPerceptionError.consentRequired) {
+            try await perception.withAuthorizedExport(of: frame, to: "Fixture destination") { _ in sends += 1 }
         }
-        try perception.authorizeExport(of: frame, to: "Fixture destination")
-        #expect(throws: ControlPerceptionError.consentRequired) {
-            try perception.withAuthorizedExport(of: frame, to: "Changed destination") { _ in sends += 1 }
+        try await perception.authorizeExport(of: frame, to: "Fixture destination")
+        await #expect(throws: ControlPerceptionError.consentRequired) {
+            try await perception.withAuthorizedExport(of: frame, to: "Changed destination") { _ in sends += 1 }
         }
-        try perception.authorizeExport(of: frame, to: "Fixture destination")
-        try perception.withAuthorizedExport(of: frame, to: "Fixture destination") { _ in sends += 1 }
-        #expect(throws: ControlPerceptionError.consentRequired) {
-            try perception.withAuthorizedExport(of: frame, to: "Fixture destination") { _ in sends += 1 }
+        try await perception.authorizeExport(of: frame, to: "Fixture destination")
+        try await perception.withAuthorizedExport(of: frame, to: "Fixture destination") { _ in sends += 1 }
+        await #expect(throws: ControlPerceptionError.consentRequired) {
+            try await perception.withAuthorizedExport(of: frame, to: "Fixture destination") { _ in sends += 1 }
         }
         #expect(sends == 1)
     }
@@ -122,18 +169,18 @@ import Testing
         let perception = fixture.perception()
         try perception.grantPreview(for: fixture.binding)
         let frame = try #require(try await perception.capture(binding: fixture.binding))
-        try perception.authorizeExport(of: frame, to: "Fixture destination")
+        try await perception.authorizeExport(of: frame, to: "Fixture destination")
         fixture.isPrivate = true
-        #expect(throws: ControlPerceptionError.privateApplication) {
-            try perception.withAuthorizedExport(of: frame, to: "Fixture destination") { _ in
+        await #expect(throws: ControlPerceptionError.privateApplication) {
+            try await perception.withAuthorizedExport(of: frame, to: "Fixture destination") { _ in
                 Issue.record("Private frame escaped capture gate.")
             }
         }
         fixture.isPrivate = false
-        try perception.authorizeExport(of: frame, to: "Fixture destination")
+        try await perception.authorizeExport(of: frame, to: "Fixture destination")
         fixture.instant += .seconds(5)
-        #expect(throws: ControlPerceptionError.staleWindow) {
-            try perception.withAuthorizedExport(of: frame, to: "Fixture destination") { _ in
+        await #expect(throws: ControlPerceptionError.staleWindow) {
+            try await perception.withAuthorizedExport(of: frame, to: "Fixture destination") { _ in
                 Issue.record("Expired frame escaped capture gate.")
             }
         }
@@ -165,19 +212,28 @@ import Testing
         lazy var window = makeWindow(binding)
         var isPrivate = false
         var protectedContent = false
+        var verificationLimit = false
         var white: CGFloat = 0
         var captures = 0
         var instant = ContinuousClock.now
         var onCapture: () -> Void = {}
+        var onInspect: (ControlPerception.Verification) async -> Void = { _ in }
+        var verifications: [ControlPerception.Verification] = []
 
         func perception() -> ControlPerception {
             ControlPerception(
-                inspect: { _ in
+                inspect: { _, verification in
+                    self.verifications.append(verification)
+                    await self.onInspect(verification)
+                    if verification == .full, self.verificationLimit {
+                        throw ControlPerceptionError.verificationLimit
+                    }
                     guard !self.protectedContent else { throw ControlPerceptionError.protectedContent }
                     return self.window
                 },
-                screenshot: { _, validate in
-                    try validate()
+                screenshot: { _, validate, authorize in
+                    try await validate()
+                    try authorize()
                     self.captures += 1
                     let context = try #require(CGContext(
                         data: nil, width: 80, height: 40, bitsPerComponent: 8, bytesPerRow: 80,

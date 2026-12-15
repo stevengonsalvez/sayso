@@ -4820,6 +4820,30 @@ private struct VoiceOutputWorkspace: View {
     }
 }
 
+struct ControlStatusSummary: View {
+    let grounded: Bool
+    let status: String
+    let tint: Color
+
+    var body: some View {
+        HStack {
+            Label("Status", systemImage: "scope")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(tint)
+            Spacer()
+            Text(grounded ? "Grounded" : "Awaiting capture")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(tint, in: Capsule())
+        }
+        Text(status)
+            .font(.body.weight(.medium))
+            .foregroundStyle(.white)
+    }
+}
+
 private struct ControlWorkspace: View {
     @ObservedObject var model: SaysoAppModel
     @State private var command = ""

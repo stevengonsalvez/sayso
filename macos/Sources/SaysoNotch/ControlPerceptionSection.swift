@@ -43,12 +43,16 @@ struct ControlPerceptionSection: View {
             status = "Allow Screen Recording in macOS to select a window."
             return
         }
-        do {
-            let application = try model.controlTarget()
-            target = try ControlWindowCapture.bindFocusedWindow(of: application)
-            applicationName = application.localizedName ?? "Selected app"
-        } catch {
-            status = "Focus a window in another app, then return here. Window preview needs Accessibility access."
+        captureTask = Task { @MainActor in
+            defer { if !Task.isCancelled { captureTask = nil } }
+            do {
+                let application = try model.controlTarget()
+                target = try await ControlWindowCapture.bindFocusedWindow(of: application)
+                applicationName = application.localizedName ?? "Selected app"
+            } catch {
+                guard !Task.isCancelled else { return }
+                status = "Focus a window in another app, then return here. Window preview needs Accessibility access."
+            }
         }
     }
 
@@ -65,25 +69,30 @@ struct ControlPerceptionSection: View {
 
     private func preview() {
         guard let target, model.settings.desktopControlEnabled, !isPrivate else { return }
-        clear()
-        let capture = ControlPerception { [weak model] bundle in
+        stopPreview()
+        let capture = perception ?? ControlPerception { [weak model] bundle in
             guard let model, model.settings.desktopControlEnabled else { return true }
             return model.settings.controlPrivateApplications.contains(bundle)
         }
         perception = capture
         captureTask = Task { @MainActor in
-            defer { if perception === capture { captureTask = nil } }
+            defer { if !Task.isCancelled, perception === capture { captureTask = nil } }
             do {
                 try capture.grantPreview(for: target)
                 if let frame = try await capture.capture(binding: target) {
-                    image = try capture.localPreview(of: frame)
+                    let previewImage = try await capture.localPreview(of: frame)
+                    try Task.checkCancellation()
+                    image = previewImage
                     try await Task.sleep(for: .seconds(5))
+                } else {
+                    status = "Window unchanged. Try another preview in a moment."
                 }
-                clear()
+                capture.discardFrame()
+                image = nil
             } catch is CancellationError {
                 return
             } catch {
-                guard perception === capture else { return }
+                guard !Task.isCancelled, perception === capture else { return }
                 capture.revoke()
                 image = nil
                 switch error {
@@ -91,7 +100,13 @@ struct ControlPerceptionSection: View {
                     needsScreenPermission = true
                     status = "Allow Screen Recording in macOS to preview a window."
                 case ControlPerceptionError.protectedContent:
-                    status = "Preview blocked. The window contains secure content or could not be checked."
+                    status = "Preview blocked. This window contains a secure field."
+                case ControlPerceptionError.secureInputActive:
+                    status = "Preview paused while macOS secure keyboard entry is active."
+                case ControlPerceptionError.verificationLimit:
+                    status = "This window is too complex to verify safely."
+                case ControlPerceptionError.verificationUnavailable:
+                    status = "Accessibility could not verify this window safely."
                 default:
                     status = "Preview unavailable. Select a visible window entirely on one display and try again."
                 }
@@ -100,10 +115,15 @@ struct ControlPerceptionSection: View {
     }
 
     private func clear() {
-        captureTask?.cancel()
-        captureTask = nil
+        stopPreview()
         perception?.revoke()
         perception = nil
+    }
+
+    private func stopPreview() {
+        captureTask?.cancel()
+        captureTask = nil
+        perception?.discardFrame()
         image = nil
         status = nil
         needsScreenPermission = false
@@ -158,38 +178,13 @@ struct ControlPerceptionCard: View {
                     Button("Request Screen Recording Access", action: requestPermission)
                 }
                 if let image {
-                    Image(decorative: image, scale: 1)
+                    Image(image, scale: 1, label: Text("Local preview of selected window"))
                         .resizable()
                         .scaledToFit()
                         .frame(maxHeight: 240)
                         .clipShape(RoundedRectangle(cornerRadius: 8))
-                        .accessibilityLabel("Local preview of selected window")
                 }
             }
         }
-    }
-}
-
-struct ControlStatusSummary: View {
-    let grounded: Bool
-    let status: String
-    let tint: Color
-
-    var body: some View {
-        HStack {
-            Label("Status", systemImage: "scope")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(tint)
-            Spacer()
-            Text(grounded ? "Grounded" : "Awaiting capture")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.white)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 5)
-                .background(tint, in: Capsule())
-        }
-        Text(status)
-            .font(.body.weight(.medium))
-            .foregroundStyle(.white)
     }
 }
