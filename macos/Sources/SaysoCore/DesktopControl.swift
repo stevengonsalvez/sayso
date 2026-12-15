@@ -1432,6 +1432,7 @@ public final class AXDesktopController: @unchecked Sendable {
             guard let event = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1, wheel1: Int32(lines), wheel2: 0, wheel3: 0) else {
                 throw SaysoError.unavailable("Scroll event")
             }
+            ControlEventOrigin.markAsSayso(event)
             event.post(tap: .cghidEventTap)
         case let .press(elementID, expectedFingerprint):
             guard before.fingerprint == expectedFingerprint else { throw SaysoError.staleTarget }

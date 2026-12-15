@@ -482,6 +482,7 @@ public final class AXCandidateCapture: @unchecked Sendable {
             throw SaysoError.unavailable("Pointer event")
         }
         event.flags = []
+        ControlEventOrigin.markAsSayso(event)
         event.post(tap: .cghidEventTap)
     }
 
@@ -511,6 +512,8 @@ public final class AXCandidateCapture: @unchecked Sendable {
         mouseUp.flags = []
         mouseDown.setIntegerValueField(.mouseEventClickState, value: 1)
         mouseUp.setIntegerValueField(.mouseEventClickState, value: 1)
+        ControlEventOrigin.markAsSayso(mouseDown)
+        ControlEventOrigin.markAsSayso(mouseUp)
         mouseDown.post(tap: .cghidEventTap)
         try? await Task.sleep(for: .milliseconds(15))
         mouseUp.post(tap: .cghidEventTap)

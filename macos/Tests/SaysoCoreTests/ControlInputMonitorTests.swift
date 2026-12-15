@@ -25,6 +25,19 @@ struct ControlInputMonitorTests {
         #expect(input.observe(ControlInputSample(.keyDown, event: try event(escape: true, at: 1_000_000_002))) == .takeover)
     }
 
+    @Test func saysoTaggedHIDInputWithNoSourcePIDDoesNotPauseOrCountAsEscape() throws {
+        var input = ControlInputClassifier()
+        let tagged = try event(escape: true, at: 1)
+        ControlEventOrigin.markAsSayso(tagged)
+        #expect(tagged.getIntegerValueField(.eventSourceUnixProcessID) == 0)
+        #expect(tagged.getIntegerValueField(.eventSourceUserData) == 0x53_41_59_53_4F)
+        for type: CGEventType in [.keyDown, .leftMouseDown, .scrollWheel, .mouseMoved] {
+            #expect(input.observe(ControlInputSample(type, event: tagged)) == nil)
+        }
+        #expect(input.observe(ControlInputSample(.keyDown, event: try event(escape: true, at: 2))) == .takeover)
+        #expect(input.observe(ControlInputSample(.keyDown, event: try event(escape: true, at: 3))) == .emergencyCancel)
+    }
+
     @Test func keyboardClickDragAndScrollPauseWhileReviewControlsStayUsable() throws {
         var input = ControlInputClassifier()
         for type: CGEventType in [.keyDown, .flagsChanged, .leftMouseDown, .otherMouseDragged, .scrollWheel] {

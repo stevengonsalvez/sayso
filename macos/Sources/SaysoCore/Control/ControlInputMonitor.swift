@@ -87,6 +87,15 @@ public final class ControlInputMonitor {
     }
 }
 
+enum ControlEventOrigin {
+    // ASCII "SAYSO", also used by the targeted action poster.
+    static let saysoTag: Int64 = 0x53_41_59_53_4F
+
+    static func markAsSayso(_ event: CGEvent) {
+        event.setIntegerValueField(.eventSourceUserData, value: saysoTag)
+    }
+}
+
 struct ControlInputSample: Sendable {
     let type: CGEventType
     let time: CGEventTimestamp
@@ -100,8 +109,9 @@ struct ControlInputSample: Sendable {
     init(_ type: CGEventType, event: CGEvent) {
         self.type = type
         time = event.timestamp
-        // Reject process-posted events even when they use the HID state table.
-        hardware = event.getIntegerValueField(.eventSourceUnixProcessID) == 0
+        // Some HID posts have no source PID. Always reject Sayso's own tag.
+        hardware = event.getIntegerValueField(.eventSourceUserData) != ControlEventOrigin.saysoTag
+            && event.getIntegerValueField(.eventSourceUnixProcessID) == 0
             && event.getIntegerValueField(.eventSourceStateID) == Int64(CGEventSourceStateID.hidSystemState.rawValue)
         escape = type == .keyDown && event.getIntegerValueField(.keyboardEventKeycode) == 53
         repeats = escape && event.getIntegerValueField(.keyboardEventAutorepeat) != 0
