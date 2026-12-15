@@ -100,6 +100,11 @@ enum ControlActionEvents {
         try Task.checkCancellation()
     }
 
+    static func ownsAXElement(_ element: AXUIElement, pid: pid_t) -> Bool {
+        var elementPID: pid_t = 0
+        return AXUIElementGetPid(element, &elementPID) == .success && elementPID == pid
+    }
+
     static func ensureTextFocus(
         mayChange: Bool, isFocused: () -> Bool, requestFocus: () throws -> Void,
         verifyChange: () throws -> Void
@@ -140,5 +145,19 @@ enum ControlActionEvents {
         send(down, destination)
         defer { send(release, destination) }
         try await body()
+    }
+
+    static func sendDragSteps(
+        _ moves: [CGEvent], isolation: isolated (any Actor)? = #isolation,
+        pause: () async throws -> Void = { try await Task.sleep(for: .milliseconds(16)) },
+        revalidate: () throws -> Void, send: (CGEvent) -> Void
+    ) async throws {
+        for move in moves {
+            try await pause()
+            try revalidate()
+            send(move)
+        }
+        try await pause()
+        try revalidate()
     }
 }

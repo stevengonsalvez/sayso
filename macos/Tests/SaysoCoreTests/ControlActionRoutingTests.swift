@@ -19,6 +19,7 @@ struct ControlActionRoutingTests {
             expectedFingerprint: desktop.snapshot.fingerprint
         )
         #expect(step.action == action)
+        #expect(step.reason.contains("interruption may select the source"))
         #expect(ControlPolicy.requiresConfirmation(step))
         #expect(ControlPolicy.requiresConfirmation(.init(action: action, confidence: 1, reason: "Fixture")))
         #expect(desktop.dispatched.isEmpty)
@@ -78,6 +79,76 @@ struct ControlActionRoutingTests {
             #expect(posted.map(\.0) == [.leftMouseDown, .leftMouseUp])
             #expect(posted.map(\.1) == [point, point])
         }
+    }
+
+    @Test(arguments: [false, true])
+    func pacedDragRevalidatesEachMoveAndRelease(abort: Bool) async throws {
+        let source = CGPoint(x: 10, y: 10)
+        let midpoint = CGPoint(x: 15, y: 10)
+        let destination = CGPoint(x: 20, y: 10)
+        let down = try ControlActionEvents.mouse(.leftMouseDown, at: source)
+        let release = try ControlActionEvents.mouse(.leftMouseUp, at: source)
+        let lift = try ControlActionEvents.mouse(.leftMouseDragged, at: midpoint)
+        let drop = try ControlActionEvents.mouse(.leftMouseDragged, at: destination)
+        var trace: [String] = []
+        var releasePoint: CGPoint?
+        var checks = 0
+        do {
+            try await ControlActionEvents.gesture(
+                down: down, release: release, to: .process(42, window: 7),
+                post: { event, _ in
+                    if event.type == .leftMouseDown {
+                        trace.append("down")
+                    } else {
+                        trace.append("up")
+                        releasePoint = event.location
+                    }
+                }
+            ) {
+                try await ControlActionEvents.sendDragSteps(
+                    [lift, drop], pause: { trace.append("pause") },
+                    revalidate: {
+                        trace.append("verify")
+                        checks += 1
+                        if abort && checks == 2 { throw SaysoError.staleTarget }
+                    },
+                    send: { event in trace.append(event.location == midpoint ? "lift" : "drop") }
+                )
+                release.location = destination
+            }
+            #expect(!abort)
+        } catch SaysoError.staleTarget {
+            #expect(abort)
+        }
+        if abort {
+            #expect(trace == ["down", "pause", "verify", "lift", "pause", "verify", "up"])
+            #expect(releasePoint == source)
+        } else {
+            #expect(trace == ["down", "pause", "verify", "lift", "pause", "verify", "drop", "pause", "verify", "up"])
+            #expect(releasePoint == destination)
+        }
+    }
+
+    @Test func textTargetAXLocatorMustBelongToPinnedProcess() {
+        let pid = ProcessInfo.processInfo.processIdentifier
+        let fixture = AXUIElementCreateApplication(pid)
+        #expect(ControlActionEvents.ownsAXElement(fixture, pid: pid))
+        #expect(!ControlActionEvents.ownsAXElement(fixture, pid: pid &+ 1))
+    }
+
+    @Test(arguments: [ControlEffect.unknown, .notObserved])
+    func unobservedDragStopsWithoutOfferingAnotherReview(effect: ControlEffect) async throws {
+        let desktop = Fixture(effect: effect)
+        let run = try desktop.engine(goal: "drag Sample A to Sample B")
+        guard case let .review(step) = await run.run() else {
+            Issue.record("Expected a drag review")
+            return
+        }
+        let outcome = ControlRunEngine.Outcome.finished(.failed, message: "Drag sent. Effect unconfirmed.")
+        #expect(await run.run(approving: step.id) == outcome)
+        #expect(await run.run(approving: step.id) == outcome)
+        #expect(desktop.dispatched == [step.action])
+        #expect(desktop.plannerCalls == 0)
     }
 
     @Test(arguments: [ControlExecutionMethod.accessibilityUnconfirmed, .pidEventUnconfirmed])

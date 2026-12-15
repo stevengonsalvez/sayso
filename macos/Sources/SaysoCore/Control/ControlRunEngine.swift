@@ -302,6 +302,10 @@ public final class ControlRunEngine {
                     await session.fail()
                     return finish(.failed, "Action delivery unconfirmed.")
                 }
+                if case .drag = step.action, entry.effect == .unknown || entry.effect == .notObserved {
+                    await session.fail()
+                    return finish(.failed, "Drag sent. Effect unconfirmed.")
+                }
                 if ControlCycleCompletion.shouldComplete(after: step.action, effect: entry.effect, goal: cycle.goal)
                     || ControlLoopPolicy.completesRun(after: step.action, explicitFolderStep: isExplicitFolder)
                     || finishes && (entry.effect == .observed || entry.effect == .alreadySatisfied) {

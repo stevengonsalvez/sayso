@@ -123,6 +123,9 @@ extension AXCandidateCapture {
         } else {
             throw SaysoError.staleTarget
         }
+        guard ControlActionEvents.ownsAXElement(field, pid: application.processIdentifier) else {
+            throw SaysoError.staleTarget
+        }
         let role = stringAttribute(kAXRoleAttribute as CFString, from: field) ?? ""
         let subrole = stringAttribute(kAXSubroleAttribute as CFString, from: field) ?? ""
         guard !AXCandidateCapturePolicy.isProtected(role: role, subrole: subrole) else {
@@ -337,22 +340,23 @@ extension AXCandidateCapture {
             try await ControlActionEvents.gesture(down: down, release: release, to: route, post: { event, destination in
                 if !application.isTerminated { ControlActionEvents.post(event, to: destination) }
             }) {
-                try await Task.sleep(for: .milliseconds(25))
-                // The mouse-down may focus the row's view. Both endpoint hits and the window must still match.
-                try afterDown()
-                let currentStart = try pointerTarget(source, application: application)
-                let currentEnd = try pointerTarget(destination, application: application)
-                guard CFEqual(start.window, currentStart.window), CFEqual(start.window, currentEnd.window),
-                      CFEqual(start.element, currentStart.element), currentStart.point == start.point,
-                      CFEqual(end.element, currentEnd.element), currentEnd.point == end.point,
-                      try hitDecision(target: currentStart.element, in: root, at: start.point) == .pointer,
-                      try hitDecision(target: currentEnd.element, in: root, at: end.point) == .pointer,
-                      ControlActionEvents.window(ownedBy: application.processIdentifier, containing: points) == window else {
-                    throw SaysoError.staleTarget
+                try await ControlActionEvents.sendDragSteps([liftEvent, dropEvent], revalidate: {
+                    // Mouse-down may focus the row's view. Recheck the pinned window and both endpoint hits.
+                    try afterDown()
+                    let currentStart = try pointerTarget(source, application: application)
+                    let currentEnd = try pointerTarget(destination, application: application)
+                    guard CFEqual(start.window, currentStart.window), CFEqual(start.window, currentEnd.window),
+                          CFEqual(start.element, currentStart.element), currentStart.point == start.point,
+                          CFEqual(end.element, currentEnd.element), currentEnd.point == end.point,
+                          try hitDecision(target: currentStart.element, in: root, at: start.point) == .pointer,
+                          try hitDecision(target: currentEnd.element, in: root, at: end.point) == .pointer,
+                          ControlActionEvents.window(ownedBy: application.processIdentifier, containing: points) == window else {
+                        throw SaysoError.staleTarget
+                    }
+                    try checkPointerDispatch(application)
+                }) { event in
+                    ControlActionEvents.post(event, to: route)
                 }
-                try checkPointerDispatch(application)
-                ControlActionEvents.post(liftEvent, to: route)
-                ControlActionEvents.post(dropEvent, to: route)
                 release.location = end.point
             }
         } catch {

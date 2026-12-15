@@ -911,7 +911,7 @@ public enum ControlPlanner {
         return .init(
             action: .drag(sourceElementID: source.id, destinationElementID: destination.id, expectedFingerprint: snapshot.fingerprint),
             confidence: 0.85,
-            reason: "Drag \(source.title) to \(destination.title)",
+            reason: "Drag \(source.title) to \(destination.title) (interruption may select the source)",
             requiresConfirmation: true
         )
     }
@@ -1562,6 +1562,7 @@ public final class AXDesktopController: @unchecked Sendable {
                 throw SaysoError.unavailable("Targeted scroll")
             }
             event.location = point
+            event.flags = []
             try ControlActionEvents.verifyCanPost()
             try revalidate(fingerprint)
             guard try candidateCapture.scrollPoint(application: target) == point,
