@@ -171,6 +171,8 @@ The first build automatically fetches the `sherpa-onnx` runtime AAR into `app/li
 
 ## 🍎 macOS app (Sayso Notch): status
 
+For Desktop Control, start with the [test rig and runbook](docs/ultimate-notch/CONTROL_TESTING.md). It covers the offscreen tests and a separate, visible approval and denial exercise.
+
 A native macOS notch app lives under [`macos/`](macos/) (SwiftPM, SwiftUI). This section says what exists, what has been proven live on a real Mac, and what is still open. Status as of 2026-11-21; the evidence, with timestamps, is in [`docs/ultimate-notch/PROOF_LEDGER.md`](docs/ultimate-notch/PROOF_LEDGER.md) (screenshots from 2026-11-19 and 2026-11-21 are committed; earlier ones were kept local), and the test runbook is [`docs/ultimate-notch/E2E_BATCH_1.md`](docs/ultimate-notch/E2E_BATCH_1.md). It is signed with a development identity only, not notarised, and there is no Developer ID (Apple Developer Program membership) yet (release plan: [`docs/macos-release-plan.md`](docs/macos-release-plan.md), issue #86).
 
 ### What is built
