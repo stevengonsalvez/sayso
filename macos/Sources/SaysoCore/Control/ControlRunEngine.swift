@@ -303,6 +303,7 @@ public final class ControlRunEngine {
                 try checkCancellation()
                 guard updated.canRunAction else { return stopped(entry.result, state: updated) }
                 if generation == takeoverGeneration { onStatus(entry.result) }
+                // An action already dispatched can finish the run during a takeover.
                 if ControlCycleCompletion.shouldComplete(after: step.action, effect: entry.effect, goal: cycle.goal)
                     || ControlLoopPolicy.completesRun(after: step.action, explicitFolderStep: isExplicitFolder)
                     || finishes && (entry.effect == .observed || entry.effect == .alreadySatisfied) {

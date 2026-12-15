@@ -17,13 +17,13 @@ public final class ControlInputMonitor {
         .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged, .scrollWheel,
     ]
     private let onSignal: (Signal) -> Void
-    private let acceptsLocalInput: () -> Bool
+    private let awaitingUserDecision: () -> Bool
     private var tap: CFMachPort?
     private var source: CFRunLoopSource?
     private var input = ControlInputClassifier()
 
-    public init(acceptsLocalInput: @escaping () -> Bool, onSignal: @escaping (Signal) -> Void) {
-        self.acceptsLocalInput = acceptsLocalInput
+    public init(awaitingUserDecision: @escaping () -> Bool, onSignal: @escaping (Signal) -> Void) {
+        self.awaitingUserDecision = awaitingUserDecision
         self.onSignal = onSignal
     }
 
@@ -69,7 +69,9 @@ public final class ControlInputMonitor {
             onSignal(.unavailable)
             return
         }
-        if let signal = input.observe(sample, allowLocal: acceptsLocalInput() && targetsSayso(sample)) {
+        if let signal = input.observe(
+            sample, awaitingDecision: awaitingUserDecision(), allowLocal: targetsSayso(sample)
+        ) {
             onSignal(signal)
         }
     }
@@ -115,7 +117,10 @@ struct ControlInputClassifier {
     private var motionStart: UInt64?
     private var motionCount = 0
 
-    mutating func observe(_ sample: ControlInputSample, allowLocal: @autoclosure () -> Bool = false) -> ControlInputMonitor.Signal? {
+    mutating func observe(
+        _ sample: ControlInputSample, awaitingDecision: Bool = false,
+        allowLocal: @autoclosure () -> Bool = false
+    ) -> ControlInputMonitor.Signal? {
         guard sample.hardware else { return nil }
         let time = sample.time
         if sample.escape {
@@ -127,7 +132,8 @@ struct ControlInputClassifier {
             lastEscape = time
             return .takeover
         }
-        guard !allowLocal() else {
+        // The pointer may cross another app on its way to Sayso's decision buttons.
+        guard !(awaitingDecision && sample.type == .mouseMoved), !allowLocal() else {
             motionStart = nil
             return nil
         }

@@ -6,7 +6,7 @@ import Testing
 struct ControlInputMonitorTests {
     @Test func distinctEscapesCancelEvenWhenLocalInputIsAllowed() throws {
         var input = ControlInputClassifier()
-        #expect(input.observe(ControlInputSample(.keyDown, event: try event(escape: true, at: 1)), allowLocal: true) == .takeover)
+        #expect(input.observe(ControlInputSample(.keyDown, event: try event(escape: true, at: 1)), awaitingDecision: true, allowLocal: true) == .takeover)
         let repeatKey = try event(escape: true, at: 2)
         repeatKey.setIntegerValueField(.keyboardEventAutorepeat, value: 1)
         #expect(input.observe(ControlInputSample(.keyDown, event: repeatKey), allowLocal: true) == nil)
@@ -29,8 +29,30 @@ struct ControlInputMonitorTests {
         var input = ControlInputClassifier()
         for type: CGEventType in [.keyDown, .flagsChanged, .leftMouseDown, .otherMouseDragged, .scrollWheel] {
             let fixture = try event(at: 1)
-            #expect(input.observe(ControlInputSample(type, event: fixture)) == .takeover)
-            #expect(input.observe(ControlInputSample(type, event: fixture), allowLocal: true) == nil)
+            let sample = ControlInputSample(type, event: fixture)
+            #expect(input.observe(sample, awaitingDecision: true) == .takeover)
+            #expect(input.observe(sample, awaitingDecision: true, allowLocal: true) == nil)
+            #expect(input.observe(sample, allowLocal: true) == nil)
+        }
+    }
+
+    @Test func pointerCanCrossOtherWindowsToReviewAndMoveLocallyAfterResume() throws {
+        var input = ControlInputClassifier()
+        for tick in UInt64(1)...4 {
+            let crossing = try event(at: tick)
+            #expect(input.observe(ControlInputSample(.mouseMoved, event: crossing), awaitingDecision: true) == nil)
+        }
+        let click = try event(at: 5)
+        #expect(input.observe(ControlInputSample(.leftMouseDown, event: click), awaitingDecision: true, allowLocal: true) == nil)
+
+        for tick in UInt64(6)...8 {
+            let leavingResumeButton = try event(at: tick)
+            #expect(input.observe(ControlInputSample(.mouseMoved, event: leavingResumeButton), allowLocal: true) == nil)
+        }
+        for tick in UInt64(9)...11 {
+            let external = try event(at: tick)
+            let expected: ControlInputMonitor.Signal? = tick == 11 ? .takeover : nil
+            #expect(input.observe(ControlInputSample(.mouseMoved, event: external)) == expected)
         }
     }
 

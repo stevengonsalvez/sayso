@@ -339,7 +339,7 @@ final class SaysoAppModel: ObservableObject {
     }()
     private var transcriberChangeObserver: AnyCancellable?
     private lazy var controlInputMonitor = ControlInputMonitor(
-        acceptsLocalInput: { [weak self] in
+        awaitingUserDecision: { [weak self] in
             guard let self else { return false }
             return self.pendingControlStep != nil || self.controlRun?.isAwaitingClarification == true
         },
@@ -2945,7 +2945,14 @@ final class SaysoAppModel: ObservableObject {
             let cycle = try JevControlRunState(goal: command)
             _ = try ControlRunEngine.validatedCalculatorTask(for: cycle)
             guard controlInputMonitor.start() else {
-                throw SaysoError.permissionDenied("Input Monitoring for Desktop Control")
+                permissions.refresh()
+                if permissions.states[.inputMonitoring] == .granted {
+                    controlStatus = "Input monitoring could not start. Try reopening Sayso."
+                } else {
+                    controlStatus = "Allow Sayso under Input Monitoring in System Settings, then run again."
+                    Task { await permissions.request(.inputMonitoring) }
+                }
+                return
             }
             let preparationID = UUID()
             controlPreparationID = preparationID
@@ -3067,13 +3074,13 @@ final class SaysoAppModel: ObservableObject {
         if let run = controlRun { executeControlRun(run) }
     }
 
-    func cancelControl(status: String = "Control command cancelled.") {
+    func cancelControl(status: String? = nil) {
         clearPendingControlStep()
         if controlPreparationTask != nil {
             controlPreparationTask?.cancel()
             controlPreparationTask = nil
             controlPreparationID = nil
-            controlStatus = status
+            controlStatus = status ?? "Control command cancelled."
             endControl(.cancelled, message: controlStatus)
             return
         }
@@ -3081,7 +3088,8 @@ final class SaysoAppModel: ObservableObject {
             controlStatus = "No active control task"
             return
         }
-        requestControlCancellation(run, status: status)
+        let message = status ?? "Cancellation requested. Current macOS action may still finish."
+        requestControlCancellation(run, status: message)
     }
 
     private func makeControlRun(
