@@ -523,6 +523,16 @@ public struct ControlAuditEntry: Codable, Equatable, Identifiable, Sendable {
         self.result = result
     }
 
+    init(
+        step: ControlPlanStep, beforeFingerprint: String, afterFingerprint: String?, effect: ControlEffect,
+        executionMethod: ControlExecutionMethod = .unspecified, result: String
+    ) {
+        self.init(
+            action: step.action, beforeFingerprint: beforeFingerprint, afterFingerprint: afterFingerprint,
+            effect: effect, planningSource: step.planningSource, executionMethod: executionMethod, result: result
+        )
+    }
+
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = try container.decode(UUID.self, forKey: .id)
@@ -1194,7 +1204,10 @@ public enum ControlPlanner {
         guard let resourceValues = try? folderURL.resourceValues(forKeys: [.isPackageKey]), resourceValues.isPackage != true else {
             throw SaysoError.invalidAction("Open folder does not launch app or package bundles.")
         }
-        return .init(action: .openFolder(url: folderURL), confidence: 0.85, reason: "Explicit folder path")
+        return .init(
+            action: .openFolder(url: folderURL), confidence: 0.85,
+            reason: "Explicit folder path", planningSource: .deterministic
+        )
     }
 
     private static func namedApplicationQuitPlan(
@@ -1497,11 +1510,10 @@ public final class AXDesktopController: @unchecked Sendable {
             )
         }
         return ControlAuditEntry(
-            action: step.action,
+            step: step,
             beforeFingerprint: before.fingerprint,
             afterFingerprint: observation.snapshot?.fingerprint,
             effect: observation.effect,
-            planningSource: step.planningSource,
             executionMethod: executionMethod,
             result: observation.result
         )

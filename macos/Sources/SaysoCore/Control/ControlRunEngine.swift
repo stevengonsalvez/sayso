@@ -1,0 +1,312 @@
+import Foundation
+
+/// One Control command, including any review or clarification that suspends it.
+@MainActor
+public final class ControlRunEngine {
+    public struct PlanRequest: Sendable {
+        public let goal: String
+        public let snapshot: DesktopSnapshot
+        public let recentActions: [JevCycleRecentAction]
+        public let installedApplications: [InstalledDesktopApplication]
+        public let previous: String?
+    }
+
+    public typealias Planner = (PlanRequest) async throws -> (plan: JevCyclePlan, alternatives: [String])
+    public typealias Capture = () throws -> (snapshot: DesktopSnapshot, bundleIdentifier: String?)
+    public typealias Execute = (ControlPlanStep, _ approved: Bool) async throws -> ControlAuditEntry
+
+    public enum Outcome: Equatable {
+        case review(ControlPlanStep)
+        case clarification(ControlClarificationAsked)
+        case finished(ControlRunFinished.Outcome, message: String)
+        case unchanged
+    }
+
+    private var cycle: JevControlRunState
+    private let installedApplications: [InstalledDesktopApplication]
+    private let isTryNow: Bool
+    private let calculatorTask: CalculatorControlTask?
+    private let session: ControlSession
+    private let plan: Planner
+    private let capture: Capture
+    private let execute: Execute
+    private let pause: (Duration) async throws -> Void
+    private let onStatus: (String) -> Void
+    private let onPlanned: (String) -> Void
+    private var started = false
+    private var running = false
+    private var terminal: Outcome?
+    private var review: (step: ControlPlanStep, finishes: Bool)?
+    private var clarification: ControlClarificationAsked?
+    private var previous: String?
+    private var hasAnsweredClarification = false
+    private var waitCount = 0
+    private var calculatorWasCleared = false
+    private var nextCalculatorCommandIndex = 1
+    private var lastOpen: DesktopAction?
+
+    public init(
+        cycle: JevControlRunState,
+        installedApplications: [InstalledDesktopApplication] = [],
+        isTryNow: Bool = false,
+        limits: ControlSessionLimits = .init(),
+        plan: @escaping Planner,
+        capture: @escaping Capture,
+        execute: @escaping Execute,
+        pause: @escaping (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
+        onStatus: @escaping (String) -> Void = { _ in },
+        onPlanned: @escaping (String) -> Void = { _ in }
+    ) throws {
+        self.cycle = cycle
+        self.installedApplications = installedApplications
+        self.isTryNow = isTryNow
+        calculatorTask = try Self.validatedCalculatorTask(for: cycle, limits: limits)
+        session = ControlSession(limits: limits)
+        self.plan = plan
+        self.capture = capture
+        self.execute = execute
+        self.pause = pause
+        self.onStatus = onStatus
+        self.onPlanned = onPlanned
+    }
+
+    public static func validatedCalculatorTask(
+        for cycle: JevControlRunState, limits: ControlSessionLimits = .init()
+    ) throws -> CalculatorControlTask? {
+        let task = ControlPlanner.calculatorTask(from: cycle.goal)
+        // Open + Clear + each key must fit before the final result capture.
+        if let task, task.commands.count + 1 >= limits.maxActions {
+            throw SaysoError.invalidAction("Calculator control supports shorter numbers. Nothing executed.")
+        }
+        return task
+    }
+
+    public var isAwaitingClarification: Bool { clarification != nil }
+
+    public func answerClarification(_ reply: String, now: Date = .now) throws -> Bool {
+        guard !running, terminal == nil, let clarification,
+              ControlClarification.isAnswer(reply, to: clarification.choices, askedAt: clarification.askedAt, now: now)
+        else { return false }
+        cycle = try JevControlRunState(
+            goal: "\(cycle.goal). User clarification: \(reply.trimmingCharacters(in: .whitespacesAndNewlines))",
+            recentActions: cycle.recentActions
+        )
+        self.clarification = nil
+        hasAnsweredClarification = true
+        return true
+    }
+
+    public func cancel(message: String = "Control command cancelled.") async -> Outcome {
+        if let terminal { return terminal }
+        let outcome = finish(.cancelled, message)
+        await session.cancel()
+        return outcome
+    }
+
+    public func sessionState() async -> ControlSessionState { await session.currentState() }
+
+    /// Resumes only the stored step when its ID matches the review the user approved.
+    public func run(approving stepID: UUID? = nil) async -> Outcome {
+        if let terminal { return terminal }
+        guard !running, clarification == nil, review?.step.id == stepID else { return .unchanged }
+        running = true
+        defer { running = false }
+        var approved = review
+        review = nil
+        var actionWasDispatched = false
+        do {
+            try checkCancellation()
+            if !started {
+                await session.beginCommand()
+                started = true
+            }
+            while true {
+                try checkCancellation()
+                let step: ControlPlanStep
+                let finishes: Bool
+                var isApproved = false
+                var isExplicitFolder = false
+                if let carried = approved {
+                    step = carried.step
+                    finishes = carried.finishes
+                    approved = nil
+                    isApproved = true
+                } else {
+                    var (snapshot, bundleIdentifier) = try capture()
+                    if let task = calculatorTask, bundleIdentifier == ControlTryNowPolicy.calculatorBundleIdentifier {
+                        if nextCalculatorCommandIndex >= task.commands.count {
+                            guard task.resultIsVisible(in: snapshot.observations) else {
+                                throw SaysoError.invalidAction("Calculator did not show the expected result \(task.expectedResult).")
+                            }
+                            return await complete("Control completed: \(task.expectedResult)")
+                        }
+                        let command: String
+                        if !calculatorWasCleared {
+                            var attempts = 0
+                            while ControlLoopPolicy.shouldWaitForCalculatorControls(
+                                clearAvailable: Self.calculatorClearButton(in: snapshot) != nil,
+                                attemptsMade: attempts
+                            ) {
+                                attempts += 1
+                                try await pause(.milliseconds(ControlLoopPolicy.calculatorSettleDelayMilliseconds))
+                                try checkCancellation()
+                                (snapshot, bundleIdentifier) = try capture()
+                                guard bundleIdentifier == ControlTryNowPolicy.calculatorBundleIdentifier else {
+                                    throw SaysoError.staleTarget
+                                }
+                            }
+                            guard let clear = Self.calculatorClearButton(in: snapshot) else {
+                                throw SaysoError.invalidAction("Calculator Clear control is unavailable.")
+                            }
+                            command = "click \(clear.title)"
+                            calculatorWasCleared = true
+                        } else {
+                            command = task.commands[nextCalculatorCommandIndex]
+                            nextCalculatorCommandIndex += 1
+                        }
+                        step = try ControlPlanner.plan(
+                            command: command, snapshot: snapshot, installedApplications: installedApplications
+                        )
+                        guard case .press = step.action else {
+                            throw SaysoError.invalidAction("Calculator requires an accessible button.")
+                        }
+                        finishes = false
+                        isApproved = true
+                        planned("verified Calculator step")
+                    } else if let folder = ControlLoopPolicy.explicitFolderCommand(cycle.goal) {
+                        step = try ControlPlanner.plan(
+                            command: folder, snapshot: snapshot, installedApplications: installedApplications
+                        )
+                        isExplicitFolder = true
+                        finishes = false
+                        planned(step.reason)
+                    } else {
+                        let result = try await plan(.init(
+                            goal: cycle.goal, snapshot: snapshot, recentActions: cycle.recentActions,
+                            installedApplications: installedApplications, previous: previous
+                        ))
+                        try checkCancellation()
+                        switch result.plan {
+                        case .done:
+                            return await complete("Control completed")
+                        case .blocked:
+                            throw SaysoError.invalidAction("Jev could not find a safe next action.")
+                        case .wait:
+                            waitCount += 1
+                            guard waitCount <= 2 else {
+                                throw SaysoError.unavailable("The required control did not appear.")
+                            }
+                            cycle.record(action: "WAIT", result: "waited 0.4 seconds", screenChanged: false)
+                            try await pause(.milliseconds(400))
+                            continue
+                        case let .execute(candidate, completesGoal):
+                            step = candidate
+                            finishes = completesGoal && calculatorTask == nil
+                        }
+                        planned(step.reason)
+                        try checkCancellation()
+                        let resolution = ControlLoopPolicy.lowConfidenceResolution(
+                            confidence: step.confidence, hasAnsweredClarification: hasAnsweredClarification,
+                            isTryNow: isTryNow, hasAlternatives: !result.alternatives.isEmpty
+                        )
+                        hasAnsweredClarification = false
+                        switch resolution {
+                        case .proceed:
+                            break
+                        case .refuse:
+                            throw SaysoError.invalidAction("Jev was not confident enough to act.")
+                        case .askClarification:
+                            let choices = result.alternatives
+                            let question = "Which one: \(choices.joined(separator: ", "))?"
+                            let pending = ControlClarificationAsked(question: question, choices: choices, askedAt: .now)
+                            previous = question
+                            clarification = pending
+                            return .clarification(pending)
+                        }
+                        if isTryNow, !ControlTryNowPolicy.canApprove(step) {
+                            throw SaysoError.invalidAction("Try now refused an unexpected Jev action.")
+                        }
+                        if ControlPolicy.requiresConfirmation(step) {
+                            if !isTryNow {
+                                review = (step, finishes)
+                                return .review(step)
+                            }
+                            isApproved = true
+                        }
+                    }
+                }
+                try checkCancellation()
+                // Charge skipped duplicate requests to both budgets so a looping planner cannot run indefinitely.
+                if lastOpen == step.action {
+                    cycle.record(action: step.reason, result: "Skipped duplicate open", screenChanged: false)
+                    let result = ControlOutcome.result(for: step.action, effect: .notObserved)
+                    let state = await session.record(.noEffectObserved)
+                    try checkCancellation()
+                    if !state.canRunAction { return stopped(result, state: state) }
+                    onStatus(result)
+                    continue
+                }
+                actionWasDispatched = true
+                let entry = try await execute(step, isApproved)
+                try checkCancellation()
+                switch step.action {
+                case .open, .openFolder, .activate, .activateApplication:
+                    lastOpen = entry.effect == .notObserved ? nil : step.action
+                default:
+                    lastOpen = nil
+                }
+                cycle.record(action: step.reason, result: entry.result, screenChanged: entry.effect == .observed)
+                waitCount = 0
+                let updated = await session.record(.init(entry.effect))
+                actionWasDispatched = false
+                try checkCancellation()
+                guard updated.canRunAction else { return stopped(entry.result, state: updated) }
+                onStatus(entry.result)
+                if ControlCycleCompletion.shouldComplete(after: step.action, effect: entry.effect, goal: cycle.goal)
+                    || ControlLoopPolicy.completesRun(after: step.action, explicitFolderStep: isExplicitFolder)
+                    || finishes && (entry.effect == .observed || entry.effect == .alreadySatisfied) {
+                    return await complete("Control completed")
+                }
+            }
+        } catch is CancellationError {
+            return await cancel()
+        } catch {
+            if Task.isCancelled || terminal != nil { return await cancel() }
+            if actionWasDispatched { await session.record(.actionFailed) }
+            await session.fail()
+            return finish(.failed, error.localizedDescription)
+        }
+    }
+
+    private static func calculatorClearButton(in snapshot: DesktopSnapshot) -> DesktopElement? {
+        snapshot.elements.first { ["All Clear", "Clear"].contains($0.title) && $0.supportsPress }
+    }
+
+    private func checkCancellation() throws {
+        if terminal != nil { throw CancellationError() }
+        try Task.checkCancellation()
+    }
+
+    private func planned(_ reason: String) {
+        onStatus("Planned: \(reason)")
+        onPlanned(reason)
+    }
+
+    private func stopped(_ message: String, state: ControlSessionState) -> Outcome {
+        finish(.failed, "\(message), \(state.result?.rawValue ?? "stopped")")
+    }
+
+    private func complete(_ message: String) async -> Outcome {
+        let state = await session.complete()
+        return state.result == .completed ? finish(.completed, message) : finish(.failed, "Control stopped")
+    }
+
+    private func finish(_ result: ControlRunFinished.Outcome, _ message: String) -> Outcome {
+        if let terminal { return terminal }
+        let outcome = Outcome.finished(result, message: message)
+        terminal = outcome
+        review = nil
+        clarification = nil
+        return outcome
+    }
+}
