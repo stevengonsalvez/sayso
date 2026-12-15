@@ -1530,11 +1530,14 @@ public final class AXDesktopController: @unchecked Sendable {
     }
 
     private func setFocusedText(_ text: String, in processIdentifier: Int32) async throws {
-        let result = await MainActor.run { () -> TextOutput.DeliveryResult? in
-            // Refuse unsafe targets before insertOrCopy, whose fallback would overwrite the clipboard.
-            guard let destination = TextOutput.captureDestination(targetProcessIdentifier: processIdentifier),
-                  TextOutput.canPaste(into: destination) else { return nil }
-            return TextOutput.insertOrCopy(text, destination: destination)
+        let result = try await MainActor.run { () -> TextOutput.DeliveryResult? in
+            try Task.checkCancellation()
+            return try ControlAXMessaging.withTimeout(using: AXUIElementCreateSystemWide()) {
+                // Refuse unsafe targets before insertOrCopy, whose fallback would overwrite the clipboard.
+                guard let destination = TextOutput.captureDestination(targetProcessIdentifier: processIdentifier),
+                      TextOutput.canPaste(into: destination) else { return nil }
+                return TextOutput.insertOrCopy(text, destination: destination)
+            }
         }
         guard case let .delivered(method)? = result, method != TextDeliveryMethod.clipboard else {
             throw SaysoError.invalidAction("Text field rejected insertion")
@@ -1755,7 +1758,8 @@ public final class AXDesktopController: @unchecked Sendable {
 
     private func copyAttribute(_ attribute: CFString, from element: AXUIElement) -> CFTypeRef? {
         var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, attribute, &value) == .success else { return nil }
+        guard ControlAXMessaging.applyTimeout(to: element),
+              AXUIElementCopyAttributeValue(element, attribute, &value) == .success else { return nil }
         return value
     }
 
