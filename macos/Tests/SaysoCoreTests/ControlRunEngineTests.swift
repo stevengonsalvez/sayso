@@ -31,6 +31,83 @@ struct ControlRunEngineTests {
         #expect(decoded.planningSource == .deterministic)
     }
 
+    @Test(arguments: ["scroll up", "scroll down", "scroll up 3 lines", "scroll down 100 lines", "next tab"])
+    func instantCommandsBypassModelAndComplete(command: String) async throws {
+        let desktop = Desktop()
+        desktop.effect = .unknown
+        let run = try desktop.engine(goal: command)
+        let first = await run.run()
+        if case let .review(step) = first {
+            #expect(await run.run(approving: step.id) == .finished(.completed, message: "Control completed"))
+            #expect(desktop.executed.first?.approved == true)
+        } else {
+            #expect(first == .finished(.completed, message: "Control completed"))
+        }
+        #expect(desktop.requests.isEmpty)
+        #expect(desktop.executed.count == 1)
+        #expect(desktop.audit.count == 1)
+    }
+
+    @Test func instantAppRequiresApprovalAndCompletes() async throws {
+        let desktop = Desktop()
+        desktop.applications = [.init(name: "Fixture", bundleIdentifier: "test.fixture", applicationURL: URL(fileURLWithPath: "/Applications/Fixture.app"))]
+        let run = try desktop.engine(goal: "open Fixture")
+        guard case let .review(step) = await run.run() else { Issue.record("Expected app review"); return }
+        #expect(desktop.executed.isEmpty)
+        #expect(await run.run(approving: step.id) == .finished(.completed, message: "Control completed"))
+        #expect(desktop.executed.first?.approved == true)
+        #expect(desktop.requests.isEmpty)
+        #expect(desktop.audit.count == 1)
+    }
+
+    @Test func ambiguousAppFailsWithoutModelOrExecution() async throws {
+        let desktop = Desktop()
+        desktop.applications = ["one", "two"].map {
+            .init(name: "Fixture", bundleIdentifier: "test." + $0, applicationURL: URL(fileURLWithPath: "/Applications/" + $0 + ".app"))
+        }
+        let run = try desktop.engine(goal: "open Fixture")
+        guard case .finished(.failed, _) = await run.run() else { Issue.record("Expected ambiguity failure"); return }
+        #expect(desktop.requests.isEmpty)
+        #expect(desktop.executed.isEmpty)
+    }
+
+    @Test(arguments: ["scroll down 0 lines", "scroll up 101 lines", "scroll down and next tab", "open https://example.test", "open Fixture and next tab"])
+    func nonInstantGoalsReachModel(command: String) async throws {
+        let desktop = Desktop()
+        desktop.applications = [.init(name: "Fixture", bundleIdentifier: "test.fixture", applicationURL: URL(fileURLWithPath: "/Applications/Fixture.app"))]
+        let run = try desktop.engine(goal: command)
+        #expect(await run.run() == .finished(.completed, message: "Control completed"))
+        #expect(desktop.requests.count == 1)
+        #expect(desktop.executed.isEmpty)
+    }
+
+    @Test func tryNowDoesNotUseInstantCommands() async throws {
+        let desktop = Desktop()
+        let run = try desktop.engine(goal: "scroll down", isTryNow: true)
+        #expect(await run.run() == .finished(.completed, message: "Control completed"))
+        #expect(desktop.requests.count == 1)
+        #expect(desktop.executed.isEmpty)
+    }
+
+    @Test func instantScrollWithoutObservedEffectDoesNotClaimSuccessOrReplan() async throws {
+        let desktop = Desktop()
+        desktop.effect = .notObserved
+        let run = try desktop.engine(goal: "scroll down")
+        #expect(await run.run() == .finished(.failed, message: "Fixture action"))
+        #expect(desktop.requests.isEmpty)
+        #expect(desktop.executed.count == 1)
+    }
+
+    @Test func instantReviewCanBeCancelled() async throws {
+        let desktop = Desktop()
+        let run = try desktop.engine(goal: "next tab")
+        guard case let .review(step) = await run.run() else { Issue.record("Expected review"); return }
+        let cancelled = await run.cancel()
+        #expect(await run.run(approving: step.id) == cancelled)
+        #expect(desktop.executed.isEmpty)
+        #expect(desktop.requests.isEmpty)
+    }
+
     @Test func answeredClarificationStillBelowFloorFailsWithoutReviewOrExecution() async throws {
         let desktop = Desktop()
         desktop.decide = { _ in (.execute(self.click(confidence: 0.3), finishes: true), self.choices) }
@@ -245,6 +322,7 @@ struct ControlRunEngineTests {
 
 @MainActor
 private final class Desktop {
+    var applications: [InstalledDesktopApplication] = []
     var requests: [ControlRunEngine.PlanRequest] = []
     var executed: [(step: ControlPlanStep, approved: Bool)] = []
     var audit: [ControlAuditEntry] = []
@@ -261,7 +339,7 @@ private final class Desktop {
 
     func engine(goal: String, isTryNow: Bool = false) throws -> ControlRunEngine {
         try .init(
-            cycle: .init(goal: goal), isTryNow: isTryNow,
+            cycle: .init(goal: goal), installedApplications: applications, isTryNow: isTryNow,
             plan: { request in
                 self.requests.append(request)
                 return try await self.decide(request)

@@ -36,7 +36,7 @@ public final class ControlRunEngine {
     private var started = false
     private var running = false
     private var terminal: Outcome?
-    private var review: (step: ControlPlanStep, finishes: Bool)?
+    private var review: (step: ControlPlanStep, finishes: Bool, instant: Bool)?
     private var clarification: ControlClarificationAsked?
     private var previous: String?
     private var hasAnsweredClarification = false
@@ -126,9 +126,11 @@ public final class ControlRunEngine {
                 let finishes: Bool
                 var isApproved = false
                 var isExplicitFolder = false
+                var isInstant = false
                 if let carried = approved {
                     step = carried.step
                     finishes = carried.finishes
+                    isInstant = carried.instant
                     approved = nil
                     isApproved = true
                 } else {
@@ -180,6 +182,18 @@ public final class ControlRunEngine {
                         isExplicitFolder = true
                         finishes = false
                         planned(step.reason)
+                    } else if !isTryNow, calculatorTask == nil,
+                              let command = InstantControlCommand.match(cycle.goal, applications: installedApplications) {
+                        step = try ControlPlanner.plan(
+                            command: command, snapshot: snapshot, installedApplications: installedApplications
+                        )
+                        finishes = false
+                        isInstant = true
+                        planned(step.reason)
+                        if ControlPolicy.requiresConfirmation(step) {
+                            review = (step, finishes, true)
+                            return .review(step)
+                        }
                     } else {
                         let result = try await plan(.init(
                             goal: cycle.goal, snapshot: snapshot, recentActions: cycle.recentActions,
@@ -228,7 +242,7 @@ public final class ControlRunEngine {
                         }
                         if ControlPolicy.requiresConfirmation(step) {
                             if !isTryNow {
-                                review = (step, finishes)
+                                review = (step, finishes, false)
                                 return .review(step)
                             }
                             isApproved = true
@@ -262,8 +276,13 @@ public final class ControlRunEngine {
                 try checkCancellation()
                 guard updated.canRunAction else { return stopped(entry.result, state: updated) }
                 onStatus(entry.result)
+                if isInstant, entry.effect == .notObserved {
+                    await session.fail()
+                    return finish(.failed, entry.result)
+                }
                 if ControlCycleCompletion.shouldComplete(after: step.action, effect: entry.effect, goal: cycle.goal)
                     || ControlLoopPolicy.completesRun(after: step.action, explicitFolderStep: isExplicitFolder)
+                    || isInstant
                     || finishes && (entry.effect == .observed || entry.effect == .alreadySatisfied) {
                     return await complete("Control completed")
                 }
