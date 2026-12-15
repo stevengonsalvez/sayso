@@ -38,7 +38,7 @@ struct ControlModelPlannerTests {
     @Test(arguments: ControlModelPlannerTests.selections)
     func providerRequestsAndSplitWire(selection: String) async throws {
         let model = try ControlPlannerModel(parsing: selection)
-        let adapter = try ControlModelTransport(model: model, apiKey: "fixture-key")
+        let adapter = try ControlModelTransport(model: model, apiKey: "fixture-key", cloudConsent: model.requiresAPIKey)
         let request = try adapter.request(system: "fixture system", prompt: "fixture input")
         let url = try #require(request.url)
         let body = try #require(request.httpBody)
@@ -91,6 +91,25 @@ struct ControlModelPlannerTests {
         let planner = Self.planner(model: model, key: "fixture-key")
         let lines = try await Self.collect(planner.lines(goal: "fixture-success", snapshot: Self.snapshot, recentActions: []))
         #expect(lines == [Self.command, #"{"done":true}"#])
+    }
+
+    @Test(arguments: ["anthropic:fixture", "openai:fixture", "openrouter:fixture", "gemini:fixture"])
+    func cloudConsentIsRequiredBeforeReadingAppsOrOpeningTransport(selection: String) async throws {
+        let model = try ControlPlannerModel(parsing: selection)
+        let planner = ControlModelPlanner(
+            model: model, apiKey: "fixture-key",
+            configuration: {
+                Issue.record("Opened HTTP transport without cloud consent")
+                return Self.fixtureConfiguration()
+            },
+            installedApplications: {
+                Issue.record("Read the app catalog without cloud consent")
+                return []
+            }
+        )
+        await #expect(throws: ControlModelPlannerError.missingCloudConsent) {
+            try await Self.collect(planner.lines(goal: "fixture", snapshot: Self.snapshot, recentActions: []))
+        }
     }
 
     @Test func rejectsBeforeOpeningTransport() async throws {
@@ -239,7 +258,8 @@ struct ControlModelPlannerTests {
     }
 
     private static func planner(model: ControlPlannerModel, key: String?) -> ControlModelPlanner {
-        .init(model: model, apiKey: key, configuration: fixtureConfiguration, installedApplications: { [] })
+        .init(model: model, apiKey: key, cloudConsent: model.requiresAPIKey,
+              configuration: fixtureConfiguration, installedApplications: { [] })
     }
 }
 

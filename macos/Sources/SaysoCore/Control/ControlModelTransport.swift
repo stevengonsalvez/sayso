@@ -8,13 +8,14 @@ struct ControlModelTransport {
     private let apiKey: String?
     private let cloudBaseURL: String
 
-    init(model: ControlPlannerModel, apiKey: String?) throws {
+    init(model: ControlPlannerModel, apiKey: String?, cloudConsent: Bool) throws {
         guard let name = model.model else { throw ControlModelPlannerError.useTypedJev }
         let key = apiKey?.trimmingCharacters(in: .whitespacesAndNewlines)
         if model.requiresAPIKey {
             guard let key, !key.isEmpty, key.utf8.allSatisfy({ (33 ... 126).contains($0) }) else {
                 throw ControlModelPlannerError.missingAPIKey
             }
+            guard cloudConsent else { throw ControlModelPlannerError.missingCloudConsent }
         }
         self.vendor = model.vendor
         self.model = name

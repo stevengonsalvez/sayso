@@ -59,7 +59,7 @@ public struct ControlPlannerModel: Equatable, Sendable {
 }
 
 public enum ControlModelPlannerError: Error, Equatable, LocalizedError, Sendable {
-    case invalidSelection, unsupportedVendor, useTypedJev, missingAPIKey, protectedSnapshot
+    case invalidSelection, unsupportedVendor, useTypedJev, missingAPIKey, missingCloudConsent, protectedSnapshot
     case invalidResponse, httpStatus(Int), malformedStream, streamLimit, outputTokenLimit, invalidLine
 
     public var errorDescription: String? {
@@ -68,6 +68,7 @@ public enum ControlModelPlannerError: Error, Equatable, LocalizedError, Sendable
         case .unsupportedVendor: "This Control planner vendor is unsupported."
         case .useTypedJev: "Jev uses the existing typed Control planner."
         case .missingAPIKey: "The selected Control planner needs an API key."
+        case .missingCloudConsent: "Allow sharing Control context with the selected cloud planner before using it."
         case .protectedSnapshot: "Control cannot plan from a protected snapshot."
         case .invalidResponse: "The selected Control planner sent an invalid HTTP response."
         case let .httpStatus(status): "The selected Control planner returned HTTP \(status)."
@@ -99,20 +100,24 @@ public protocol ControlPlannerLineProvider: Sendable {
 public struct ControlModelPlanner: ControlPlannerLineProvider {
     private let model: ControlPlannerModel
     private let apiKey: String?
+    private let cloudConsent: Bool
     private let configuration: @Sendable () -> URLSessionConfiguration
     private let installedApplications: @Sendable () -> [InstalledDesktopApplication]
 
-    public init(model: ControlPlannerModel, apiKey: String?) {
-        self.init(model: model, apiKey: apiKey, configuration: { .ephemeral },
+    /// Pass cloudConsent only after the user authorizes sharing Control context with this vendor.
+    public init(model: ControlPlannerModel, apiKey: String?, cloudConsent: Bool = false) {
+        self.init(model: model, apiKey: apiKey, cloudConsent: cloudConsent, configuration: { .ephemeral },
                   installedApplications: { InstalledDesktopApplication.available() })
     }
 
     init(
-        model: ControlPlannerModel, apiKey: String?, configuration: @escaping @Sendable () -> URLSessionConfiguration,
+        model: ControlPlannerModel, apiKey: String?, cloudConsent: Bool = false,
+        configuration: @escaping @Sendable () -> URLSessionConfiguration,
         installedApplications: @escaping @Sendable () -> [InstalledDesktopApplication]
     ) {
         self.model = model
         self.apiKey = apiKey
+        self.cloudConsent = cloudConsent
         self.configuration = configuration
         self.installedApplications = installedApplications
     }
@@ -125,7 +130,7 @@ public struct ControlModelPlanner: ControlPlannerLineProvider {
             let producer = Task {
                 do {
                     guard !snapshot.isProtected else { throw ControlModelPlannerError.protectedSnapshot }
-                    let transport = try ControlModelTransport(model: model, apiKey: apiKey)
+                    let transport = try ControlModelTransport(model: model, apiKey: apiKey, cloudConsent: cloudConsent)
                     try Task.checkCancellation()
                     let offer = ControlModelOffer(goal: goal, snapshot: snapshot, applications: installedApplications())
                     let request = try transport.request(system: ControlModelOffer.instructions, prompt: offer.prompt(
