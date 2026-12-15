@@ -30,8 +30,9 @@ struct SaysoControlDemoRunner {
         guard AXIsProcessTrusted() else { throw SaysoError.permissionDenied("Accessibility") }
         let binary = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL
             .deletingLastPathComponent().appendingPathComponent("SaysoControlFixture")
+        let fixtureBundle = try FixtureApplication.create(executable: binary, in: output)
         let process = Process()
-        process.executableURL = binary
+        process.executableURL = fixtureBundle.appendingPathComponent("Contents/MacOS/SaysoControlFixture")
         try process.run()
         defer { if process.isRunning { process.terminate() } }
         var runningApp: NSRunningApplication?
@@ -45,7 +46,10 @@ struct SaysoControlDemoRunner {
         }
         let controller = AXDesktopController()
         func capture() throws -> DesktopSnapshot {
-            guard process.isRunning, !app.isTerminated, app.processIdentifier == process.processIdentifier else {
+            guard FixtureApplication.matches(pid: app.processIdentifier, expectedPID: process.processIdentifier,
+                                             running: process.isRunning && !app.isTerminated,
+                                             bundle: app.bundleURL, executable: app.executableURL,
+                                             expectedBundle: fixtureBundle) else {
                 throw SaysoError.unavailable("Fixture process exited")
             }
             let snapshot = try controller.capture(application: app)
@@ -55,7 +59,6 @@ struct SaysoControlDemoRunner {
             }
             return snapshot
         }
-        app.activate()
         var ready = false
         for _ in 0..<50 {
             if let snapshot = try? capture(), snapshot.observations.contains("Result: ready") {

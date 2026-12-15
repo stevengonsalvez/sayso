@@ -8,7 +8,7 @@ swift build --product sayso-control-demo
 swift test --filter 'FixtureDemoPlannerTests|FixtureEngineTests'
 ```
 
-Run once for approval and once for denial. Each run starts its own fixture process, requires Accessibility access, and writes only that fixture window to a fresh directory. Screen Recording access may also be required for screenshots.
+Run once for approval and once for denial. Each run creates a unique fixture app in a fresh directory, starts its own process, and requires Accessibility access. Screenshots capture only that fixture window. Screen Recording access may also be required for screenshots.
 
 ```sh
 bin_dir=$(swift build --show-bin-path)
