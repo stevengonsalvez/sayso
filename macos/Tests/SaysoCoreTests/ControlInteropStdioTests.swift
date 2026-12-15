@@ -31,6 +31,11 @@ struct ControlInteropStdioTests {
         process.standardInput = input
         process.standardOutput = output
         try process.run()
+        let watchdog = DispatchSource.makeTimerSource(queue: .global())
+        watchdog.schedule(deadline: .now() + 10)
+        watchdog.setEventHandler { if process.isRunning { process.terminate() } }
+        watchdog.resume()
+        defer { watchdog.cancel() }
         input.fileHandleForWriting.write(Data(#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"observe","arguments":{}}}"#.utf8) + Data([10]))
         try input.fileHandleForWriting.close()
         let response = output.fileHandleForReading.readDataToEndOfFile()
