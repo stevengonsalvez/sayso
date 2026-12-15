@@ -6,6 +6,27 @@ import Testing
 
 @MainActor
 @Suite struct ControlVisionRenderTests {
+    @Test func ownedFixtureActivationAppearanceChangesPixels() throws {
+        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 200, height: 80),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        func pixels(isActive: Bool) throws -> ControlVisionRaster {
+            let host = NSHostingView(rootView: HStack(spacing: 10) {
+                Circle().fill(isActive ? Color.red : Color.gray).frame(width: 14, height: 14)
+                Text("Owned window fixture")
+            }.frame(width: 200, height: 80).background(Color.white))
+            host.frame = CGRect(x: 0, y: 0, width: 200, height: 80)
+            window.contentView = host
+            host.layoutSubtreeIfNeeded()
+            let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            return try ControlVisionRaster(#require(bitmap.cgImage))
+        }
+        let active = try pixels(isActive: true)
+        let inactive = try pixels(isActive: false)
+        #expect(active != inactive)
+        #expect(try pixels(isActive: true) == active)
+    }
+
     @Test func renderVisionReviewUsingSyntheticWindow() throws {
         guard let directory = ProcessInfo.processInfo.environment["SAYSO_VISION_PNG_DIR"] else { return }
         let fixture = ImageRenderer(content: VStack(alignment: .leading, spacing: 14) {

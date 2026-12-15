@@ -73,7 +73,8 @@ public final class ControlPerception {
         let window: Window
         let raster: ControlVisionRaster
         let revision: UUID
-        let deadline: ContinuousClock.Instant
+        var deadline: ContinuousClock.Instant
+        let targetLabel: String
         let validateAccess: @MainActor () throws -> Void
     }
 
@@ -83,6 +84,8 @@ public final class ControlPerception {
     ) async throws -> CGImage
     private let now: @MainActor () -> ContinuousClock.Instant
     private let isPrivate: @MainActor (String) -> Bool
+    private let visualTargetIsFrontmost: @MainActor (ControlWindowBinding) -> Bool
+    private let requireVisualAXMiss: @MainActor (String, ControlWindowBinding) throws -> Void
     private var consent: ControlWindowBinding?
     private var revision = UUID()
     private var capturing = false
@@ -96,7 +99,9 @@ public final class ControlPerception {
         self.init(
             inspect: ControlWindowCapture.inspect,
             screenshot: ControlWindowCapture.screenshot,
-            isPrivate: isPrivate
+            isPrivate: isPrivate,
+            visualTargetIsFrontmost: ControlWindowCapture.isVisualTargetFrontmost,
+            requireVisualAXMiss: { try AXDesktopController().requireUnresolvedVisualTarget($0, binding: $1) }
         )
     }
 
@@ -106,11 +111,15 @@ public final class ControlPerception {
             Window, @MainActor () async throws -> Void, @MainActor () throws -> Void
         ) async throws -> CGImage,
         isPrivate: @escaping @MainActor (String) -> Bool,
+        visualTargetIsFrontmost: @escaping @MainActor (ControlWindowBinding) -> Bool = { _ in true },
+        requireVisualAXMiss: @escaping @MainActor (String, ControlWindowBinding) throws -> Void = { _, _ in },
         now: @escaping @MainActor () -> ContinuousClock.Instant = { .now }
     ) {
         self.inspect = inspect
         self.screenshot = screenshot
         self.isPrivate = isPrivate
+        self.visualTargetIsFrontmost = visualTargetIsFrontmost
+        self.requireVisualAXMiss = requireVisualAXMiss
         self.now = now
     }
 
@@ -211,7 +220,7 @@ public final class ControlPerception {
 
     /// Hand off immediately to the approved planner. The returned ID authorizes no click by itself.
     public func startVisualExport(
-        of frame: ControlPerceptionFrame, to destination: String,
+        of frame: ControlPerceptionFrame, to destination: String, targetLabel: String,
         validateAccess: @escaping @MainActor () throws -> Void,
         send: (CGImage, @MainActor () throws -> Void) throws -> Void
     ) async throws -> UUID {
@@ -220,18 +229,23 @@ public final class ControlPerception {
         let id = UUID()
         try await withAuthorizedExport(of: frame, to: destination) { image in
             try validateAccess()
+            guard !targetLabel.isEmpty, targetLabel.utf8.prefix(257).count <= 256,
+                  visualTargetIsFrontmost(frame.binding) else { throw ControlVisionError.staleReview }
+            try requireVisualAXMiss(targetLabel, frame.binding)
             guard let current = preview, current.frame == frame else { throw ControlVisionError.staleReview }
             let raster = try ControlVisionRaster(image)
             let revision = revision
             try send(image) {
                 try validateAccess()
                 try self.checkAccess(frame.binding, revision: revision)
-                guard self.preview?.frame == frame, self.now() - current.instant < .seconds(5) else {
+                guard self.preview?.frame == frame, self.visualTargetIsFrontmost(frame.binding),
+                      self.now() - current.instant < .seconds(5) else {
                     throw ControlVisionError.staleReview
                 }
             }
             visualExport = VisualExport(id: id, frame: frame, window: current.window, raster: raster,
                                         revision: revision, deadline: now() + .seconds(45),
+                                        targetLabel: targetLabel,
                                         validateAccess: validateAccess)
         }
         return id
@@ -250,6 +264,7 @@ public final class ControlPerception {
             }
             let image = try await recheckVisualFrame(export)
             let id = UUID()
+            visualExport?.deadline = now() + .seconds(20)
             clickReview = (id, point)
             return .init(id: id, image: image, normalizedPoint: CGPoint(
                 x: point.pixelCentre.x / CGFloat(image.width), y: point.pixelCentre.y / CGFloat(image.height)
@@ -263,12 +278,11 @@ public final class ControlPerception {
     /// Call only for an explicit approval of the displayed point. The review is consumed before recapture.
     public func dispatchReviewedVisualClick(reviewID: UUID) async throws {
         try await dispatchReviewedVisualClick(reviewID: reviewID,
-                                              activateTarget: ControlWindowCapture.activateVisualClickTarget,
                                               perform: ControlWindowCapture.postVisualClick)
     }
 
     func dispatchReviewedVisualClick(
-        reviewID: UUID, activateTarget: (ControlWindowBinding) async throws -> Void = { _ in },
+        reviewID: UUID,
         perform: (Window, CGPoint, @MainActor () throws -> Void) async throws -> Void
     ) async throws {
         guard let review = clickReview, review.id == reviewID, let export = visualExport else {
@@ -276,9 +290,8 @@ public final class ControlPerception {
         }
         clickReview = nil
         defer { if visualExport?.id == export.id { visualExport = nil } }
-        try export.validateAccess()
-        try await validate(export.window, revision: export.revision, verification: .full)
-        try await activateTarget(export.window.binding)
+        try checkVisualExport(export)
+        try requireVisualAXMiss(export.targetLabel, export.frame.binding)
         _ = try await recheckVisualFrame(export)
         guard let point = export.frame.quartzPoint(for: review.point.pixelCentre) else {
             throw ControlVisionError.invalidProposal
@@ -289,7 +302,8 @@ public final class ControlPerception {
     }
 
     private func checkVisualExport(_ export: VisualExport) throws {
-        guard visualExport?.id == export.id, now() < export.deadline else { throw ControlVisionError.staleReview }
+        guard visualExport?.id == export.id, now() < export.deadline,
+              visualTargetIsFrontmost(export.frame.binding) else { throw ControlVisionError.staleReview }
         try export.validateAccess()
         try checkAccess(export.frame.binding, revision: export.revision)
     }

@@ -7,6 +7,7 @@ public enum ControlVisionError: LocalizedError, Equatable {
     case staleReview
     case reviewRequired
     case accessibilityTargetAvailable
+    case accessibilityTargetUnresolved
 
     public var errorDescription: String? {
         switch self {
@@ -15,6 +16,7 @@ public enum ControlVisionError: LocalizedError, Equatable {
         case .staleReview: "The window changed or the visual review expired. Preview it again."
         case .reviewRequired: "Review the exact visual click before approving it."
         case .accessibilityTargetAvailable: "Control can reach this target through Accessibility. Use the regular click command."
+        case .accessibilityTargetUnresolved: "Accessibility found an ambiguous or unsupported target."
         }
     }
 }

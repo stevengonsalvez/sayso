@@ -195,13 +195,13 @@ import Testing
         var clicks: [CGPoint] = []
         try await perception.authorizeExport(of: frame, to: "fixture:model A")
         await #expect(throws: ControlPerceptionError.consentRequired) {
-            _ = try await perception.startVisualExport(of: frame, to: "fixture:model B", validateAccess: {}) { _, validate in
+            _ = try await perception.startVisualExport(of: frame, to: "fixture:model B", targetLabel: "Fixture control", validateAccess: {}) { _, validate in
                 try validate()
                 sends += 1
             }
         }
         try await perception.authorizeExport(of: frame, to: "fixture:model A")
-        let export = try await perception.startVisualExport(of: frame, to: "fixture:model A", validateAccess: {}) { _, validate in
+        let export = try await perception.startVisualExport(of: frame, to: "fixture:model A", targetLabel: "Fixture control", validateAccess: {}) { _, validate in
             try validate()
             sends += 1
         }
@@ -224,19 +224,21 @@ import Testing
     }
 
     @Test func visualApprovalFailsClosedOnPrivateModePixelChangeOrReadOnlyMode() async throws {
-        for change in ["private", "pixels", "mode"] {
+        for change in ["private", "pixels", "mode", "inactive", "ax available"] {
             let fixture = Fixture()
             let perception = fixture.perception()
             try perception.grantPreview(for: fixture.binding)
             let frame = try #require(try await perception.capture(binding: fixture.binding))
             try await perception.authorizeExport(of: frame, to: "fixture:model")
-            let export = try await perception.startVisualExport(of: frame, to: "fixture:model", validateAccess: {
+            let export = try await perception.startVisualExport(of: frame, to: "fixture:model", targetLabel: "Fixture control", validateAccess: {
                 guard fixture.permitsDriveAction else { throw ControlVisionError.unavailable }
             }) { _, validate in try validate() }
             let review = try #require(try await perception.reviewVisualClick(exportID: export, reply: "click 12 13"))
             fixture.isPrivate = change == "private"
             fixture.white = change == "pixels" ? 0.1 : 0
             fixture.permitsDriveAction = change != "mode"
+            fixture.isFrontmost = change != "inactive"
+            fixture.accessibleTarget = change == "ax available"
             var dispatched = false
             do {
                 try await perception.dispatchReviewedVisualClick(reviewID: review.id) { _, _, verify in try verify(); dispatched = true }
@@ -244,7 +246,13 @@ import Testing
             } catch let error as ControlPerceptionError {
                 #expect(change == "private" && error == .privateApplication)
             } catch let error as ControlVisionError {
-                #expect(error == (change == "pixels" ? .staleReview : .unavailable))
+                let expected: ControlVisionError
+                switch change {
+                case "pixels", "inactive": expected = .staleReview
+                case "ax available": expected = .accessibilityTargetAvailable
+                default: expected = .unavailable
+                }
+                #expect(error == expected)
             }
             #expect(!dispatched)
         }
@@ -257,6 +265,28 @@ import Testing
             }
         }
         #expect(try ControlVisionPoint.parse("blocked", width: 80, height: 40) == nil)
+    }
+
+    @Test func onlyNoAccessibilityMatchIsAVisionFallback() throws {
+        func snapshot(_ elements: [DesktopElement]) -> DesktopSnapshot {
+            .init(processIdentifier: 412, applicationName: "Fixture", windowTitle: "Fixture",
+                  focusedRole: "AXWindow", focusedValue: "", isProtected: false, elements: elements)
+        }
+        let button = DesktopElement(id: "button", role: "AXButton", title: "Fixture action")
+        let other = DesktopElement(id: "other", role: "AXButton", title: "Fixture action")
+        let unsupported = DesktopElement(id: "label", role: "AXStaticText", title: "Fixture action", supportsPress: false)
+        #expect(throws: ControlPlanner.ExactClickError.noMatch) {
+            try ControlPlanner.exactClickAction(named: "Missing", in: snapshot([button]))
+        }
+        #expect(throws: ControlPlanner.ExactClickError.ambiguousPress) {
+            try ControlPlanner.exactClickAction(named: "Fixture action", in: snapshot([button, other]))
+        }
+        #expect(throws: ControlPlanner.ExactClickError.unsupported) {
+            try ControlPlanner.exactClickAction(named: "Fixture action", in: snapshot([unsupported]))
+        }
+        let resolved = snapshot([button])
+        #expect(try ControlPlanner.exactClickAction(named: "Fixture action", in: resolved)
+                == .press(elementID: "button", expectedFingerprint: resolved.fingerprint))
     }
 
     @Test func privateApplicationSettingsRoundTripAndDefaultOff() throws {
@@ -285,6 +315,8 @@ import Testing
         lazy var window = makeWindow(binding)
         var isPrivate = false
         var protectedContent = false
+        var isFrontmost = true
+        var accessibleTarget = false
         var permitsDriveAction = true
         var verificationLimit = false
         var white: CGFloat = 0
@@ -319,6 +351,10 @@ import Testing
                     return try #require(context.makeImage())
                 },
                 isPrivate: { _ in self.isPrivate },
+                visualTargetIsFrontmost: { _ in self.isFrontmost },
+                requireVisualAXMiss: { _, _ in
+                    if self.accessibleTarget { throw ControlVisionError.accessibilityTargetAvailable }
+                },
                 now: { self.instant }
             )
         }

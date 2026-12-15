@@ -28,6 +28,7 @@ struct ControlVisionReviewCard: View {
                     .frame(maxHeight: 240)
                     .frame(maxWidth: .infinity)
                     .accessibilityLabel("Exact window preview with the proposed click marked")
+                    .accessibilityValue("\(Int(review.normalizedPoint.x * 100)) percent from the left, \(Int(review.normalizedPoint.y * 100)) percent from the top")
                 HStack {
                     Button("Discard", action: discard)
                     Spacer()

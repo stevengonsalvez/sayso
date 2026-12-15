@@ -22,7 +22,7 @@ public enum ControlWindowCapture {
         )
     }
 
-    static func activateVisualClickTarget(_ binding: ControlWindowBinding) async throws {
+    public static func activateVisualCaptureTarget(_ binding: ControlWindowBinding) async throws {
         _ = try await inspect(binding, .identity)
         let pid = binding.processIdentifier
         if NSWorkspace.shared.frontmostApplication?.processIdentifier != pid {
@@ -38,6 +38,12 @@ public enum ControlWindowCapture {
             throw ControlPerceptionError.staleWindow
         }
         _ = try await inspect(binding, .identity)
+    }
+
+    static func isVisualTargetFrontmost(_ binding: ControlWindowBinding) -> Bool {
+        guard let app = NSWorkspace.shared.frontmostApplication else { return false }
+        return app.processIdentifier == binding.processIdentifier && app.bundleIdentifier == binding.bundleIdentifier
+            && TextOutputTargetIdentity.processStartTime(of: binding.processIdentifier) == binding.processStart
     }
 
 

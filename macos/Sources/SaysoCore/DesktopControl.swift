@@ -922,6 +922,29 @@ public enum ControlPlanner {
         return String(number.intValue)
     }
 
+    enum ExactClickError: Error, Equatable {
+        case noMatch
+        case ambiguousPress
+        case ambiguousPointer
+        case unsupported
+    }
+
+    static func exactClickAction(named title: String, in snapshot: DesktopSnapshot) throws -> DesktopAction {
+        let matches = snapshot.elements.filter {
+            $0.title.compare(title, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame
+        }
+        guard !matches.isEmpty else { throw ExactClickError.noMatch }
+        let presses = matches.filter(\.supportsPress)
+        guard presses.count <= 1 else { throw ExactClickError.ambiguousPress }
+        if let button = presses.first {
+            return .press(elementID: button.id, expectedFingerprint: snapshot.fingerprint)
+        }
+        let pointers = matches.filter(\.supportsPointerClick)
+        guard pointers.count <= 1 else { throw ExactClickError.ambiguousPointer }
+        guard let row = pointers.first else { throw ExactClickError.unsupported }
+        return .clickAt(elementID: row.id, expectedFingerprint: snapshot.fingerprint)
+    }
+
     public static func plan(
         command: String,
         snapshot: DesktopSnapshot,
@@ -1059,33 +1082,23 @@ public enum ControlPlanner {
         }
         if normalized.hasPrefix("click ") {
             let title = String(trimmed.dropFirst(6)).trimmingCharacters(in: .whitespaces)
-            let matchingTitle = snapshot.elements.filter {
-                $0.title.compare(title, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame
-            }
-            let pressMatches = matchingTitle.filter {
-                $0.supportsPress
-            }
-            if pressMatches.count == 1, let element = pressMatches.first {
-                return .init(
-                    action: .press(elementID: element.id, expectedFingerprint: snapshot.fingerprint),
-                    confidence: 0.85,
-                    reason: "Exact visible control",
-                    candidateTitle: element.title
-                )
-            }
-            guard pressMatches.isEmpty else {
+            let action: DesktopAction
+            do {
+                action = try exactClickAction(named: title, in: snapshot)
+            } catch ExactClickError.ambiguousPress {
                 throw SaysoError.invalidAction("Click commands need one visible control with an exact title.")
+            } catch {
+                throw SaysoError.invalidAction("Click commands need one visible selectable row with an exact title.")
             }
-            let pointerMatches = matchingTitle.filter(\.supportsPointerClick)
-            guard pointerMatches.count == 1, let element = pointerMatches.first else {
-                throw SaysoError.invalidAction("Click commands need one visible control with an exact title.")
+            let reason: String
+            let id: String
+            switch action {
+            case let .press(elementID, _): (reason, id) = ("Exact visible control", elementID)
+            case let .clickAt(elementID, _): (reason, id) = ("Exact visible row", elementID)
+            default: throw SaysoError.invalidAction("Expected a visible click target.")
             }
-            return .init(
-                action: .clickAt(elementID: element.id, expectedFingerprint: snapshot.fingerprint),
-                confidence: 0.85,
-                reason: "Exact visible row",
-                candidateTitle: element.title
-            )
+            return .init(action: action, confidence: 0.85, reason: reason,
+                         candidateTitle: snapshot.elements.first { $0.id == id }?.title)
         }
         if normalized.hasPrefix("select ") {
             let title = String(trimmed.dropFirst(7)).trimmingCharacters(in: .whitespaces)
@@ -1526,9 +1539,14 @@ public final class AXDesktopController: @unchecked Sendable {
         }
         let snapshot = try capture(application: app)
         guard !snapshot.isProtected else { throw SaysoError.protectedTarget }
-        if (try? ControlPlanner.plan(command: "click \(label)", snapshot: snapshot, installedApplications: [])) != nil {
-            throw ControlVisionError.accessibilityTargetAvailable
+        do {
+            _ = try ControlPlanner.exactClickAction(named: label, in: snapshot)
+        } catch ControlPlanner.ExactClickError.noMatch {
+            return
+        } catch {
+            throw ControlVisionError.accessibilityTargetUnresolved
         }
+        throw ControlVisionError.accessibilityTargetAvailable
     }
 
     private func setFocusedText(_ text: String, in processIdentifier: Int32) async throws {
