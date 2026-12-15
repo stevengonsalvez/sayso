@@ -108,6 +108,7 @@ struct ControlRunEngineTests {
 
     @Test func calculatorColdLaunchWaitsForControlsThenVerifiesResult() async throws {
         let desktop = Desktop()
+        desktop.acceptedClearWithoutVisibleChange = true
         let launch = ControlPlanStep(
             action: .activate(bundleIdentifier: ControlTryNowPolicy.calculatorBundleIdentifier),
             confidence: 0.9, reason: "Open Calculator", planningSource: .jev
@@ -132,6 +133,7 @@ struct ControlRunEngineTests {
         let clicks = Array(desktop.executed.dropFirst())
         #expect(clicks.map { $0.step.candidateTitle } == titles.map(Optional.some))
         #expect(clicks.allSatisfy { $0.approved })
+        #expect(desktop.audit.dropFirst().first?.effect == .unknown)
     }
 
     @Test func pointerClickRequiresExactApprovalAndExecutesOnce() async throws {
@@ -250,6 +252,7 @@ private final class Desktop {
     var audit: [ControlAuditEntry] = []
     var pauses: [Duration] = []
     var effect: ControlEffect = .observed
+    var acceptedClearWithoutVisibleChange = false
     var decide: ControlRunEngine.Planner = { _ in (.done, []) }
     var read: ControlRunEngine.Capture = { (Desktop.snapshot(), nil) }
     var afterExecute: () async throws -> Void = {}
@@ -270,9 +273,11 @@ private final class Desktop {
             execute: { step, approved in
                 self.executed.append((step, approved))
                 try await self.afterExecute()
+                let didClear = self.acceptedClearWithoutVisibleChange && step.candidateTitle == "Clear"
                 let entry = ControlAuditEntry(
                     step: step, beforeFingerprint: "fixture", afterFingerprint: nil,
-                    effect: self.effect, result: "Fixture action"
+                    effect: didClear ? .unknown : self.effect,
+                    executionMethod: didClear ? .accessibility : .unspecified, result: "Fixture action"
                 )
                 self.audit.append(entry)
                 return entry

@@ -20,9 +20,12 @@ public enum ControlExecutionMode: String, Codable, CaseIterable, Sendable {
         case .dryRun, .guide:
             return false
         case .background:
-            // AX selection sets selection directly. Press can trigger arbitrary app behavior.
-            if case .select = action { return true }
-            return false
+            switch action {
+            case .type, .typeInto, .press, .scroll, .select, .key:
+                return true
+            case .focus, .clickAt, .drag, .open, .openFolder, .activate, .activateApplication, .quit:
+                return false
+            }
         case .drive:
             return true
         }

@@ -93,6 +93,268 @@ public enum PointerRowActivation: Sendable {
     case accessibilitySelection
 }
 
+extension AXCandidateCapture {
+    func routeText(
+        _ text: String, element: DesktopElement?, application: NSRunningApplication,
+        revalidate: () throws -> Void
+    ) throws -> (ControlExecutionMethod, ControlEffect?) {
+        guard !text.isEmpty, text.utf8.prefix(16_385).count <= 16_384 else {
+            throw SaysoError.invalidAction("Text input must be 1 to 16,384 UTF-8 bytes")
+        }
+        let root = AXUIElementCreateApplication(application.processIdentifier)
+        guard ControlAXMessaging.applyTimeout(to: root) else { throw SaysoError.staleTarget }
+        let field: AXUIElement
+        if let element {
+            guard let window = copyElement(kAXFocusedWindowAttribute as CFString, from: root),
+                  let candidate = capturedCandidates(
+                    in: window, processIdentifier: application.processIdentifier,
+                    windowTitle: stringAttribute(kAXTitleAttribute as CFString, from: window) ?? ""
+                  ).first(where: {
+                    $0.candidate.id.rawValue == element.id && $0.candidate.title == element.title
+                        && $0.candidate.state.isSelectable
+                  }) else {
+                throw SaysoError.staleTarget
+            }
+            field = candidate.element
+        } else if let focused = copyElement(kAXFocusedUIElementAttribute as CFString, from: root) {
+            field = focused
+        } else {
+            throw SaysoError.staleTarget
+        }
+        let role = stringAttribute(kAXRoleAttribute as CFString, from: field) ?? ""
+        let subrole = stringAttribute(kAXSubroleAttribute as CFString, from: field) ?? ""
+        guard !AXCandidateCapturePolicy.isProtected(role: role, subrole: subrole) else {
+            throw SaysoError.protectedTarget
+        }
+        guard ["AXTextField", "AXTextArea", "AXComboBox"].contains(role),
+              boolAttribute(kAXEnabledAttribute as CFString, from: field, defaultValue: true),
+              ControlAXMessaging.applyTimeout(to: field) else {
+            throw SaysoError.invalidAction("Target cannot accept text")
+        }
+
+        let selectedText = kAXSelectedTextAttribute as CFString
+        var settable = DarwinBoolean(false)
+        let capability = AXUIElementIsAttributeSettable(field, selectedText, &settable)
+        if capability == .success && settable.boolValue {
+            let priorValue = stringAttribute(kAXValueAttribute as CFString, from: field)
+            try revalidate()
+            let result = AXUIElementSetAttributeValue(field, selectedText, text as CFString)
+            switch result {
+            case .success:
+                let value = stringAttribute(kAXValueAttribute as CFString, from: field)
+                return (.accessibility, priorValue != nil && value != nil && value != priorValue ? .observed : nil)
+            case .cannotComplete:
+                return (.accessibility, .unknown)
+            case .attributeUnsupported, .notImplemented:
+                break
+            default:
+                throw SaysoError.invalidAction("Target rejected text")
+            }
+        } else if capability != .success && capability != .attributeUnsupported && capability != .notImplemented {
+            throw SaysoError.staleTarget
+        }
+
+        // A process-targeted key event follows that process's focus. Never move it to make a fallback work.
+        guard text.unicodeScalars.allSatisfy({
+            !CharacterSet.controlCharacters.contains($0) && !CharacterSet.newlines.contains($0)
+        }) else { throw SaysoError.invalidAction("Targeted typing does not send control characters") }
+        let events = try text.map { character in
+            guard character.utf16.count <= 20 else { throw SaysoError.invalidAction("Text input character is too long") }
+            return try ControlActionEvents.key(0, text: String(character))
+        }
+        try ControlActionEvents.verifyCanPost()
+        try revalidate()
+        guard let focused = copyElement(kAXFocusedUIElementAttribute as CFString, from: root),
+              CFEqual(field, focused) else { throw SaysoError.staleTarget }
+        try Task.checkCancellation()
+        let target = ControlActionEvents.Destination.process(application.processIdentifier, window: nil)
+        for (index, pair) in events.enumerated() {
+            if Task.isCancelled {
+                if index == 0 { throw CancellationError() }
+                return (.pidEvent, .unknown)
+            }
+            let (down, up) = pair
+            ControlActionEvents.post(down, to: target)
+            ControlActionEvents.post(up, to: target)
+        }
+        return (.pidEvent, nil)
+    }
+
+    func scrollPoint(application: NSRunningApplication) throws -> CGPoint {
+        let root = AXUIElementCreateApplication(application.processIdentifier)
+        guard ControlAXMessaging.applyTimeout(to: root),
+              let window = copyElement(kAXFocusedWindowAttribute as CFString, from: root),
+              let point = clickableCentre(of: window), point.x.isFinite, point.y.isFinite else {
+            throw SaysoError.staleTarget
+        }
+        return point
+    }
+
+    func scrollWithAX(
+        lines: Int, application: NSRunningApplication, revalidate: () throws -> Void
+    ) throws -> ControlActionEvents.AXDelivery {
+        let root = AXUIElementCreateApplication(application.processIdentifier)
+        guard ControlAXMessaging.applyTimeout(to: root),
+              let focused = copyElement(kAXFocusedUIElementAttribute as CFString, from: root) else {
+            return .unsupported
+        }
+        let action = lines < 0 ? kAXIncrementAction : kAXDecrementAction
+        var ancestor: AXUIElement? = focused
+        for _ in 0..<Self.maximumPointerAncestors {
+            guard let node = ancestor else { break }
+            if let scrollbar = copyElement(kAXVerticalScrollBarAttribute as CFString, from: node),
+               ControlAXMessaging.applyTimeout(to: scrollbar),
+               supportsAction(action as String, on: scrollbar) {
+                try revalidate()
+                return try ControlActionEvents.performAXSteps(abs(lines)) {
+                    AXUIElementPerformAction(scrollbar, action as CFString)
+                }
+            }
+            ancestor = copyElement(kAXParentAttribute as CFString, from: node)
+        }
+        return .unsupported
+    }
+
+    func routeClick(
+        _ id: DesktopCandidateID, application: NSRunningApplication,
+        revalidate: () throws -> Void
+    ) async throws -> (ControlExecutionMethod, ControlEffect) {
+        let target = try pointerTarget(id, application: application)
+        let root = AXUIElementCreateSystemWide()
+        let hit = try hitDecision(target: target.element, in: root, at: target.point)
+        try revalidate()
+        switch hit {
+        case .covered:
+            throw SaysoError.staleTarget
+        case .accessibilitySelection:
+            let changed = try select(candidateID: id, application: application)
+            return (.accessibilitySelection, changed ? .observed : .alreadySatisfied)
+        case .pointer:
+            let destination = try pointerDestination(application, points: [target.point])
+            let down = try ControlActionEvents.mouse(.leftMouseDown, at: target.point)
+            let up = try ControlActionEvents.mouse(.leftMouseUp, at: target.point)
+            try ControlActionEvents.verifyCanPost()
+            guard try hitDecision(target: target.element, in: root, at: target.point) == .pointer else {
+                throw SaysoError.staleTarget
+            }
+            let selected = kAXSelectedAttribute as CFString
+            let wasSelected = boolAttribute(selected, from: target.element, defaultValue: false)
+            try checkPointerDispatch(application)
+            let original = destination == .hid ? CGEvent(source: nil)?.location : nil
+            ControlActionEvents.post(down, to: destination)
+            ControlActionEvents.post(up, to: destination)
+            restorePointer(from: target.point, to: original)
+            let method: ControlExecutionMethod = destination == .hid ? .pointerClick : .pidEvent
+            if !wasSelected {
+                for _ in 0..<5 {
+                    do { try await Task.sleep(for: .milliseconds(50)) }
+                    catch { break }
+                    guard !application.isTerminated else { break }
+                    if boolAttribute(selected, from: target.element, defaultValue: false) {
+                        return (method, .observed)
+                    }
+                }
+            }
+            return (method, .unknown)
+        }
+    }
+
+    func routeDrag(
+        source: DesktopCandidateID, destination: DesktopCandidateID,
+        application: NSRunningApplication, revalidate: () throws -> Void
+    ) async throws -> Bool {
+        guard source != destination else { throw SaysoError.staleTarget }
+        let start = try pointerTarget(source, application: application)
+        let end = try pointerTarget(destination, application: application)
+        let root = AXUIElementCreateSystemWide()
+        guard start.point != end.point,
+              try hitDecision(target: start.element, in: root, at: start.point) == .pointer,
+              try hitDecision(target: end.element, in: root, at: end.point) == .pointer else {
+            throw SaysoError.staleTarget
+        }
+        let points = [start.point, end.point]
+        guard let window = ControlActionEvents.window(ownedBy: application.processIdentifier, containing: points) else {
+            // A drag must be able to release to the same process after a takeover or focus change.
+            throw SaysoError.staleTarget
+        }
+        let route = ControlActionEvents.Destination.process(application.processIdentifier, window: window)
+        let down = try ControlActionEvents.mouse(.leftMouseDown, at: start.point)
+        let release = try ControlActionEvents.mouse(.leftMouseUp, at: start.point)
+        let lift = CGPoint(
+            x: start.point.x + (end.point.x - start.point.x) * 0.25,
+            y: start.point.y + (end.point.y - start.point.y) * 0.25
+        )
+        let liftEvent = try ControlActionEvents.mouse(.leftMouseDragged, at: lift)
+        let dropEvent = try ControlActionEvents.mouse(.leftMouseDragged, at: end.point)
+        try ControlActionEvents.verifyCanPost()
+        try revalidate()
+        try checkPointerDispatch(application)
+        do {
+            try await ControlActionEvents.gesture(down: down, release: release, to: route, post: { event, destination in
+                if !application.isTerminated { ControlActionEvents.post(event, to: destination) }
+            }) {
+                try await Task.sleep(for: .milliseconds(25))
+                try revalidate()
+                let currentStart = try pointerTarget(source, application: application)
+                let currentEnd = try pointerTarget(destination, application: application)
+                guard CFEqual(start.element, currentStart.element), currentStart.point == start.point,
+                      CFEqual(end.element, currentEnd.element), currentEnd.point == end.point,
+                      try hitDecision(target: currentStart.element, in: root, at: start.point) == .pointer,
+                      try hitDecision(target: currentEnd.element, in: root, at: end.point) == .pointer,
+                      ControlActionEvents.window(ownedBy: application.processIdentifier, containing: points) == window else {
+                    throw SaysoError.staleTarget
+                }
+                try checkPointerDispatch(application)
+                ControlActionEvents.post(liftEvent, to: route)
+                ControlActionEvents.post(dropEvent, to: route)
+                release.location = end.point
+            }
+        } catch {
+            // Down was already sent. Cleanup released it at the source, and delivery is uncertain.
+            return false
+        }
+        return true
+    }
+
+    private func pointerTarget(
+        _ id: DesktopCandidateID, application: NSRunningApplication
+    ) throws -> (element: AXUIElement, point: CGPoint) {
+        let root = AXUIElementCreateApplication(application.processIdentifier)
+        guard ControlAXMessaging.applyTimeout(to: root),
+              let window = copyElement(kAXFocusedWindowAttribute as CFString, from: root),
+              let target = capturedCandidates(
+                in: window, processIdentifier: application.processIdentifier,
+                windowTitle: stringAttribute(kAXTitleAttribute as CFString, from: window) ?? ""
+              ).first(where: { $0.candidate.id == id && $0.candidate.state.isPointerTarget }),
+              let point = clickableCentre(of: target.element),
+              point.x.isFinite, point.y.isFinite else { throw SaysoError.staleTarget }
+        return (target.element, point)
+    }
+
+    private func pointerDestination(_ app: NSRunningApplication, points: [CGPoint]) throws -> ControlActionEvents.Destination {
+        try ControlActionEvents.destination(
+            pid: app.processIdentifier,
+            window: ControlActionEvents.window(ownedBy: app.processIdentifier, containing: points),
+            allowsHID: NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier
+        )
+    }
+
+    private func checkPointerDispatch(_ app: NSRunningApplication) throws {
+        try Task.checkCancellation()
+        guard !app.isTerminated,
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier,
+              !CGEventSource.buttonState(.hidSystemState, button: .left) else {
+            throw SaysoError.staleTarget
+        }
+    }
+
+    private func restorePointer(from expected: CGPoint, to original: CGPoint?) {
+        guard let original, let current = CGEvent(source: nil)?.location,
+              abs(current.x - expected.x) <= 1, abs(current.y - expected.y) <= 1 else { return }
+        CGWarpMouseCursorPosition(original)
+    }
+}
+
 public enum PointerRowHitDecision: Equatable, Sendable {
     case pointer
     case accessibilitySelection
@@ -131,6 +393,12 @@ public final class AXCandidateCapture: @unchecked Sendable {
     }
 
     public func press(candidateID: DesktopCandidateID, application targetApplication: NSRunningApplication) throws {
+        guard try performPress(candidateID: candidateID, application: targetApplication) else {
+            throw SaysoError.invalidAction("The effect of AX press is unknown")
+        }
+    }
+
+    func performPress(candidateID: DesktopCandidateID, application targetApplication: NSRunningApplication) throws -> Bool {
         guard AXIsProcessTrusted() else { throw SaysoError.permissionDenied("Accessibility") }
         let application = AXUIElementCreateApplication(targetApplication.processIdentifier)
         guard let window = copyElement(kAXFocusedWindowAttribute as CFString, from: application) else {
@@ -144,8 +412,14 @@ public final class AXCandidateCapture: @unchecked Sendable {
         ).first(where: { $0.candidate.id == candidateID }), target.candidate.state.isTargetable else {
             throw SaysoError.staleTarget
         }
-        guard ControlAXMessaging.applyTimeout(to: target.element),
-              AXUIElementPerformAction(target.element, kAXPressAction as CFString) == .success else {
+        guard ControlAXMessaging.applyTimeout(to: target.element) else { throw SaysoError.staleTarget }
+        try Task.checkCancellation()
+        switch AXUIElementPerformAction(target.element, kAXPressAction as CFString) {
+        case .success:
+            return true
+        case .cannotComplete:
+            return false
+        default:
             throw SaysoError.invalidAction("Visible control rejected click")
         }
     }
@@ -198,56 +472,9 @@ public final class AXCandidateCapture: @unchecked Sendable {
     /// Clicks only an exact, still-visible row whose centre resolves back to that row.
     public func click(candidateID: DesktopCandidateID, application targetApplication: NSRunningApplication) async throws -> PointerRowActivation {
         guard AXIsProcessTrusted() else { throw SaysoError.permissionDenied("Accessibility") }
-        let application = AXUIElementCreateApplication(targetApplication.processIdentifier)
-        guard let window = copyElement(kAXFocusedWindowAttribute as CFString, from: application) else {
-            throw SaysoError.staleTarget
-        }
-        let windowTitle = stringAttribute(kAXTitleAttribute as CFString, from: window) ?? ""
-        guard let target = capturedCandidates(
-            in: window,
-            processIdentifier: targetApplication.processIdentifier,
-            windowTitle: windowTitle
-        ).first(where: { $0.candidate.id == candidateID }), target.candidate.state.isPointerTarget,
-              let centre = clickableCentre(of: target.element) else {
-            throw SaysoError.staleTarget
-        }
-
-        let systemWide = AXUIElementCreateSystemWide()
-        switch try hitDecision(target: target.element, in: systemWide, at: centre) {
-        case .covered:
-            throw SaysoError.invalidAction("Visible row is covered")
-        case .accessibilitySelection:
-            _ = try select(candidateID: candidateID, application: targetApplication)
-            return .accessibilitySelection
-        case .pointer:
-            break
-        }
-
-        let originalPointer = CGEvent(source: nil)?.location
-        defer {
-            if let originalPointer,
-               let currentPointer = CGEvent(source: nil)?.location,
-               abs(currentPointer.x - centre.x) <= 1,
-               abs(currentPointer.y - centre.y) <= 1 {
-                CGWarpMouseCursorPosition(originalPointer)
-            }
-        }
-        try postPointerMove(to: centre)
-        try await Task.sleep(for: .milliseconds(50))
-
-        let wasSelected = boolAttribute(kAXSelectedAttribute as CFString, from: target.element, defaultValue: false)
-        if !(try await postPointerClick(at: centre, target: target.element, systemWide: systemWide)) {
-            _ = try select(candidateID: candidateID, application: targetApplication)
-            return .accessibilitySelection
-        }
-        guard !wasSelected else { return .pointerWithoutSelectionEvidence }
-        for _ in 0..<5 {
-            try? await Task.sleep(for: .milliseconds(50))
-            if boolAttribute(kAXSelectedAttribute as CFString, from: target.element, defaultValue: false) {
-                return .pointerSelectionChanged
-            }
-        }
-        return .pointerWithoutSelectionEvidence
+        let (method, effect) = try await routeClick(candidateID, application: targetApplication) {}
+        if method == .accessibilitySelection { return .accessibilitySelection }
+        return effect == .observed ? .pointerSelectionChanged : .pointerWithoutSelectionEvidence
     }
 
     private struct CapturedCandidate {
@@ -470,51 +697,6 @@ public final class AXCandidateCapture: @unchecked Sendable {
             ancestor = parent
         }
         return .covered
-    }
-
-    private func postPointerMove(to point: CGPoint) throws {
-        guard let event = CGEvent(
-            mouseEventSource: nil,
-            mouseType: .mouseMoved,
-            mouseCursorPosition: point,
-            mouseButton: .left
-        ) else {
-            throw SaysoError.unavailable("Pointer event")
-        }
-        event.flags = []
-        event.post(tap: .cghidEventTap)
-    }
-
-    private func postPointerClick(at point: CGPoint, target: AXUIElement, systemWide: AXUIElement) async throws -> Bool {
-        switch try hitDecision(target: target, in: systemWide, at: point) {
-        case .covered:
-            throw SaysoError.invalidAction("Visible row changed before click")
-        case .accessibilitySelection:
-            return false
-        case .pointer:
-            break
-        }
-        guard let mouseDown = CGEvent(
-            mouseEventSource: nil,
-            mouseType: .leftMouseDown,
-            mouseCursorPosition: point,
-            mouseButton: .left
-        ), let mouseUp = CGEvent(
-            mouseEventSource: nil,
-            mouseType: .leftMouseUp,
-            mouseCursorPosition: point,
-            mouseButton: .left
-        ) else {
-            throw SaysoError.unavailable("Pointer event")
-        }
-        mouseDown.flags = []
-        mouseUp.flags = []
-        mouseDown.setIntegerValueField(.mouseEventClickState, value: 1)
-        mouseUp.setIntegerValueField(.mouseEventClickState, value: 1)
-        mouseDown.post(tap: .cghidEventTap)
-        try? await Task.sleep(for: .milliseconds(15))
-        mouseUp.post(tap: .cghidEventTap)
-        return true
     }
 
     private func pointAttribute(_ attribute: CFString, from element: AXUIElement) -> CGPoint? {

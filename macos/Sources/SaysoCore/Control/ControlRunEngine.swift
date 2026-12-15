@@ -132,6 +132,7 @@ public final class ControlRunEngine {
                 let finishes: Bool
                 var isApproved = false
                 var isExplicitFolder = false
+                var isCalculatorStep = false
                 if let carried = approved {
                     step = carried.step
                     finishes = carried.finishes
@@ -180,6 +181,7 @@ public final class ControlRunEngine {
                         }
                         finishes = false
                         isApproved = true
+                        isCalculatorStep = true
                         planned("verified Calculator step")
                     } else if let folder = ControlLoopPolicy.explicitFolderCommand(cycle.goal) {
                         step = try ControlPlanner.plan(
@@ -188,6 +190,14 @@ public final class ControlRunEngine {
                         isExplicitFolder = true
                         finishes = false
                         planned(step.reason)
+                    } else if cycle.goal.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("drag ") {
+                        step = try ControlPlanner.plan(command: cycle.goal, snapshot: snapshot, installedApplications: installedApplications)
+                        finishes = true
+                        planned(step.reason)
+                        if mode.allowsDispatch(for: step.action), ControlPolicy.requiresConfirmation(step) {
+                            review = (step, finishes)
+                            return .review(step)
+                        }
                     } else {
                         let result = try await plan(.init(
                             goal: cycle.goal, snapshot: snapshot, recentActions: cycle.recentActions,
@@ -284,6 +294,13 @@ public final class ControlRunEngine {
                 try checkCancellation()
                 guard updated.canRunAction else { return stopped(entry.result, state: updated) }
                 onStatus(entry.result)
+                let calculatorPressAccepted = isCalculatorStep && entry.executionMethod == .accessibility
+                if (entry.effect == .unknown || entry.effect == .notObserved), !calculatorPressAccepted,
+                   [.accessibility, .accessibilityUnconfirmed, .pidEvent, .pointerClick, .workspace].contains(entry.executionMethod) {
+                    // An unconfirmed delivery may have taken effect. End this run before the planner retries it.
+                    await session.fail()
+                    return finish(.failed, "Action sent. Effect unconfirmed.")
+                }
                 if ControlCycleCompletion.shouldComplete(after: step.action, effect: entry.effect, goal: cycle.goal)
                     || ControlLoopPolicy.completesRun(after: step.action, explicitFolderStep: isExplicitFolder)
                     || finishes && (entry.effect == .observed || entry.effect == .alreadySatisfied) {

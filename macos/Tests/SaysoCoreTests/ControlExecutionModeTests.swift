@@ -51,14 +51,14 @@ struct ControlExecutionModeTests {
         }
     }
 
-    @Test(arguments: [ControlExecutionMode.dryRun, .guide, .background])
+    @Test(arguments: [ControlExecutionMode.dryRun, .guide])
     func deterministicCalculatorAndFolderCannotBypassMode(mode: ControlExecutionMode) async throws {
         let fixture = Fixture()
         let calculator = try fixture.engine(
             mode, goal: "open calculator and calculate 2 times 3", calculator: true
         )
         let folder = try fixture.engine(mode, goal: "open folder /tmp")
-        let outcome = mode == .background ? ControlRunFinished.Outcome.failed : .completed
+        let outcome = ControlRunFinished.Outcome.completed
 
         guard case let .finished(calculatorOutcome, _) = await calculator.run(),
               case let .finished(folderOutcome, _) = await folder.run(),
@@ -83,17 +83,13 @@ struct ControlExecutionModeTests {
         #expect(fixture.hints.isEmpty)
     }
 
-    @Test func backgroundRefusesInputAndActivationBeforeDispatch() async throws {
+    @Test func backgroundRefusesPointerAndActivationBeforeDispatch() async throws {
         let fixture = Fixture()
         let url = URL(fileURLWithPath: "/Applications/Fixture.app")
         let unsupported: [DesktopAction] = [
-            .press(elementID: "row", expectedFingerprint: "fixture"),
             .clickAt(elementID: "row", expectedFingerprint: "fixture"),
+            .drag(sourceElementID: "row", destinationElementID: "other", expectedFingerprint: "fixture"),
             .focus(elementID: "row", expectedFingerprint: "fixture"),
-            .type(text: "fixture", expectedFingerprint: "fixture"),
-            .typeInto(elementID: "row", text: "fixture", expectedFingerprint: "fixture"),
-            .scroll(lines: 1, expectedFingerprint: "fixture"),
-            .key(.tab, expectedFingerprint: "fixture"),
             .open(url: url),
             .openFolder(url: url),
             .activate(bundleIdentifier: "test.fixture"),
@@ -110,6 +106,22 @@ struct ControlExecutionModeTests {
             }
         }
         #expect(fixture.dispatched.isEmpty)
+    }
+
+    @Test func backgroundAllowsTargetedInputOnlyWithPinnedApp() async throws {
+        let actions: [DesktopAction] = [
+            .press(elementID: "row", expectedFingerprint: "fixture"),
+            .type(text: "fixture", expectedFingerprint: "fixture"),
+            .typeInto(elementID: "row", text: "fixture", expectedFingerprint: "fixture"),
+            .scroll(lines: 1, expectedFingerprint: "fixture"),
+            .key(.tab, expectedFingerprint: "fixture")
+        ]
+        for action in actions {
+            #expect(ControlExecutionMode.background.allowsDispatch(for: action))
+            await #expect(throws: SaysoError.staleTarget) {
+                try await AXDesktopController().execute(Self.step(action), approved: true, mode: .background)
+            }
+        }
     }
 
     @Test func backgroundSelectionPreservesReview() async throws {
