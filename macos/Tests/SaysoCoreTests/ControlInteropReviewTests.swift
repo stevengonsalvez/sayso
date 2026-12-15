@@ -1,0 +1,49 @@
+import Foundation
+import Testing
+@testable import SaysoCore
+
+@MainActor
+@Suite("Control interop socket and review")
+struct ControlInteropReviewTests {
+    @Test(arguments: [false, true])
+    func socketRequestRequiresExactLocalApproval(approve: Bool) async throws {
+        let snapshot = DesktopSnapshot(processIdentifier: 12, applicationName: "Fixture", windowTitle: "Fixture", focusedRole: "AXWindow", focusedValue: "", isProtected: false, elements: [.init(id: "button", role: "AXButton", title: "Button")])
+        var run: ControlRunEngine?
+        var executions = 0
+        let adapter = ControlInteropAdapter(isAllowed: { true }, capture: { snapshot }, act: { element, _, captured in
+            let step = ControlPlanStep(action: .press(elementID: element.id, expectedFingerprint: captured.fingerprint), confidence: 1, reason: "Press Button", candidateTitle: element.title, requiresConfirmation: true)
+            run = try ControlRunEngine(cycle: .init(goal: "Local selected control"), plan: { _ in (.execute(step, finishes: true), []) }, capture: { (snapshot, nil) }, execute: { step, approved in
+                #expect(approved)
+                executions += 1
+                return ControlAuditEntry(action: step.action, beforeFingerprint: captured.fingerprint, afterFingerprint: nil, effect: .observed, result: "Fixture completed")
+            })
+        }, runTask: { _ in })
+        let path = "/tmp/sayso-interop-\(UUID().uuidString.prefix(8))/control.sock"
+        let server = SaysoModuleSocketServer(path: path) { data in await adapter.handle(data) }
+        try server.start()
+        let client = ControlInteropClient(socketPath: path)
+        let observedData = try await Task.detached { try client.send(Data(#"{"v":1,"op":"observe"}"#.utf8)) }.value
+        let observed = try #require(JSONSerialization.jsonObject(with: observedData) as? [String: Any])
+        let id = try #require(observed["snapshot"] as? String)
+        let elements = try #require(observed["elements"] as? [[String: Any]])
+        let elementID = try #require(elements.first?["id"] as? String)
+        #expect(elementID != "button")
+        let request = try JSONSerialization.data(withJSONObject: ["v": 1, "op": "act", "snapshot": id, "element": elementID, "action": "press"])
+        let responseData = try await Task.detached { try client.send(request) }.value
+        let response = try #require(JSONSerialization.jsonObject(with: responseData) as? [String: Any])
+        #expect(response["status"] as? String == "accepted")
+        let engine = try #require(run)
+        guard case let .review(step) = await engine.run() else { Issue.record("Expected local review"); return }
+        #expect(executions == 0)
+        if approve {
+            #expect(await engine.run(approving: UUID()) == .unchanged)
+            #expect(executions == 0)
+            guard case .finished(.completed, _) = await engine.run(approving: step.id) else { Issue.record("Expected completion after exact approval"); return }
+            #expect(executions == 1)
+        } else {
+            guard case .finished(.cancelled, _) = await engine.cancel() else { Issue.record("Expected denial cancellation"); return }
+            #expect(executions == 0)
+        }
+        withExtendedLifetime(server) {}
+    }
+}

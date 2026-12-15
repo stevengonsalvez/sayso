@@ -7,7 +7,7 @@ public final class SaysoModuleSocketServer: @unchecked Sendable {
 
     private let path: String
     private let maxFrameBytes: Int
-    private let handler: @Sendable (Data) -> Data
+    private let handler: @Sendable (Data) async -> Data
     private let queue = DispatchQueue(label: "ai.sayso.module-socket", qos: .userInitiated, attributes: .concurrent)
     private let lock = NSLock()
     private var source: DispatchSourceRead?
@@ -15,7 +15,7 @@ public final class SaysoModuleSocketServer: @unchecked Sendable {
     public init(
         path: String,
         maxFrameBytes: Int = SaysoModuleSocketServer.defaultMaxFrameBytes,
-        handler: @escaping @Sendable (Data) -> Data
+        handler: @escaping @Sendable (Data) async -> Data
     ) {
         self.path = path
         self.maxFrameBytes = maxFrameBytes
@@ -52,13 +52,16 @@ public final class SaysoModuleSocketServer: @unchecked Sendable {
         setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
         setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
         queue.async { [handler, maxFrameBytes] in
-            defer { close(client) }
-            guard let prefix = Self.read(client, count: 4) else { return }
+            guard let prefix = Self.read(client, count: 4) else { close(client); return }
             let length = Int(prefix.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self).bigEndian })
-            guard length <= maxFrameBytes, let body = Self.read(client, count: length) else { return }
-            let reply = handler(body)
-            var replyLength = UInt32(reply.count).bigEndian
-            Self.write(client, withUnsafeBytes(of: &replyLength) { Data($0) } + reply)
+            guard length <= maxFrameBytes, let body = Self.read(client, count: length) else { close(client); return }
+            Task {
+                defer { close(client) }
+                let reply = await handler(body)
+                guard reply.count <= maxFrameBytes else { return }
+                var replyLength = UInt32(reply.count).bigEndian
+                Self.write(client, withUnsafeBytes(of: &replyLength) { Data($0) } + reply)
+            }
         }
     }
 
