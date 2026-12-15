@@ -553,7 +553,7 @@ private struct VoiceWorkspaceContent: View {
             }
 
             if model.settings.mode == .control, !isLive, model.transcriber.canStart {
-                Button(model.isCheckingControlTryNowReadiness ? "Checking readiness..." : "Try now: Open Calculator") {
+                Button(model.controlTryNowTitle) {
                     model.startControlTryNow()
                 }
                 .buttonStyle(.bordered)

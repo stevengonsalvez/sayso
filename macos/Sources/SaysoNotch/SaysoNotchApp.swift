@@ -342,7 +342,7 @@ final class SaysoAppModel: ObservableObject {
     private var controlExecutionTask: Task<Void, Never>?
     private var controlPreparationTask: Task<Void, Never>?
     private var controlPreparationID: UUID?
-    private var controlTryNowArmed = false
+    private var controlTryNowMode: ControlExecutionMode?
     private var controlReadinessTask: Task<Void, Never>?
     private var controlReadinessID: UUID?
     private var historyAudioTask: Task<Void, Never>?
@@ -909,7 +909,7 @@ final class SaysoAppModel: ObservableObject {
             transcriber.stop()
             return
         }
-        controlTryNowArmed = false
+        controlTryNowMode = nil
         if settings.mode == .control {
             startOrStopDictation()
             return
@@ -946,6 +946,7 @@ final class SaysoAppModel: ObservableObject {
             break
         }
         controlStatus = "Checking Jev credential readiness..."
+        let mode = settings.controlExecutionMode
         isCheckingControlTryNowReadiness = true
         let readinessID = UUID()
         controlReadinessID = readinessID
@@ -966,22 +967,35 @@ final class SaysoAppModel: ObservableObject {
                   self.controlReadinessID == readinessID,
                   self.settings.mode == .control else { return }
             guard self.settings.desktopControlEnabled,
+                  self.settings.controlExecutionMode == mode,
                   AXIsProcessTrusted(),
                   self.transcriber.canStart else {
                 self.controlStatus = "Try now readiness changed. Nothing executed."
                 return
             }
-            self.controlStatus = "Ready. Listening for Open Calculator."
-            self.controlTryNowArmed = true
+            self.controlStatus = self.controlTryNowPreviewsOnly
+                ? "Preview only. Listening for Open Calculator."
+                : "Ready. Listening for Open Calculator."
+            self.controlTryNowMode = mode
             if !self.requestDictationStart(onboardingTest: false) {
-                self.controlTryNowArmed = false
+                self.controlTryNowMode = nil
             }
         }
+    }
+
+    private var controlTryNowPreviewsOnly: Bool {
+        settings.controlExecutionMode == .dryRun || settings.controlExecutionMode == .guide
+    }
+
+    var controlTryNowTitle: String {
+        if isCheckingControlTryNowReadiness { return "Checking readiness..." }
+        return controlTryNowPreviewsOnly ? "Try now: Preview Open Calculator" : "Try now: Open Calculator"
     }
 
     var controlTryNowReadiness: String {
         if !settings.desktopControlEnabled { return "Enable Desktop Control before trying." }
         if !AXIsProcessTrusted() { return "Accessibility permission required; no action will run." }
+        if controlTryNowPreviewsOnly { return "\(settings.controlExecutionMode.title) previews the action without opening Calculator." }
         if hasTypeSafeKey { return "Ready: Accessibility and Jev credential configured." }
         return "Accessibility ready; Jev credential checked securely at start."
     }
@@ -1499,8 +1513,8 @@ final class SaysoAppModel: ObservableObject {
         }
         guard settings.mode == .dictation else {
             handsFreeCycle.disarm()
-            let isTryNow = controlTryNowArmed
-            controlTryNowArmed = false
+            let tryNowMode = controlTryNowMode
+            controlTryNowMode = nil
             liveInsertion?.discard()
             liveInsertion = nil
             discardTranscriptAudio(transcript)
@@ -1508,7 +1522,11 @@ final class SaysoAppModel: ObservableObject {
             activeRecordingSession = nil
             activeDictationSettings = nil
             dictationDestination = nil
-            runControl(transcript.text, isTryNow: isTryNow)
+            if let tryNowMode, tryNowMode != settings.controlExecutionMode {
+                controlStatus = "Control mode changed. Start Try now again."
+                return
+            }
+            runControl(transcript.text, isTryNow: tryNowMode != nil)
             return
         }
         if let current = lastTranscript {
