@@ -238,6 +238,28 @@ struct ControlRunEngineTests {
         #expect(state.consecutiveNoEffectCount == 2)
     }
 
+    @Test func ambiguousAXWriteStopsWithoutRetryOrReplan() async throws {
+        let desktop = Desktop()
+        let press = ControlPlanStep(action: .press(elementID: "fixture", expectedFingerprint: "fixture"),
+                                    confidence: 0.9, reason: "Press fixture", candidateTitle: "Continue")
+        desktop.decide = { _ in (.execute(press, finishes: false), []) }
+        var writes = 0
+        desktop.afterExecute = {
+            try ControlAXMessaging.write(settingTimeout: true, rejection: "Visible control rejected click") {
+                writes += 1
+                return .cannotComplete
+            }
+        }
+        let run = try desktop.engine(goal: "Press the fixture")
+
+        let message = ControlAXMessaging.WriteError.unconfirmed.localizedDescription
+        #expect(await run.run() == .finished(.failed, message: message))
+        #expect(await run.run() == .finished(.failed, message: message))
+        #expect(desktop.requests.count == 1)
+        #expect(writes == 1)
+        #expect(await run.sessionState().actionCount == 1)
+    }
+
     @Test func captureAndExecutionErrorsStopTheRun() async throws {
         let desktop = Desktop()
         let error = SaysoError.unavailable("Accessibility messaging timeout")
