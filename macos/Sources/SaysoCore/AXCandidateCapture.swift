@@ -130,7 +130,7 @@ public final class AXCandidateCapture: @unchecked Sendable {
         )
     }
 
-    public func press(candidateID: DesktopCandidateID, application targetApplication: NSRunningApplication) throws {
+    public func press(candidateID: DesktopCandidateID, application targetApplication: NSRunningApplication, expectedTitle: String? = nil) throws {
         guard AXIsProcessTrusted() else { throw SaysoError.permissionDenied("Accessibility") }
         let application = AXUIElementCreateApplication(targetApplication.processIdentifier)
         guard let window = copyElement(kAXFocusedWindowAttribute as CFString, from: application) else {
@@ -141,7 +141,9 @@ public final class AXCandidateCapture: @unchecked Sendable {
             in: window,
             processIdentifier: targetApplication.processIdentifier,
             windowTitle: windowTitle
-        ).first(where: { $0.candidate.id == candidateID }), target.candidate.state.isTargetable else {
+        ).first(where: { $0.candidate.id == candidateID }),
+              expectedTitle == nil || target.candidate.title == expectedTitle,
+              target.candidate.state.isTargetable else {
             throw SaysoError.staleTarget
         }
         guard ControlAXMessaging.applyTimeout(to: target.element),
@@ -150,7 +152,7 @@ public final class AXCandidateCapture: @unchecked Sendable {
         }
     }
 
-    public func focus(candidateID: DesktopCandidateID, application targetApplication: NSRunningApplication) throws {
+    public func focus(candidateID: DesktopCandidateID, application targetApplication: NSRunningApplication, expectedTitle: String? = nil) throws {
         guard AXIsProcessTrusted() else { throw SaysoError.permissionDenied("Accessibility") }
         let application = AXUIElementCreateApplication(targetApplication.processIdentifier)
         guard let window = copyElement(kAXFocusedWindowAttribute as CFString, from: application) else {
@@ -161,7 +163,9 @@ public final class AXCandidateCapture: @unchecked Sendable {
             in: window,
             processIdentifier: targetApplication.processIdentifier,
             windowTitle: windowTitle
-        ).first(where: { $0.candidate.id == candidateID }), target.candidate.state.isSelectable else {
+        ).first(where: { $0.candidate.id == candidateID }),
+              expectedTitle == nil || target.candidate.title == expectedTitle,
+              target.candidate.state.isSelectable else {
             throw SaysoError.staleTarget
         }
         guard ControlAXMessaging.applyTimeout(to: target.element),
@@ -170,7 +174,7 @@ public final class AXCandidateCapture: @unchecked Sendable {
         }
     }
 
-    public func select(candidateID: DesktopCandidateID, application targetApplication: NSRunningApplication) throws -> Bool {
+    public func select(candidateID: DesktopCandidateID, application targetApplication: NSRunningApplication, expectedTitle: String? = nil) throws -> Bool {
         guard AXIsProcessTrusted() else { throw SaysoError.permissionDenied("Accessibility") }
         let application = AXUIElementCreateApplication(targetApplication.processIdentifier)
         guard let window = copyElement(kAXFocusedWindowAttribute as CFString, from: application) else {
@@ -181,7 +185,9 @@ public final class AXCandidateCapture: @unchecked Sendable {
             in: window,
             processIdentifier: targetApplication.processIdentifier,
             windowTitle: windowTitle
-        ).first(where: { $0.candidate.id == candidateID }), target.candidate.state.isSelectionTarget else {
+        ).first(where: { $0.candidate.id == candidateID }),
+              expectedTitle == nil || target.candidate.title == expectedTitle,
+              target.candidate.state.isSelectionTarget else {
             throw SaysoError.staleTarget
         }
         guard !boolAttribute(kAXSelectedAttribute as CFString, from: target.element, defaultValue: false) else {
@@ -196,7 +202,7 @@ public final class AXCandidateCapture: @unchecked Sendable {
     }
 
     /// Clicks only an exact, still-visible row whose centre resolves back to that row.
-    public func click(candidateID: DesktopCandidateID, application targetApplication: NSRunningApplication) async throws -> PointerRowActivation {
+    public func click(candidateID: DesktopCandidateID, application targetApplication: NSRunningApplication, expectedTitle: String? = nil) async throws -> PointerRowActivation {
         guard AXIsProcessTrusted() else { throw SaysoError.permissionDenied("Accessibility") }
         let application = AXUIElementCreateApplication(targetApplication.processIdentifier)
         guard let window = copyElement(kAXFocusedWindowAttribute as CFString, from: application) else {
@@ -207,7 +213,9 @@ public final class AXCandidateCapture: @unchecked Sendable {
             in: window,
             processIdentifier: targetApplication.processIdentifier,
             windowTitle: windowTitle
-        ).first(where: { $0.candidate.id == candidateID }), target.candidate.state.isPointerTarget,
+        ).first(where: { $0.candidate.id == candidateID }),
+              expectedTitle == nil || target.candidate.title == expectedTitle,
+              target.candidate.state.isPointerTarget,
               let centre = clickableCentre(of: target.element) else {
             throw SaysoError.staleTarget
         }
@@ -217,7 +225,7 @@ public final class AXCandidateCapture: @unchecked Sendable {
         case .covered:
             throw SaysoError.invalidAction("Visible row is covered")
         case .accessibilitySelection:
-            _ = try select(candidateID: candidateID, application: targetApplication)
+            _ = try select(candidateID: candidateID, application: targetApplication, expectedTitle: expectedTitle)
             return .accessibilitySelection
         case .pointer:
             break
@@ -235,9 +243,12 @@ public final class AXCandidateCapture: @unchecked Sendable {
         try postPointerMove(to: centre)
         try await Task.sleep(for: .milliseconds(50))
 
+        guard expectedTitle == nil || title(for: target.element) == expectedTitle else {
+            throw SaysoError.staleTarget
+        }
         let wasSelected = boolAttribute(kAXSelectedAttribute as CFString, from: target.element, defaultValue: false)
         if !(try await postPointerClick(at: centre, target: target.element, systemWide: systemWide)) {
-            _ = try select(candidateID: candidateID, application: targetApplication)
+            _ = try select(candidateID: candidateID, application: targetApplication, expectedTitle: expectedTitle)
             return .accessibilitySelection
         }
         guard !wasSelected else { return .pointerWithoutSelectionEvidence }

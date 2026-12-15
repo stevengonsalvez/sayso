@@ -33,10 +33,11 @@ public final class ControlRunEngine {
     private let pause: (Duration) async throws -> Void
     private let onStatus: (String) -> Void
     private let onPlanned: (String) -> Void
+    private let audit: ControlAuditStore?
     private var started = false
     private var running = false
     private var terminal: Outcome?
-    private var review: (step: ControlPlanStep, finishes: Bool)?
+    private var review: (step: ControlPlanStep, finishes: Bool, fingerprint: String?)?
     private var clarification: ControlClarificationAsked?
     private var previous: String?
     private var hasAnsweredClarification = false
@@ -55,7 +56,8 @@ public final class ControlRunEngine {
         execute: @escaping Execute,
         pause: @escaping (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
         onStatus: @escaping (String) -> Void = { _ in },
-        onPlanned: @escaping (String) -> Void = { _ in }
+        onPlanned: @escaping (String) -> Void = { _ in },
+        audit: ControlAuditStore? = nil
     ) throws {
         self.cycle = cycle
         self.installedApplications = installedApplications
@@ -68,6 +70,7 @@ public final class ControlRunEngine {
         self.pause = pause
         self.onStatus = onStatus
         self.onPlanned = onPlanned
+        self.audit = audit
     }
 
     public static func validatedCalculatorTask(
@@ -125,12 +128,15 @@ public final class ControlRunEngine {
                 let step: ControlPlanStep
                 let finishes: Bool
                 var isApproved = false
+                var calculatorFingerprint: String?
+                var reviewedFingerprint: String?
                 var isExplicitFolder = false
                 if let carried = approved {
                     step = carried.step
                     finishes = carried.finishes
                     approved = nil
                     isApproved = true
+                    reviewedFingerprint = carried.fingerprint
                 } else {
                     var (snapshot, bundleIdentifier) = try capture()
                     if let task = calculatorTask, bundleIdentifier == ControlTryNowPolicy.calculatorBundleIdentifier {
@@ -171,7 +177,7 @@ public final class ControlRunEngine {
                             throw SaysoError.invalidAction("Calculator requires an accessible button.")
                         }
                         finishes = false
-                        isApproved = true
+                        calculatorFingerprint = snapshot.fingerprint
                         planned("verified Calculator step")
                     } else if let folder = ControlLoopPolicy.explicitFolderCommand(cycle.goal) {
                         step = try ControlPlanner.plan(
@@ -205,6 +211,12 @@ public final class ControlRunEngine {
                         }
                         planned(step.reason)
                         try checkCancellation()
+                        let assessment = ControlPolicy.evaluate(step, snapshot: snapshot, bundleIdentifier: bundleIdentifier)
+                        if assessment.verdict == .deny, assessment.rule != .lowConfidence,
+                           let error = assessment.refusal(approved: false) {
+                            await audit?.append(.init(step: step, decision: assessment))
+                            throw error
+                        }
                         let resolution = ControlLoopPolicy.lowConfidenceResolution(
                             confidence: step.confidence, hasAnsweredClarification: hasAnsweredClarification,
                             isTryNow: isTryNow, hasAlternatives: !result.alternatives.isEmpty
@@ -214,6 +226,7 @@ public final class ControlRunEngine {
                         case .proceed:
                             break
                         case .refuse:
+                            await audit?.append(.init(step: step, decision: assessment))
                             throw SaysoError.invalidAction("Jev was not confident enough to act.")
                         case .askClarification:
                             let choices = result.alternatives
@@ -226,16 +239,33 @@ public final class ControlRunEngine {
                         if isTryNow, !ControlTryNowPolicy.canApprove(step) {
                             throw SaysoError.invalidAction("Try now refused an unexpected Jev action.")
                         }
-                        if ControlPolicy.requiresConfirmation(step) {
-                            if !isTryNow {
-                                review = (step, finishes)
-                                return .review(step)
-                            }
-                            isApproved = true
-                        }
                     }
                 }
                 try checkCancellation()
+                let (current, bundleIdentifier) = try capture()
+                let assessment = ControlPolicy.evaluate(step, snapshot: current, bundleIdentifier: bundleIdentifier)
+                if assessment.verdict == .deny, let error = assessment.refusal(approved: isApproved) {
+                    await audit?.append(.init(step: step, decision: assessment))
+                    throw error
+                }
+                if let reviewedFingerprint, current.fingerprint != reviewedFingerprint {
+                    throw SaysoError.staleTarget
+                }
+                if let calculatorFingerprint {
+                    guard current.fingerprint == calculatorFingerprint,
+                          bundleIdentifier == ControlTryNowPolicy.calculatorBundleIdentifier else {
+                        throw SaysoError.staleTarget
+                    }
+                    // Keep the existing verified Calculator path for ordinary keys.
+                    isApproved = assessment.verdict == .allow
+                }
+                if assessment.verdict == .confirm, !isApproved {
+                    await audit?.append(.init(step: step, decision: assessment))
+                    try checkCancellation()
+                    let fingerprint = ControlPolicy.requiresActiveTarget(for: step.action) ? current.fingerprint : nil
+                    review = (step, finishes, fingerprint)
+                    return .review(step)
+                }
                 // Charge skipped duplicate requests to both budgets so a looping planner cannot run indefinitely.
                 if lastOpen == step.action {
                     cycle.record(action: step.reason, result: "Skipped duplicate open", screenChanged: false)

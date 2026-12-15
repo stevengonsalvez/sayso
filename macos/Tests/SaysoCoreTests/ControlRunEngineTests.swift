@@ -125,7 +125,13 @@ struct ControlRunEngineTests {
         }
         let run = try desktop.engine(goal: "open calculator and calculate 2 times 3")
 
-        #expect(await run.run() == .finished(.completed, message: "Control completed: 6"))
+        guard case let .review(clear) = await run.run() else {
+            Issue.record("Expected review before clearing Calculator")
+            return
+        }
+        #expect(clear.candidateTitle == "Clear")
+        #expect(desktop.executed.count == 1)
+        #expect(await run.run(approving: clear.id) == .finished(.completed, message: "Control completed: 6"))
         #expect(desktop.requests.count == 1)
         #expect(desktop.pauses == Array(repeating: .milliseconds(400), count: 3))
         #expect(desktop.executed.first?.step == launch)
@@ -237,6 +243,66 @@ struct ControlRunEngineTests {
         #expect(await executeFailure.sessionState().actionCount == 1)
     }
 
+    @Test func riskyActualNameRequiresReviewDespitePlannerLabel() async throws {
+        let desktop = Desktop()
+        let snapshot = Desktop.snapshot(elements: [.init(id: "row", role: "AXButton", title: "Send")])
+        desktop.read = { (snapshot, nil) }
+        let step = ControlPlanStep(action: .press(elementID: "row", expectedFingerprint: snapshot.fingerprint),
+                                   confidence: 1, reason: "Fixture", candidateTitle: "Next")
+        desktop.decide = { _ in (.execute(step, finishes: true), []) }
+        let run = try desktop.engine(goal: "Use fixture")
+
+        #expect(await run.run() == .review(step))
+        #expect(desktop.executed.isEmpty)
+        #expect(await run.run(approving: step.id) == .finished(.completed, message: "Control completed"))
+        #expect(desktop.executed.count == 1)
+    }
+
+    @Test func dispatchDenialOverridesExactReviewApproval() async throws {
+        let desktop = Desktop()
+        let step = ControlPlanStep(action: .key(.return, expectedFingerprint: "fixture"),
+                                   confidence: 0.9, reason: "Fixture")
+        desktop.decide = { _ in (.execute(step, finishes: true), []) }
+        let store = ControlAuditStore(fileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
+        let run = try desktop.engine(goal: "Use fixture", audit: store)
+        #expect(await run.run() == .review(step))
+
+        desktop.read = { (Desktop.snapshot(), "com.apple.Terminal") }
+        #expect(await run.run(approving: step.id) == .finished(
+            .failed, message: SaysoError.invalidAction("Control safety policy denied this action").localizedDescription
+        ))
+        #expect(desktop.executed.isEmpty)
+        #expect(await store.entries().compactMap { $0.decision?.verdict } == [.deny, .confirm])
+    }
+
+    @Test func changedTargetInvalidatesReviewBeforeDispatch() async throws {
+        let desktop = Desktop()
+        let original = Desktop.snapshot(elements: [.init(id: "row", role: "AXButton", title: "Send")])
+        desktop.read = { (original, nil) }
+        let step = ControlPlanStep(action: .press(elementID: "row", expectedFingerprint: original.fingerprint),
+                                   confidence: 0.9, reason: "Fixture", candidateTitle: "Send")
+        desktop.decide = { _ in (.execute(step, finishes: true), []) }
+        let run = try desktop.engine(goal: "Use fixture")
+        #expect(await run.run() == .review(step))
+
+        desktop.read = { (Desktop.snapshot(elements: [.init(id: "row", role: "AXButton", title: "Pay")]), nil) }
+        #expect(await run.run(approving: step.id) == .finished(.failed, message: SaysoError.staleTarget.localizedDescription))
+        #expect(desktop.executed.isEmpty)
+    }
+
+    @Test func invalidConfidenceNeverPromptsOrDispatches() async throws {
+        for confidence in [Double.nan, .infinity, -0.1, 1.01] {
+            let desktop = Desktop()
+            desktop.decide = { _ in (.execute(self.click(confidence: confidence), finishes: true), self.choices) }
+            let run = try desktop.engine(goal: "Use fixture")
+            guard case .finished(.failed, _) = await run.run() else {
+                Issue.record("Invalid confidence should terminate the run")
+                continue
+            }
+            #expect(desktop.executed.isEmpty)
+        }
+    }
+
     private func click(confidence: Double = 0.9) -> ControlPlanStep {
         .init(action: .clickAt(elementID: "fixture-row", expectedFingerprint: "fixture"),
               confidence: confidence, reason: "Click fixture row", planningSource: .jev)
@@ -259,7 +325,7 @@ private final class Desktop {
               focusedRole: "", focusedValue: "", isProtected: false, observations: observations, elements: elements)
     }
 
-    func engine(goal: String, isTryNow: Bool = false) throws -> ControlRunEngine {
+    func engine(goal: String, isTryNow: Bool = false, audit store: ControlAuditStore? = nil) throws -> ControlRunEngine {
         try .init(
             cycle: .init(goal: goal), isTryNow: isTryNow,
             plan: { request in
@@ -271,13 +337,14 @@ private final class Desktop {
                 self.executed.append((step, approved))
                 try await self.afterExecute()
                 let entry = ControlAuditEntry(
-                    step: step, beforeFingerprint: "fixture", afterFingerprint: nil,
+                    step: step,
                     effect: self.effect, result: "Fixture action"
                 )
                 self.audit.append(entry)
                 return entry
             },
-            pause: { self.pauses.append($0) }
+            pause: { self.pauses.append($0) },
+            audit: store
         )
     }
 }
