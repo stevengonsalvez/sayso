@@ -71,6 +71,11 @@ public struct DesktopSnapshot: Codable, Equatable, Sendable {
         return [String(processIdentifier), applicationName, windowTitle, focusedRole, focusedValue, isProtected.description, visibleControls]
             .joined(separator: "|")
     }
+
+    func hasSameInteractionSurface(as other: DesktopSnapshot) -> Bool {
+        processIdentifier == other.processIdentifier && applicationName == other.applicationName
+            && windowTitle == other.windowTitle && elements == other.elements
+    }
 }
 
 public enum DesktopKey: String, Codable, CaseIterable, Sendable {
@@ -574,7 +579,12 @@ public enum ControlExecutionMethod: String, Codable, Equatable, Sendable {
     case accessibility
     case accessibilityUnconfirmed
     case pidEvent
+    case pidEventUnconfirmed
     case workspace
+
+    var deliveryIsUncertain: Bool {
+        self == .accessibilityUnconfirmed || self == .pidEventUnconfirmed
+    }
 }
 
 public enum ControlPolicy {
@@ -1427,22 +1437,35 @@ public final class AXDesktopController: @unchecked Sendable {
         var directObservation: ActionObservation?
         var executionMethod: ControlExecutionMethod = .unspecified
 
-        func type(_ text: String, into element: DesktopElement?, fingerprint: String) throws {
-            let (method, effect) = try candidateCapture.routeText(text, element: element, application: target) {
-                try revalidate(fingerprint)
-            }
+        func type(_ text: String, into element: DesktopElement?, fingerprint: String) async throws {
+            let (method, effect) = try await candidateCapture.routeText(
+                text, element: element, application: target, mode: mode,
+                revalidate: { try revalidate(fingerprint) },
+                prepareDriveFocus: {
+                    try revalidate(fingerprint)
+                    try await activateInteractionTarget(
+                        processIdentifier: before.processIdentifier, applicationName: before.applicationName
+                    )
+                },
+                revalidateAfterFocus: {
+                    try Task.checkCancellation()
+                    guard !target.isTerminated else { throw SaysoError.staleTarget }
+                    let current = try capture(application: target)
+                    guard !current.isProtected else { throw SaysoError.protectedTarget }
+                    guard current.hasSameInteractionSurface(as: before) else { throw SaysoError.staleTarget }
+                }
+            )
             executionMethod = method
-            if let effect {
-                directObservation = .init(snapshot: nil, action: step.action, effect: effect)
-            }
+            let after = Task.isCancelled ? nil : try? capture(application: target)
+            directObservation = .init(snapshot: after, action: step.action, effect: effect)
         }
 
         switch step.action {
         case let .type(text, fingerprint):
-            try type(text, into: nil, fingerprint: fingerprint)
+            try await type(text, into: nil, fingerprint: fingerprint)
         case let .typeInto(id, text, fingerprint):
             guard let element = before.elements.first(where: { $0.id == id }) else { throw SaysoError.staleTarget }
-            try type(text, into: element, fingerprint: fingerprint)
+            try await type(text, into: element, fingerprint: fingerprint)
         case let .open(url):
             guard let targetApplicationURL = NSWorkspace.shared.urlForApplication(toOpen: url),
                   let targetBundleIdentifier = Bundle(url: targetApplicationURL)?.bundleIdentifier else {
@@ -1515,7 +1538,7 @@ public final class AXDesktopController: @unchecked Sendable {
                 try revalidate(fingerprint)
             }
             if axDelivery != .unsupported {
-                executionMethod = .accessibility
+                executionMethod = axDelivery == .uncertain ? .accessibilityUnconfirmed : .accessibility
                 if axDelivery == .uncertain {
                     directObservation = .init(snapshot: nil, action: step.action, effect: .unknown)
                 }
@@ -1572,7 +1595,7 @@ public final class AXDesktopController: @unchecked Sendable {
             ) {
                 try revalidate(fingerprint)
             }
-            executionMethod = .pidEvent
+            executionMethod = completed ? .pidEvent : .pidEventUnconfirmed
             if !completed { directObservation = .init(snapshot: nil, action: step.action, effect: .unknown) }
         case let .key(key, fingerprint):
             guard let virtualKey else { throw SaysoError.staleTarget }

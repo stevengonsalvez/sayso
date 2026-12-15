@@ -100,6 +100,37 @@ enum ControlActionEvents {
         try Task.checkCancellation()
     }
 
+    static func ensureTextFocus(
+        mayChange: Bool, isFocused: () -> Bool, requestFocus: () throws -> Void,
+        verifyChange: () throws -> Void
+    ) throws {
+        if isFocused() { return }
+        guard mayChange else { throw SaysoError.staleTarget }
+        try requestFocus()
+        try verifyChange()
+        guard isFocused() else { throw SaysoError.staleTarget }
+    }
+
+    static func observeTextField(
+        before: String?, read: () -> String?,
+        isolation: isolated (any Actor)? = #isolation,
+        pause: () async throws -> Void = { try await Task.sleep(for: .milliseconds(40)) }
+    ) async -> ControlEffect {
+        guard let before else { return .unknown }
+        var readValue = false
+        for index in 0..<5 {
+            if index > 0 {
+                do { try await pause() }
+                catch { return .unknown }
+            }
+            if let current = read() {
+                if current != before { return .observed }
+                readValue = true
+            }
+        }
+        return readValue ? .notObserved : .unknown
+    }
+
     static func gesture(
         down: CGEvent, release: CGEvent, to destination: Destination,
         post send: (CGEvent, Destination) -> Void = post,

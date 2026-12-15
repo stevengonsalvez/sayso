@@ -96,16 +96,18 @@ public enum PointerRowActivation: Sendable {
 extension AXCandidateCapture {
     func routeText(
         _ text: String, element: DesktopElement?, application: NSRunningApplication,
-        revalidate: () throws -> Void
-    ) throws -> (ControlExecutionMethod, ControlEffect?) {
+        mode: ControlExecutionMode, revalidate: () throws -> Void,
+        prepareDriveFocus: () async throws -> Void, revalidateAfterFocus: () throws -> Void
+    ) async throws -> (ControlExecutionMethod, ControlEffect) {
         guard !text.isEmpty, text.utf8.prefix(16_385).count <= 16_384 else {
             throw SaysoError.invalidAction("Text input must be 1 to 16,384 UTF-8 bytes")
         }
         let root = AXUIElementCreateApplication(application.processIdentifier)
         guard ControlAXMessaging.applyTimeout(to: root) else { throw SaysoError.staleTarget }
+        let window = copyElement(kAXFocusedWindowAttribute as CFString, from: root)
         let field: AXUIElement
         if let element {
-            guard let window = copyElement(kAXFocusedWindowAttribute as CFString, from: root),
+            guard let window,
                   let candidate = capturedCandidates(
                     in: window, processIdentifier: application.processIdentifier,
                     windowTitle: stringAttribute(kAXTitleAttribute as CFString, from: window) ?? ""
@@ -132,19 +134,27 @@ extension AXCandidateCapture {
             throw SaysoError.invalidAction("Target cannot accept text")
         }
 
+        func fieldValue() -> String? {
+            guard !application.isTerminated,
+                  !AXCandidateCapturePolicy.isProtected(
+                    role: stringAttribute(kAXRoleAttribute as CFString, from: field) ?? "",
+                    subrole: stringAttribute(kAXSubroleAttribute as CFString, from: field) ?? ""
+                  ) else { return nil }
+            return stringAttribute(kAXValueAttribute as CFString, from: field)
+        }
+
+        let priorValue = fieldValue()
         let selectedText = kAXSelectedTextAttribute as CFString
         var settable = DarwinBoolean(false)
         let capability = AXUIElementIsAttributeSettable(field, selectedText, &settable)
         if capability == .success && settable.boolValue {
-            let priorValue = stringAttribute(kAXValueAttribute as CFString, from: field)
             try revalidate()
             let result = AXUIElementSetAttributeValue(field, selectedText, text as CFString)
             switch result {
             case .success:
-                let value = stringAttribute(kAXValueAttribute as CFString, from: field)
-                return (.accessibility, priorValue != nil && value != nil && value != priorValue ? .observed : nil)
+                return (.accessibility, await ControlActionEvents.observeTextField(before: priorValue, read: fieldValue))
             case .cannotComplete:
-                return (.accessibility, .unknown)
+                return (.accessibilityUnconfirmed, .unknown)
             case .attributeUnsupported, .notImplemented:
                 break
             default:
@@ -154,30 +164,64 @@ extension AXCandidateCapture {
             throw SaysoError.staleTarget
         }
 
-        // A process-targeted key event follows that process's focus. Never move it to make a fallback work.
+        // PID keyboard delivery follows the target application's focused field.
         guard text.unicodeScalars.allSatisfy({
             !CharacterSet.controlCharacters.contains($0) && !CharacterSet.newlines.contains($0)
         }) else { throw SaysoError.invalidAction("Targeted typing does not send control characters") }
-        let events = try text.map { character in
-            guard character.utf16.count <= 20 else { throw SaysoError.invalidAction("Text input character is too long") }
-            return try ControlActionEvents.key(0, text: String(character))
+        var chunks = [""]
+        for character in text {
+            let count = character.utf16.count
+            guard count <= 20 else { throw SaysoError.invalidAction("Text input character is too long") }
+            if chunks[chunks.count - 1].utf16.count + count > 20 { chunks.append("") }
+            chunks[chunks.count - 1].append(character)
         }
+        let events = try chunks.map { try ControlActionEvents.key(0, text: $0) }
         try ControlActionEvents.verifyCanPost()
+        func isFocused() -> Bool {
+            guard let focused = copyElement(kAXFocusedUIElementAttribute as CFString, from: root) else { return false }
+            return CFEqual(field, focused)
+        }
+
+        let mayChangeFocus = mode == .drive && element != nil
+        if mayChangeFocus && !isFocused() { try await prepareDriveFocus() }
         try revalidate()
-        guard let focused = copyElement(kAXFocusedUIElementAttribute as CFString, from: root),
-              CFEqual(field, focused) else { throw SaysoError.staleTarget }
+        try ControlActionEvents.ensureTextFocus(
+            mayChange: mayChangeFocus, isFocused: isFocused, requestFocus: {
+                guard let window, let currentWindow = copyElement(kAXFocusedWindowAttribute as CFString, from: root),
+                      CFEqual(window, currentWindow),
+                      NSWorkspace.shared.frontmostApplication?.processIdentifier == application.processIdentifier else {
+                    throw SaysoError.staleTarget
+                }
+                try Task.checkCancellation()
+                guard AXUIElementSetAttributeValue(field, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success else {
+                    throw SaysoError.staleTarget
+                }
+            }, verifyChange: {
+                try revalidateAfterFocus()
+                guard let window, let currentWindow = copyElement(kAXFocusedWindowAttribute as CFString, from: root),
+                      CFEqual(window, currentWindow),
+                      NSWorkspace.shared.frontmostApplication?.processIdentifier == application.processIdentifier else {
+                    throw SaysoError.staleTarget
+                }
+            }
+        )
+        let valueBeforeKeys = fieldValue()
         try Task.checkCancellation()
         let target = ControlActionEvents.Destination.process(application.processIdentifier, window: nil)
         for (index, pair) in events.enumerated() {
             if Task.isCancelled {
                 if index == 0 { throw CancellationError() }
-                return (.pidEvent, .unknown)
+                return (.pidEventUnconfirmed, .unknown)
+            }
+            guard !application.isTerminated, isFocused() else {
+                if index == 0 { throw SaysoError.staleTarget }
+                return (.pidEventUnconfirmed, .unknown)
             }
             let (down, up) = pair
             ControlActionEvents.post(down, to: target)
             ControlActionEvents.post(up, to: target)
         }
-        return (.pidEvent, nil)
+        return (.pidEvent, await ControlActionEvents.observeTextField(before: valueBeforeKeys, read: fieldValue))
     }
 
     func scrollPoint(application: NSRunningApplication) throws -> CGPoint {

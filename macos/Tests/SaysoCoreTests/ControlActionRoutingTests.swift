@@ -80,24 +80,97 @@ struct ControlActionRoutingTests {
         }
     }
 
-    @Test(arguments: [ControlEffect.unknown, .notObserved])
-    func uncertainDispatchStopsBeforeAnyPlannerRetry(effect: ControlEffect) async throws {
-        let desktop = Fixture(effect: effect)
+    @Test(arguments: [ControlExecutionMethod.accessibilityUnconfirmed, .pidEventUnconfirmed])
+    func uncertainDispatchStopsBeforeAnyPlannerRetry(method: ControlExecutionMethod) async throws {
+        let desktop = Fixture(effect: .unknown, method: method)
         let run = try desktop.engine(goal: "Scroll the fixture")
-        #expect(await run.run() == .finished(.failed, message: "Action sent. Effect unconfirmed."))
+        #expect(await run.run() == .finished(.failed, message: "Action delivery unconfirmed."))
         #expect(desktop.dispatched.count == 1)
         #expect(desktop.plannerCalls == 1)
+    }
+
+    @Test func acceptedPressAndKeyContinueWhenEffectsAreUnobservable() async throws {
+        let desktop = Fixture(effect: .unknown)
+        let fingerprint = desktop.snapshot.fingerprint
+        let press = ControlPlanStep(action: .press(elementID: "fixture-a", expectedFingerprint: fingerprint),
+                                    confidence: 0.9, reason: "Press Apply", candidateTitle: "Apply")
+        let key = ControlPlanStep(action: .key(.down, expectedFingerprint: fingerprint),
+                                  confidence: 0.9, reason: "Move caret")
+        desktop.plans = [.execute(press, finishes: false), .execute(key, finishes: false), .done]
+        let run = try desktop.engine(goal: "Apply and move the caret")
+
+        #expect(await run.run() == .review(key))
+        #expect(desktop.dispatched == [press.action])
+        #expect(await run.run(approving: key.id) == .finished(.completed, message: "Control completed"))
+        #expect(desktop.dispatched == [press.action, key.action])
+        #expect(desktop.plannerCalls == 3)
+    }
+
+    @Test func naturalLanguageDragCanReachThePlanner() async throws {
+        let desktop = Fixture()
+        desktop.plans = [.done]
+        let run = try desktop.engine(goal: "drag Sample A to Sample B then close the window")
+        #expect(await run.run() == .finished(.completed, message: "Control completed"))
+        #expect(desktop.plannerCalls == 1)
+        #expect(desktop.dispatched.isEmpty)
+    }
+
+    @Test func driveTextFallbackFocusesOnlyWhenTheRequestedFieldCanBeVerified() throws {
+        var focusedField = "unrelated"
+        var verified = false
+        func focus(mayChange: Bool, destination: String) throws {
+            try ControlActionEvents.ensureTextFocus(
+                mayChange: mayChange, isFocused: { focusedField == "target" },
+                requestFocus: { focusedField = destination }, verifyChange: { verified = true }
+            )
+        }
+        #expect(throws: SaysoError.staleTarget) { try focus(mayChange: false, destination: "target") }
+        #expect(focusedField == "unrelated")
+        #expect(!verified)
+        #expect(throws: SaysoError.staleTarget) { try focus(mayChange: true, destination: "different") }
+        try focus(mayChange: true, destination: "target")
+        #expect(verified && focusedField == "target")
+    }
+
+    @Test func typeIntoMeasuresTheRequestedFieldEvenWithoutFocus() async {
+        var fields = ["unfocused target": "original", "focus": "modified"]
+        let unchanged = await ControlActionEvents.observeTextField(
+            before: "original", read: { fields["unfocused target"] }, pause: {}
+        )
+        #expect(unchanged == .notObserved)
+        let change = await ControlActionEvents.observeTextField(
+            before: "original", read: { fields["unfocused target"] },
+            pause: { fields["unfocused target"] = "fixture insertion" }
+        )
+        #expect(change == .observed)
+    }
+
+    @Test func intentionalFocusChangeStillRequiresSameProcessWindowAndElements() {
+        let before = Fixture().snapshot
+        let focused = DesktopSnapshot(
+            processIdentifier: before.processIdentifier, applicationName: before.applicationName,
+            windowTitle: before.windowTitle, focusedRole: "AXTextField", focusedValue: "Fixture",
+            isProtected: false, elements: before.elements
+        )
+        #expect(focused.fingerprint != before.fingerprint)
+        #expect(focused.hasSameInteractionSurface(as: before))
+        #expect(!focused.hasSameInteractionSurface(as: Fixture(extra: [
+            .init(id: "replacement", role: "AXTextField", title: "Other field")
+        ]).snapshot))
     }
 
     @MainActor
     private final class Fixture {
         let snapshot: DesktopSnapshot
         let effect: ControlEffect
+        let method: ControlExecutionMethod?
+        var plans: [JevCyclePlan] = []
         var dispatched: [DesktopAction] = []
         var plannerCalls = 0
 
-        init(extra: [DesktopElement] = [], effect: ControlEffect = .observed) {
+        init(extra: [DesktopElement] = [], effect: ControlEffect = .observed, method: ControlExecutionMethod? = nil) {
             self.effect = effect
+            self.method = method
             snapshot = .init(
                 processIdentifier: 42, applicationName: "Fixture", windowTitle: "Fixture",
                 focusedRole: "", focusedValue: "", isProtected: false,
@@ -113,14 +186,19 @@ struct ControlActionRoutingTests {
                 cycle: .init(goal: goal), mode: .drive,
                 plan: { _ in
                     self.plannerCalls += 1
+                    if !self.plans.isEmpty { return (self.plans.removeFirst(), []) }
                     let step = try ControlPlanner.plan(command: "scroll down", snapshot: self.snapshot)
                     return (.execute(step, finishes: false), [])
                 },
                 capture: { (self.snapshot, "test.fixture") },
                 execute: { step, _ in
                     self.dispatched.append(step.action)
+                    let method: ControlExecutionMethod = switch step.action {
+                    case .press: .accessibility
+                    default: .pidEvent
+                    }
                     return .init(step: step, beforeFingerprint: self.snapshot.fingerprint,
-                                 afterFingerprint: nil, effect: self.effect, executionMethod: .pidEvent, result: "Fixture")
+                                 afterFingerprint: nil, effect: self.effect, executionMethod: self.method ?? method, result: "Fixture")
                 }
             )
         }
