@@ -276,9 +276,8 @@ public final class ControlRunEngine {
                 try checkCancellation()
                 guard updated.canRunAction else { return stopped(entry.result, state: updated) }
                 onStatus(entry.result)
-                if isInstant, entry.effect == .notObserved {
-                    await session.fail()
-                    return finish(.failed, entry.result)
+                if isInstant, entry.effect == .unknown || entry.effect == .notObserved {
+                    return await complete("Action sent; effect not verified.")
                 }
                 if ControlCycleCompletion.shouldComplete(after: step.action, effect: entry.effect, goal: cycle.goal)
                     || ControlLoopPolicy.completesRun(after: step.action, explicitFolderStep: isExplicitFolder)

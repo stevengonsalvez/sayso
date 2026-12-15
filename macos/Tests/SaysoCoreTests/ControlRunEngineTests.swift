@@ -34,7 +34,7 @@ struct ControlRunEngineTests {
     @Test(arguments: ["scroll up", "scroll down", "scroll up 3 lines", "scroll down 100 lines", "next tab", "Scroll down.", "Next tab!"])
     func instantCommandsBypassModelAndComplete(command: String) async throws {
         let desktop = Desktop()
-        desktop.effect = .unknown
+        desktop.effect = .observed
         let run = try desktop.engine(goal: command)
         let first = await run.run()
         if command.lowercased().hasPrefix("next tab") {
@@ -90,11 +90,34 @@ struct ControlRunEngineTests {
         #expect(desktop.executed.isEmpty)
     }
 
-    @Test func instantScrollWithoutObservedEffectDoesNotClaimSuccessOrReplan() async throws {
+    @Test func instantScrollWithoutObservedEffectReportsUnverifiedWithoutReplanning() async throws {
         let desktop = Desktop()
         desktop.effect = .notObserved
         let run = try desktop.engine(goal: "scroll down")
-        #expect(await run.run() == .finished(.failed, message: "Fixture action"))
+        #expect(await run.run() == .finished(.completed, message: "Action sent; effect not verified."))
+        #expect(desktop.requests.isEmpty)
+        #expect(desktop.executed.count == 1)
+        #expect(desktop.audit.count == 1)
+    }
+
+    @Test func instantNextTabUnknownEffectReportsUnverifiedWithoutReplanning() async throws {
+        let desktop = Desktop()
+        desktop.effect = .unknown
+        let run = try desktop.engine(goal: "next tab")
+        guard case let .review(step) = await run.run() else { Issue.record("Expected review"); return }
+        #expect(await run.run(approving: step.id) == .finished(.completed, message: "Action sent; effect not verified."))
+        #expect(desktop.requests.isEmpty)
+        #expect(desktop.executed.count == 1)
+        #expect(desktop.audit.count == 1)
+    }
+
+    @Test func instantAppAlreadyActiveCompletes() async throws {
+        let desktop = Desktop()
+        desktop.effect = .alreadySatisfied
+        desktop.applications = [.init(name: "Safari", bundleIdentifier: "test.safari", applicationURL: URL(fileURLWithPath: "/Applications/Safari.app"))]
+        let run = try desktop.engine(goal: "open Safari")
+        guard case let .review(step) = await run.run() else { Issue.record("Expected review"); return }
+        #expect(await run.run(approving: step.id) == .finished(.completed, message: "Control completed"))
         #expect(desktop.requests.isEmpty)
         #expect(desktop.executed.count == 1)
     }
