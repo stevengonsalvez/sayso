@@ -125,6 +125,7 @@ struct ControlModelPlannerTests {
         ("fixture-wire-oversize", .streamLimit),
         ("fixture-truncated", .malformedStream),
         ("fixture-midstream-error", .malformedStream),
+        ("fixture-output-token-limit", .outputTokenLimit),
         ("fixture-redirect", .httpStatus(302)),
     ])
     func rejectsMalformedOrUntrustedOutput(input: String, error: ControlModelPlannerError) async throws {
@@ -132,6 +133,32 @@ struct ControlModelPlannerTests {
         await #expect(throws: error) {
             try await Self.collect(planner.lines(goal: input, snapshot: Self.snapshot, recentActions: []))
         }
+    }
+
+    @Test(arguments: [
+        ("fixture-valid-then-malformed", ControlModelPlannerError.invalidLine),
+        ("fixture-valid-then-truncated", .malformedStream),
+    ])
+    func keepsFirstCommandAndStopsAtLaterFailure(goal: String, error: ControlModelPlannerError) async throws {
+        let planner = Self.planner(model: try .init(parsing: "openai:fixture"), key: "fixture-key")
+        var observed: [String] = []
+        do {
+            for try await line in planner.lines(goal: goal, snapshot: Self.snapshot, recentActions: []) {
+                observed.append(line)
+            }
+            Issue.record("Expected the stream to fail")
+        } catch let failure as ControlModelPlannerError {
+            #expect(failure == error)
+        }
+        #expect(observed == [Self.command])
+    }
+
+    @Test func cleanWireEOFCanRequestFreshObservation() async throws {
+        let planner = Self.planner(model: try .init(parsing: "openai:fixture"), key: "fixture-key")
+        let lines = try await Self.collect(
+            planner.lines(goal: "fixture-observe-again", snapshot: Self.snapshot, recentActions: [])
+        )
+        #expect(lines == [Self.command])
     }
 
     @Test func emitsBeforeResponseEndsAndCancelsTransport() async throws {
@@ -286,6 +313,9 @@ private final class FixturePlannerProtocol: URLProtocol, @unchecked Sendable {
             ]
         ))
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        if url.host == "generativelanguage.googleapis.com" {
+            try sendJSON(["usageMetadata": ["promptTokenCount": 12]])
+        }
         let delta: String
         switch goal {
         case "fixture-success", "fixture-hold": delta = #"{"command":"click Café","confidence":0.95}"# + "\n"
@@ -296,6 +326,23 @@ private final class FixturePlannerProtocol: URLProtocol, @unchecked Sendable {
             return
         case "fixture-midstream-error":
             send(Data("data: {\"error\":{\"message\":\"fixture fault\"}}\n\n".utf8))
+            client?.urlProtocolDidFinishLoading(self)
+            return
+        case "fixture-output-token-limit":
+            try sendJSON(["choices": [["delta": [:], "finish_reason": "length"]]])
+            client?.urlProtocolDidFinishLoading(self)
+            return
+        case "fixture-valid-then-malformed", "fixture-valid-then-truncated", "fixture-observe-again":
+            let newline = goal == "fixture-observe-again" ? "" : "\n"
+            try sendDelta(#"{"command":"click Café","confidence":0.95}"# + newline, url: url)
+            if goal == "fixture-valid-then-malformed" {
+                try sendDelta("not JSON\n" + #"{"command":"scroll down","confidence":0.95}"# + "\n", url: url)
+            } else if goal == "fixture-valid-then-truncated" {
+                try sendDelta(#"{"command":"scroll"#, url: url)
+                client?.urlProtocolDidFinishLoading(self)
+                return
+            }
+            try sendEnd(url: url)
             client?.urlProtocolDidFinishLoading(self)
             return
         default: delta = goal

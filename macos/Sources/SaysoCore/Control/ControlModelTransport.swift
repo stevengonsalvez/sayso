@@ -181,8 +181,9 @@ struct ControlModelWire {
                 throw ControlModelPlannerError.malformedStream
             }
             guard let choice = choices.first else { return .init() } // Usage-only frame.
-            if let reason = choice["finish_reason"] as? String, reason != "stop" {
-                throw ControlModelPlannerError.malformedStream
+            if let reason = choice["finish_reason"] as? String {
+                if reason == "length" { throw ControlModelPlannerError.outputTokenLimit }
+                guard reason == "stop" else { throw ControlModelPlannerError.malformedStream }
             }
             guard let delta = choice["delta"] as? Object,
                   delta["tool_calls"] == nil, delta["function_call"] == nil,
@@ -218,8 +219,13 @@ struct ControlModelWire {
             }
         case .gemini:
             let feedback = object["promptFeedback"] as? Object
-            guard feedback?["blockReason"] == nil,
-                  let candidates = object["candidates"] as? [Object], candidates.count == 1,
+            guard feedback?["blockReason"] == nil else { throw ControlModelPlannerError.malformedStream }
+            let candidates = object["candidates"] as? [Object]
+            if (object["candidates"] == nil || candidates?.isEmpty == true),
+               feedback != nil || object["usageMetadata"] is Object {
+                return .init()
+            }
+            guard let candidates, candidates.count == 1,
                   let candidate = candidates.first else { throw ControlModelPlannerError.malformedStream }
             let reason = candidate["finishReason"] as? String
             guard reason == nil || reason == "STOP" else { throw ControlModelPlannerError.malformedStream }

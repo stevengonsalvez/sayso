@@ -60,7 +60,7 @@ public struct ControlPlannerModel: Equatable, Sendable {
 
 public enum ControlModelPlannerError: Error, Equatable, LocalizedError, Sendable {
     case invalidSelection, unsupportedVendor, useTypedJev, missingAPIKey, protectedSnapshot
-    case invalidResponse, httpStatus(Int), malformedStream, streamLimit, invalidLine
+    case invalidResponse, httpStatus(Int), malformedStream, streamLimit, outputTokenLimit, invalidLine
 
     public var errorDescription: String? {
         switch self {
@@ -73,12 +73,20 @@ public enum ControlModelPlannerError: Error, Equatable, LocalizedError, Sendable
         case let .httpStatus(status): "The selected Control planner returned HTTP \(status)."
         case .malformedStream: "The selected Control planner sent an invalid or incomplete stream."
         case .streamLimit: "The selected Control planner exceeded the stream limit."
+        case .outputTokenLimit: "The selected Control planner reached its output token limit."
         case .invalidLine: "The selected Control planner returned a line outside the offered command contract."
         }
     }
 }
 
 public protocol ControlPlannerLineProvider: Sendable {
+    /// Streams complete JSON lines grounded in the supplied snapshot. Before dispatch, capture a fresh
+    /// snapshot, ground each command again, and apply ControlPolicy. Discard the remaining offer when
+    /// the target changes. The app's stream integration owns these checks, review, and execution.
+    ///
+    /// Each yielded command is final. On error, stop dispatching and keep already-applied effects.
+    /// Never replay executed commands. Clean EOF after commands without a terminal line requests a
+    /// fresh observation. The caller may plan again from that observation within its run budget.
     func lines(
         goal: String, snapshot: DesktopSnapshot, recentActions: [JevCycleRecentAction]
     ) -> AsyncThrowingStream<String, Error>
@@ -233,7 +241,7 @@ private struct ControlModelOffer {
         """
 }
 
-/// Shared by provider output validation and stream consumption at the execution boundary.
+/// JSON line contract for provider output and the separate app stream integration.
 enum ControlPlanLine: Equatable {
     case command(String, confidence: Double)
     case done
