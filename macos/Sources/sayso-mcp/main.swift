@@ -40,9 +40,9 @@ private enum SaysoMCP {
             "description": "Stop Sayso Notch dictation and return its transcript.",
             "inputSchema": ["type": "object", "properties": [:]]
         ],
-        ["name": "observe", "description": "Observe the locally authorized Control target.", "inputSchema": ["type": "object", "properties": [:], "additionalProperties": false]],
-        ["name": "act", "description": "Request a grounded Control action; local review still applies.", "inputSchema": ["type": "object", "properties": ["snapshot": ["type": "string"], "element": ["type": "string"], "action": ["type": "string", "enum": ["press", "focus"]]], "required": ["snapshot", "element", "action"], "additionalProperties": false]],
-        ["name": "run_task", "description": "Start a locally authorized Control task.", "inputSchema": ["type": "object", "properties": ["goal": ["type": "string"]], "required": ["goal"], "additionalProperties": false]]
+        ["name": "observe", "description": "Request local approval, then repeat with the returned approval token to observe.", "inputSchema": ["type": "object", "properties": ["approval": ["type": "string"]], "additionalProperties": false]],
+        ["name": "act", "description": "Request local approval, then repeat with its token; action review still applies.", "inputSchema": ["type": "object", "properties": ["snapshot": ["type": "string"], "element": ["type": "string"], "action": ["type": "string", "enum": ["press", "focus"]], "approval": ["type": "string"]], "required": ["snapshot", "element", "action"], "additionalProperties": false]],
+        ["name": "run_task", "description": "Request local approval, then repeat with its token to start a task.", "inputSchema": ["type": "object", "properties": ["goal": ["type": "string"], "approval": ["type": "string"]], "required": ["goal"], "additionalProperties": false]]
     ] }
 
     static func handle(_ line: String, client: UnixSocketAutomationClient) -> String? {
@@ -95,7 +95,13 @@ private enum SaysoMCP {
             request["op"] = name
             do {
                 let data = try JSONSerialization.data(withJSONObject: request)
-                _ = try ControlInteropRequest.decode(data)
+                var validation = request
+                if let token = validation.removeValue(forKey: "approval") {
+                    guard let token = token as? String, UUID(uuidString: token) != nil else {
+                        return error(id: id, code: -32602, message: "Invalid approval token.")
+                    }
+                }
+                _ = try ControlInteropRequest.decode(JSONSerialization.data(withJSONObject: validation))
                 let response = try ControlInteropClient().send(data)
                 guard let object = try JSONSerialization.jsonObject(with: response) as? [String: Any] else {
                     throw SaysoError.invalidAction("Invalid Control response")

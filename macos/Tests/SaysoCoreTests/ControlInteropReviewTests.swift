@@ -10,7 +10,7 @@ struct ControlInteropReviewTests {
         let snapshot = DesktopSnapshot(processIdentifier: 12, applicationName: "Fixture", windowTitle: "Fixture", focusedRole: "AXWindow", focusedValue: "", isProtected: false, elements: [.init(id: "button", role: "AXButton", title: "Button")])
         var run: ControlRunEngine?
         var executions = 0
-        let adapter = ControlInteropAdapter(isAllowed: { true }, capture: { snapshot }, act: { element, _, captured in
+        let adapter = ControlInteropAdapter(isAllowed: { true }, authorizationContext: { "Fixture" }, requestAuthorization: { _, respond in respond(true) }, capture: { snapshot }, act: { element, _, captured in
             let step = ControlPlanStep(action: .press(elementID: element.id, expectedFingerprint: captured.fingerprint), confidence: 1, reason: "Press Button", candidateTitle: element.title, requiresConfirmation: true)
             run = try ControlRunEngine(cycle: .init(goal: "Local selected control"), plan: { _ in (.execute(step, finishes: true), []) }, capture: { (snapshot, nil) }, execute: { step, approved in
                 #expect(approved)
@@ -22,15 +22,23 @@ struct ControlInteropReviewTests {
         let server = SaysoModuleSocketServer(path: path) { data in await adapter.handle(data) }
         try server.start()
         let client = ControlInteropClient(socketPath: path)
-        let observedData = try await Task.detached { try client.send(Data(#"{"v":1,"op":"observe"}"#.utf8)) }.value
-        let observed = try #require(JSONSerialization.jsonObject(with: observedData) as? [String: Any])
+        func locallyApproved(_ request: Data) async throws -> [String: Any] {
+            let pendingData = try await Task.detached { try client.send(request) }.value
+            let pending = try #require(JSONSerialization.jsonObject(with: pendingData) as? [String: Any])
+            let token = try #require(pending["approval"] as? String)
+            var object = try #require(JSONSerialization.jsonObject(with: request) as? [String: Any])
+            object["approval"] = token
+            let approvedRequest = try JSONSerialization.data(withJSONObject: object)
+            let response = try await Task.detached { try client.send(approvedRequest) }.value
+            return try #require(JSONSerialization.jsonObject(with: response) as? [String: Any])
+        }
+        let observed = try await locallyApproved(Data(#"{"v":1,"op":"observe"}"#.utf8))
         let id = try #require(observed["snapshot"] as? String)
         let elements = try #require(observed["elements"] as? [[String: Any]])
         let elementID = try #require(elements.first?["id"] as? String)
         #expect(elementID != "button")
         let request = try JSONSerialization.data(withJSONObject: ["v": 1, "op": "act", "snapshot": id, "element": elementID, "action": "press"])
-        let responseData = try await Task.detached { try client.send(request) }.value
-        let response = try #require(JSONSerialization.jsonObject(with: responseData) as? [String: Any])
+        let response = try await locallyApproved(request)
         #expect(response["status"] as? String == "accepted")
         let engine = try #require(run)
         guard case let .review(step) = await engine.run() else { Issue.record("Expected local review"); return }
