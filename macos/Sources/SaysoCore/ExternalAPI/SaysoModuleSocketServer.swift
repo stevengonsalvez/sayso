@@ -10,6 +10,7 @@ public final class SaysoModuleSocketServer: @unchecked Sendable {
     private let handler: @Sendable (Data) async -> Data
     private let queue = DispatchQueue(label: "ai.sayso.module-socket", qos: .userInitiated, attributes: .concurrent)
     private let lock = NSLock()
+    private let admission = DispatchSemaphore(value: 8)
     private var source: DispatchSourceRead?
 
     public init(
@@ -46,21 +47,40 @@ public final class SaysoModuleSocketServer: @unchecked Sendable {
     private func accept(_ listener: Int32) {
         let client = Darwin.accept(listener, nil, nil)
         guard client >= 0 else { return }
+        var peerUser: uid_t = 0
+        var peerGroup: gid_t = 0
+        guard getpeereid(client, &peerUser, &peerGroup) == 0, peerUser == geteuid() else {
+            close(client)
+            return
+        }
         var noSignal: Int32 = 1
         setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &noSignal, socklen_t(MemoryLayout<Int32>.size))
         var timeout = timeval(tv_sec: 5, tv_usec: 0)
         setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
         setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
-        queue.async { [handler, maxFrameBytes] in
-            guard let prefix = Self.read(client, count: 4) else { close(client); return }
+        guard admission.wait(timeout: .now()) == .success else {
+            Self.writeFrame(client, Data(#"{"error":"busy"}"#.utf8))
+            close(client)
+            return
+        }
+        queue.async { [handler, maxFrameBytes, admission] in
+            guard let prefix = Self.read(client, count: 4) else {
+                Self.writeFrame(client, Data(#"{"error":"invalid"}"#.utf8))
+                close(client); admission.signal(); return
+            }
             let length = Int(prefix.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self).bigEndian })
-            guard length <= maxFrameBytes, let body = Self.read(client, count: length) else { close(client); return }
+            guard length <= maxFrameBytes else {
+                Self.writeFrame(client, Data(#"{"error":"frame_too_large"}"#.utf8))
+                close(client); admission.signal(); return
+            }
+            guard let body = Self.read(client, count: length) else {
+                Self.writeFrame(client, Data(#"{"error":"invalid"}"#.utf8))
+                close(client); admission.signal(); return
+            }
             Task {
-                defer { close(client) }
+                defer { close(client); admission.signal() }
                 let reply = await handler(body)
-                guard reply.count <= maxFrameBytes else { return }
-                var replyLength = UInt32(reply.count).bigEndian
-                Self.write(client, withUnsafeBytes(of: &replyLength) { Data($0) } + reply)
+                Self.writeFrame(client, reply.count <= maxFrameBytes ? reply : Data(#"{"error":"response_too_large"}"#.utf8))
             }
         }
     }
@@ -106,6 +126,11 @@ public final class SaysoModuleSocketServer: @unchecked Sendable {
             return nil
         }
         return Data(bytes)
+    }
+
+    private static func writeFrame(_ descriptor: Int32, _ body: Data) {
+        var length = UInt32(body.count).bigEndian
+        write(descriptor, withUnsafeBytes(of: &length) { Data($0) } + body)
     }
 
     private static func write(_ descriptor: Int32, _ data: Data) {

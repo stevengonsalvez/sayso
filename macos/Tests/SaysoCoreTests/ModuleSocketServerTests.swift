@@ -96,7 +96,7 @@ private final class Calls: @unchecked Sendable {
     try server.start()
     defer { server.stop() }
 
-    #expect(roundTrip(path, Data(repeating: 65, count: 17)) == nil)
+    #expect(roundTrip(path, Data(repeating: 65, count: 17)) == Data(#"{"error":"frame_too_large"}"#.utf8))
     #expect(calls.all.isEmpty)
     #expect(roundTrip(path, Data("ok".utf8)) != nil)
 }
