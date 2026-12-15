@@ -3,7 +3,11 @@ import Foundation
 // Instant command idea: Freefall (MIT), walidboulanouar/freefall, commit 38935eb473e6.
 enum InstantControlCommand {
     static func match(_ goal: String, applications: [InstalledDesktopApplication]) -> String? {
-        let command = goal.trimmingCharacters(in: .whitespacesAndNewlines)
+        var command = goal.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let last = command.last, ".!?".contains(last) {
+            command.removeLast()
+            command = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
         let lower = command.lowercased()
         if ["scroll up", "scroll down", "next tab"].contains(lower) { return command }
         let words = lower.split(separator: " ")

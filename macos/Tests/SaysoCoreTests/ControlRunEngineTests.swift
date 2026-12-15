@@ -31,13 +31,14 @@ struct ControlRunEngineTests {
         #expect(decoded.planningSource == .deterministic)
     }
 
-    @Test(arguments: ["scroll up", "scroll down", "scroll up 3 lines", "scroll down 100 lines", "next tab"])
+    @Test(arguments: ["scroll up", "scroll down", "scroll up 3 lines", "scroll down 100 lines", "next tab", "Scroll down.", "Next tab!"])
     func instantCommandsBypassModelAndComplete(command: String) async throws {
         let desktop = Desktop()
         desktop.effect = .unknown
         let run = try desktop.engine(goal: command)
         let first = await run.run()
-        if case let .review(step) = first {
+        if command.lowercased().hasPrefix("next tab") {
+            guard case let .review(step) = first else { Issue.record("Expected tab review"); return }
             #expect(await run.run(approving: step.id) == .finished(.completed, message: "Control completed"))
             #expect(desktop.executed.first?.approved == true)
         } else {
@@ -50,8 +51,8 @@ struct ControlRunEngineTests {
 
     @Test func instantAppRequiresApprovalAndCompletes() async throws {
         let desktop = Desktop()
-        desktop.applications = [.init(name: "Fixture", bundleIdentifier: "test.fixture", applicationURL: URL(fileURLWithPath: "/Applications/Fixture.app"))]
-        let run = try desktop.engine(goal: "open Fixture")
+        desktop.applications = [.init(name: "Safari", bundleIdentifier: "test.safari", applicationURL: URL(fileURLWithPath: "/Applications/Safari.app"))]
+        let run = try desktop.engine(goal: "Open Safari.")
         guard case let .review(step) = await run.run() else { Issue.record("Expected app review"); return }
         #expect(desktop.executed.isEmpty)
         #expect(await run.run(approving: step.id) == .finished(.completed, message: "Control completed"))
@@ -71,7 +72,7 @@ struct ControlRunEngineTests {
         #expect(desktop.executed.isEmpty)
     }
 
-    @Test(arguments: ["scroll down 0 lines", "scroll up 101 lines", "scroll down and next tab", "open https://example.test", "open Fixture and next tab"])
+    @Test(arguments: ["scroll down 0 lines", "scroll up 101 lines", "scroll down and next tab", "open https://example.test", "open Fixture and next tab", "scroll down..", "open Fixture.."])
     func nonInstantGoalsReachModel(command: String) async throws {
         let desktop = Desktop()
         desktop.applications = [.init(name: "Fixture", bundleIdentifier: "test.fixture", applicationURL: URL(fileURLWithPath: "/Applications/Fixture.app"))]
