@@ -1,6 +1,8 @@
 import AppKit
+import Carbon.HIToolbox
 import CoreGraphics
 import Foundation
+import SpeakHotKeys
 
 /// Listen-only tap and double-Escape design inspired by Freefall (MIT),
 /// Copyright (c) 2026 Freefall contributors, revision 38935eb473e6.
@@ -18,12 +20,18 @@ public final class ControlInputMonitor {
     ]
     private let onSignal: (Signal) -> Void
     private let awaitingUserDecision: () -> Bool
+    private let clarificationHotKey: () -> HotKey?
     private var tap: CFMachPort?
     private var source: CFRunLoopSource?
     private var input = ControlInputClassifier()
 
-    public init(awaitingUserDecision: @escaping () -> Bool, onSignal: @escaping (Signal) -> Void) {
+    public init(
+        awaitingUserDecision: @escaping () -> Bool,
+        clarificationHotKey: @escaping () -> HotKey?,
+        onSignal: @escaping (Signal) -> Void
+    ) {
         self.awaitingUserDecision = awaitingUserDecision
+        self.clarificationHotKey = clarificationHotKey
         self.onSignal = onSignal
     }
 
@@ -70,7 +78,8 @@ public final class ControlInputMonitor {
             return
         }
         if let signal = input.observe(
-            sample, awaitingDecision: awaitingUserDecision(), allowLocal: targetsSayso(sample)
+            sample, awaitingDecision: awaitingUserDecision(),
+            clarificationHotKey: clarificationHotKey(), allowLocal: targetsSayso(sample)
         ) {
             onSignal(signal)
         }
@@ -100,11 +109,14 @@ struct ControlInputSample: Sendable {
     let type: CGEventType
     let time: CGEventTimestamp
     let hardware: Bool
-    let escape: Bool
+    let keyCode: Int?
+    let modifiers: HotKey.ModifierSet
     let repeats: Bool
     let target: Int64
     let window: Int
     let point: CGPoint
+
+    var escape: Bool { type == .keyDown && keyCode == kVK_Escape }
 
     init(_ type: CGEventType, event: CGEvent) {
         self.type = type
@@ -113,8 +125,15 @@ struct ControlInputSample: Sendable {
         hardware = event.getIntegerValueField(.eventSourceUserData) != ControlEventOrigin.saysoTag
             && event.getIntegerValueField(.eventSourceUnixProcessID) == 0
             && event.getIntegerValueField(.eventSourceStateID) == Int64(CGEventSourceStateID.hidSystemState.rawValue)
-        escape = type == .keyDown && event.getIntegerValueField(.keyboardEventKeycode) == 53
-        repeats = escape && event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+        if type == .keyDown || type == .flagsChanged {
+            keyCode = Int(event.getIntegerValueField(.keyboardEventKeycode))
+            let flags = NSEvent.ModifierFlags(rawValue: UInt(event.flags.rawValue))
+            modifiers = HotKey.ModifierSet(from: flags)
+        } else {
+            keyCode = nil
+            modifiers = []
+        }
+        repeats = type == .keyDown && event.getIntegerValueField(.keyboardEventAutorepeat) != 0
         target = event.getIntegerValueField(.eventTargetUnixProcessID)
         window = Int(event.getIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent))
         point = event.location
@@ -129,7 +148,7 @@ struct ControlInputClassifier {
 
     mutating func observe(
         _ sample: ControlInputSample, awaitingDecision: Bool = false,
-        allowLocal: @autoclosure () -> Bool = false
+        clarificationHotKey: HotKey? = nil, allowLocal: @autoclosure () -> Bool = false
     ) -> ControlInputMonitor.Signal? {
         guard sample.hardware else { return nil }
         let time = sample.time
@@ -142,6 +161,7 @@ struct ControlInputClassifier {
             lastEscape = time
             return .takeover
         }
+        if let clarificationHotKey, isClarificationShortcut(sample, hotKey: clarificationHotKey) { return nil }
         // The pointer may cross another app on its way to Sayso's decision buttons.
         guard !(awaitingDecision && sample.type == .mouseMoved), !allowLocal() else {
             motionStart = nil
@@ -164,6 +184,27 @@ struct ControlInputClassifier {
             return .takeover
         default:
             return nil
+        }
+    }
+
+    private func isClarificationShortcut(_ sample: ControlInputSample, hotKey: HotKey) -> Bool {
+        guard let keyCode = sample.keyCode else { return false }
+        switch hotKey {
+        case .fnKey:
+            return sample.type == .flagsChanged && keyCode == kVK_Function && sample.modifiers.isEmpty
+        case let .custom(chordKey, requiredModifiers):
+            if sample.type == .keyDown {
+                return keyCode == Int(chordKey) && sample.modifiers == requiredModifiers
+            }
+            // Modifier-down events arrive before Carbon can recognize the full chord.
+            guard sample.modifiers.isSubset(of: requiredModifiers) else { return false }
+            switch keyCode {
+            case kVK_Command, kVK_RightCommand: return requiredModifiers.contains(.command)
+            case kVK_Option, kVK_RightOption: return requiredModifiers.contains(.option)
+            case kVK_Shift, kVK_RightShift: return requiredModifiers.contains(.shift)
+            case kVK_Control, kVK_RightControl: return requiredModifiers.contains(.control)
+            default: return false
+            }
         }
     }
 }

@@ -292,6 +292,7 @@ final class SaysoAppModel: ObservableObject {
     private let hotKeyEngine = HotKeyEngine()
     private let controlFnHotKeyEngine = HotKeyEngine()
     private let shortcutManager = SaysoShortcutManager()
+    private var hasRegisteredControlChord = false
     private let notch: NotchPanelController
     private var controlKeyDownTime: Date?
     private let launchDate = Date()
@@ -342,6 +343,11 @@ final class SaysoAppModel: ObservableObject {
         awaitingUserDecision: { [weak self] in
             guard let self else { return false }
             return self.pendingControlStep != nil || self.controlRun?.isAwaitingClarification == true
+        },
+        clarificationHotKey: { [weak self] in
+            guard let self, self.controlRun?.isAwaitingClarification == true,
+                  self.controlHotKey.isFnKey || self.hasRegisteredControlChord else { return nil }
+            return self.controlHotKey
         },
         onSignal: { [weak self] in self?.handleControlInput($0) }
     )
@@ -841,7 +847,7 @@ final class SaysoAppModel: ObservableObject {
         ) {
             controlFnHotKeyEngine.start(for: .fnKey)
         }
-        shortcutManager.register(action: .control, hotKey: controlHotKey)
+        hasRegisteredControlChord = shortcutManager.register(action: .control, hotKey: controlHotKey)
         shortcutManager.register(action: .toggleNotch, hotKey: toggleNotchHotKey)
     }
 
