@@ -179,8 +179,12 @@ public final class ControlRunEngine {
                             throw SaysoError.invalidAction("Calculator requires an accessible button.")
                         }
                         finishes = false
-                        isApproved = true
                         planned("verified Calculator step")
+                        if mode == .background {
+                            review = (step, finishes)
+                            return .review(step)
+                        }
+                        isApproved = true
                     } else if let folder = ControlLoopPolicy.explicitFolderCommand(cycle.goal) {
                         step = try ControlPlanner.plan(
                             command: folder, snapshot: snapshot, installedApplications: installedApplications
@@ -193,7 +197,7 @@ public final class ControlRunEngine {
                         step = drag
                         finishes = true
                         planned(step.reason)
-                        if mode.allowsDispatch(for: step.action), ControlPolicy.requiresConfirmation(step) {
+                        if mode.allowsDispatch(for: step.action), mode.requiresReview(for: step) {
                             review = (step, finishes)
                             return .review(step)
                         }
@@ -246,7 +250,7 @@ public final class ControlRunEngine {
                         if isTryNow, !ControlTryNowPolicy.canApprove(step) {
                             throw SaysoError.invalidAction("Try now refused an unexpected Jev action.")
                         }
-                        if mode.allowsDispatch(for: step.action), ControlPolicy.requiresConfirmation(step) {
+                        if mode.allowsDispatch(for: step.action), mode.requiresReview(for: step) {
                             if !isTryNow {
                                 review = (step, finishes)
                                 return .review(step)

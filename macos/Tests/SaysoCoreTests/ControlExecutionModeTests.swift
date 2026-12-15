@@ -142,6 +142,20 @@ struct ControlExecutionModeTests {
         }
     }
 
+    @Test func backgroundRequiresReviewBeforeOtherwiseBenignAXPress() async throws {
+        let fixture = Fixture()
+        let step = ControlPlanStep(
+            action: .press(elementID: "row", expectedFingerprint: "fixture"),
+            confidence: 0.9, reason: "Press Details", candidateTitle: "Details"
+        )
+        #expect(!ControlPolicy.requiresConfirmation(step))
+        let run = try fixture.engine(.background, step: step)
+        #expect(await run.run() == .review(step))
+        #expect(fixture.dispatched.isEmpty)
+        #expect(await run.run(approving: step.id) == .finished(.completed, message: "Control completed"))
+        #expect(fixture.dispatched.map(\.1) == [true])
+    }
+
     private static func step(_ action: DesktopAction) -> ControlPlanStep {
         .init(action: action, confidence: 0.9, reason: "Fixture action")
     }

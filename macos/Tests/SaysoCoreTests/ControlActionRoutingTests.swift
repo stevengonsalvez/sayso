@@ -145,18 +145,34 @@ struct ControlActionRoutingTests {
         #expect(change == .observed)
     }
 
-    @Test func intentionalFocusChangeStillRequiresSameProcessWindowAndElements() {
-        let before = Fixture().snapshot
-        let focused = DesktopSnapshot(
+    @Test func dragCanContinueAfterMouseDownMovesFocusWithinTheSameSurface() throws {
+        let fixture = Fixture().snapshot
+        let before = DesktopSnapshot(
+            processIdentifier: fixture.processIdentifier, applicationName: fixture.applicationName,
+            windowTitle: fixture.windowTitle, focusedRole: "AXTextField", focusedValue: "Fixture",
+            isProtected: false, elements: fixture.elements
+        )
+        let after = DesktopSnapshot(
             processIdentifier: before.processIdentifier, applicationName: before.applicationName,
-            windowTitle: before.windowTitle, focusedRole: "AXTextField", focusedValue: "Fixture",
+            windowTitle: before.windowTitle, focusedRole: "AXTable", focusedValue: "",
             isProtected: false, elements: before.elements
         )
-        #expect(focused.fingerprint != before.fingerprint)
-        #expect(focused.hasSameInteractionSurface(as: before))
-        #expect(!focused.hasSameInteractionSurface(as: Fixture(extra: [
-            .init(id: "replacement", role: "AXTextField", title: "Other field")
-        ]).snapshot))
+        #expect(after.fingerprint != before.fingerprint)
+        try after.verifySameInteractionSurface(as: before)
+        let differentSurface = Fixture(extra: [.init(id: "replacement", role: "AXRow", title: "Other row")]).snapshot
+        #expect(throws: SaysoError.staleTarget) { try differentSurface.verifySameInteractionSurface(as: before) }
+        let protected = DesktopSnapshot(
+            processIdentifier: before.processIdentifier, applicationName: before.applicationName,
+            windowTitle: before.windowTitle, focusedRole: "AXSecureTextField", focusedValue: "",
+            isProtected: true, elements: before.elements
+        )
+        #expect(throws: SaysoError.protectedTarget) { try protected.verifySameInteractionSurface(as: before) }
+    }
+
+    @Test(arguments: ControlExecutionMode.allCases)
+    func keyActivationIsExclusiveToDrive(mode: ControlExecutionMode) {
+        let key = DesktopAction.key(.down, expectedFingerprint: "fixture")
+        #expect(key.activationFingerprint(in: mode) == (mode == .drive ? "fixture" : nil))
     }
 
     @MainActor

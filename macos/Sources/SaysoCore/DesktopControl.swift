@@ -72,9 +72,12 @@ public struct DesktopSnapshot: Codable, Equatable, Sendable {
             .joined(separator: "|")
     }
 
-    func hasSameInteractionSurface(as other: DesktopSnapshot) -> Bool {
-        processIdentifier == other.processIdentifier && applicationName == other.applicationName
-            && windowTitle == other.windowTitle && elements == other.elements
+    func verifySameInteractionSurface(as other: DesktopSnapshot) throws {
+        guard !isProtected else { throw SaysoError.protectedTarget }
+        guard processIdentifier == other.processIdentifier, applicationName == other.applicationName,
+              windowTitle == other.windowTitle, elements == other.elements else {
+            throw SaysoError.staleTarget
+        }
     }
 }
 
@@ -375,6 +378,12 @@ public enum DesktopAction: Codable, Equatable, Sendable {
         case let .clickAt(_, fingerprint), let .drag(_, _, fingerprint): fingerprint
         default: nil
         }
+    }
+
+    func activationFingerprint(in mode: ControlExecutionMode) -> String? {
+        guard mode == .drive else { return nil }
+        if case let .key(_, fingerprint) = self { return fingerprint }
+        return pointerFingerprint
     }
 
     /// A syntactically valid, explicit app activation target. Observe the action
@@ -1396,7 +1405,7 @@ public final class AXDesktopController: @unchecked Sendable {
         guard step.confidence >= ControlPolicy.minimumConfidence else {
             throw SaysoError.invalidAction("Confidence below Sayso control threshold")
         }
-        guard approved || (step.action.pointerFingerprint == nil && !ControlPolicy.requiresConfirmation(step)) else {
+        guard approved || (step.action.pointerFingerprint == nil && !mode.requiresReview(for: step)) else {
             throw SaysoError.invalidAction("Review required before this action can run")
         }
         if mode == .background, targetApplication?.isTerminated != false {
@@ -1421,7 +1430,15 @@ public final class AXDesktopController: @unchecked Sendable {
             try Task.checkCancellation()
         }
 
-        if mode == .drive, let fingerprint = step.action.pointerFingerprint {
+        func revalidateAfterFocusChange() throws {
+            try Task.checkCancellation()
+            guard !target.isTerminated else { throw SaysoError.staleTarget }
+            let current = try capture(application: target)
+            try current.verifySameInteractionSurface(as: before)
+            try Task.checkCancellation()
+        }
+
+        if let fingerprint = step.action.activationFingerprint(in: mode) {
             try revalidate(fingerprint)
             try await activateInteractionTarget(
                 processIdentifier: before.processIdentifier,
@@ -1447,13 +1464,7 @@ public final class AXDesktopController: @unchecked Sendable {
                         processIdentifier: before.processIdentifier, applicationName: before.applicationName
                     )
                 },
-                revalidateAfterFocus: {
-                    try Task.checkCancellation()
-                    guard !target.isTerminated else { throw SaysoError.staleTarget }
-                    let current = try capture(application: target)
-                    guard !current.isProtected else { throw SaysoError.protectedTarget }
-                    guard current.hasSameInteractionSurface(as: before) else { throw SaysoError.staleTarget }
-                }
+                revalidateAfterFocus: revalidateAfterFocusChange
             )
             executionMethod = method
             let after = Task.isCancelled ? nil : try? capture(application: target)
@@ -1591,10 +1602,9 @@ public final class AXDesktopController: @unchecked Sendable {
             }
         case let .drag(source, destination, fingerprint):
             let completed = try await candidateCapture.routeDrag(
-                source: .init(rawValue: source), destination: .init(rawValue: destination), application: target
-            ) {
-                try revalidate(fingerprint)
-            }
+                source: .init(rawValue: source), destination: .init(rawValue: destination), application: target,
+                beforeDown: { try revalidate(fingerprint) }, afterDown: revalidateAfterFocusChange
+            )
             executionMethod = completed ? .pidEvent : .pidEventUnconfirmed
             if !completed { directObservation = .init(snapshot: nil, action: step.action, effect: .unknown) }
         case let .key(key, fingerprint):
@@ -1602,6 +1612,9 @@ public final class AXDesktopController: @unchecked Sendable {
             let (down, up) = try ControlActionEvents.key(virtualKey, flags: key.modifierFlags)
             try ControlActionEvents.verifyCanPost()
             try revalidate(fingerprint)
+            if mode == .drive, NSWorkspace.shared.frontmostApplication?.processIdentifier != target.processIdentifier {
+                throw SaysoError.staleTarget
+            }
             let destination = ControlActionEvents.Destination.process(target.processIdentifier, window: nil)
             ControlActionEvents.post(down, to: destination)
             ControlActionEvents.post(up, to: destination)

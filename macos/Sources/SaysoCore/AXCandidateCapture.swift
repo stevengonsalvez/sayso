@@ -305,13 +305,13 @@ extension AXCandidateCapture {
 
     func routeDrag(
         source: DesktopCandidateID, destination: DesktopCandidateID,
-        application: NSRunningApplication, revalidate: () throws -> Void
+        application: NSRunningApplication, beforeDown: () throws -> Void, afterDown: () throws -> Void
     ) async throws -> Bool {
         guard source != destination else { throw SaysoError.staleTarget }
         let start = try pointerTarget(source, application: application)
         let end = try pointerTarget(destination, application: application)
         let root = AXUIElementCreateSystemWide()
-        guard start.point != end.point,
+        guard CFEqual(start.window, end.window), start.point != end.point,
               try hitDecision(target: start.element, in: root, at: start.point) == .pointer,
               try hitDecision(target: end.element, in: root, at: end.point) == .pointer else {
             throw SaysoError.staleTarget
@@ -331,17 +331,19 @@ extension AXCandidateCapture {
         let liftEvent = try ControlActionEvents.mouse(.leftMouseDragged, at: lift)
         let dropEvent = try ControlActionEvents.mouse(.leftMouseDragged, at: end.point)
         try ControlActionEvents.verifyCanPost()
-        try revalidate()
+        try beforeDown()
         try checkPointerDispatch(application)
         do {
             try await ControlActionEvents.gesture(down: down, release: release, to: route, post: { event, destination in
                 if !application.isTerminated { ControlActionEvents.post(event, to: destination) }
             }) {
                 try await Task.sleep(for: .milliseconds(25))
-                try revalidate()
+                // The mouse-down may focus the row's view. Both endpoint hits and the window must still match.
+                try afterDown()
                 let currentStart = try pointerTarget(source, application: application)
                 let currentEnd = try pointerTarget(destination, application: application)
-                guard CFEqual(start.element, currentStart.element), currentStart.point == start.point,
+                guard CFEqual(start.window, currentStart.window), CFEqual(start.window, currentEnd.window),
+                      CFEqual(start.element, currentStart.element), currentStart.point == start.point,
                       CFEqual(end.element, currentEnd.element), currentEnd.point == end.point,
                       try hitDecision(target: currentStart.element, in: root, at: start.point) == .pointer,
                       try hitDecision(target: currentEnd.element, in: root, at: end.point) == .pointer,
@@ -362,7 +364,7 @@ extension AXCandidateCapture {
 
     private func pointerTarget(
         _ id: DesktopCandidateID, application: NSRunningApplication
-    ) throws -> (element: AXUIElement, point: CGPoint) {
+    ) throws -> (element: AXUIElement, point: CGPoint, window: AXUIElement) {
         let root = AXUIElementCreateApplication(application.processIdentifier)
         guard ControlAXMessaging.applyTimeout(to: root),
               let window = copyElement(kAXFocusedWindowAttribute as CFString, from: root),
@@ -372,7 +374,7 @@ extension AXCandidateCapture {
               ).first(where: { $0.candidate.id == id && $0.candidate.state.isPointerTarget }),
               let point = clickableCentre(of: target.element),
               point.x.isFinite, point.y.isFinite else { throw SaysoError.staleTarget }
-        return (target.element, point)
+        return (target.element, point, window)
     }
 
     private func pointerDestination(_ app: NSRunningApplication, points: [CGPoint]) throws -> ControlActionEvents.Destination {
