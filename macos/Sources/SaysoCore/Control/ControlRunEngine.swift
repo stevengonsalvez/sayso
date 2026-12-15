@@ -139,7 +139,7 @@ public final class ControlRunEngine {
                     isApproved = true
                 } else {
                     var (snapshot, bundleIdentifier) = try capture()
-                    if mode == .guide, snapshot.isProtected { throw SaysoError.protectedTarget }
+                    guard !snapshot.isProtected else { throw SaysoError.protectedTarget }
                     if let task = calculatorTask, bundleIdentifier == ControlTryNowPolicy.calculatorBundleIdentifier {
                         if nextCalculatorCommandIndex >= task.commands.count {
                             guard task.resultIsVisible(in: snapshot.observations) else {
@@ -158,6 +158,7 @@ public final class ControlRunEngine {
                                 try await pause(.milliseconds(ControlLoopPolicy.calculatorSettleDelayMilliseconds))
                                 try checkCancellation()
                                 (snapshot, bundleIdentifier) = try capture()
+                                guard !snapshot.isProtected else { throw SaysoError.protectedTarget }
                                 guard bundleIdentifier == ControlTryNowPolicy.calculatorBundleIdentifier else {
                                     throw SaysoError.staleTarget
                                 }

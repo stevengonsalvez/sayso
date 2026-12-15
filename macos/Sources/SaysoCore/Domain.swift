@@ -469,7 +469,11 @@ public struct SaysoSettings: Codable, Equatable, Sendable {
         byokConsentGranted = decoded(Bool.self, .byokConsentGranted, fallback: cloudConsentGranted)
         voiceEditCloudConsent = decoded(Bool.self, .voiceEditCloudConsent, fallback: voiceEditCloudConsent)
         desktopControlEnabled = decoded(Bool.self, .desktopControlEnabled, fallback: desktopControlEnabled)
-        controlExecutionMode = decoded(ControlExecutionMode.self, .controlExecutionMode, fallback: .dryRun)
+        if values.contains(.controlExecutionMode) {
+            controlExecutionMode = decoded(ControlExecutionMode.self, .controlExecutionMode, fallback: .dryRun)
+        } else if desktopControlEnabled {
+            controlExecutionMode = .drive
+        }
         clipboardModuleEnabled = decoded(Bool.self, .clipboardModuleEnabled, fallback: clipboardModuleEnabled)
         fileShelfEnabled = decoded(Bool.self, .fileShelfEnabled, fallback: fileShelfEnabled)
         nowPlayingEnabled = decoded(Bool.self, .nowPlayingEnabled, fallback: nowPlayingEnabled)

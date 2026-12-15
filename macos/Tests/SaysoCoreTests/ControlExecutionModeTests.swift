@@ -6,10 +6,18 @@ import Testing
 @Suite
 struct ControlExecutionModeTests {
     @Test func missingAndUnknownSettingsLoadDryRun() throws {
-        for json in ["{}", #"{"controlExecutionMode":"future-mode"}"#] {
+        for json in ["{}", #"{"desktopControlEnabled":true,"controlExecutionMode":"future-mode"}"#] {
             let settings = try JSONDecoder().decode(SaysoSettings.self, from: Data(json.utf8))
             #expect(settings.controlExecutionMode == .dryRun)
         }
+    }
+
+    @Test func enabledLegacyControlKeepsDriveUntilAnExplicitModeIsSet() throws {
+        let decoder = JSONDecoder()
+        let legacy = Data(#"{"desktopControlEnabled":true}"#.utf8)
+        let explicit = Data(#"{"desktopControlEnabled":true,"controlExecutionMode":"dry-run"}"#.utf8)
+        #expect(try decoder.decode(SaysoSettings.self, from: legacy).controlExecutionMode == .drive)
+        #expect(try decoder.decode(SaysoSettings.self, from: explicit).controlExecutionMode == .dryRun)
     }
 
     @Test(arguments: ControlExecutionMode.allCases)
@@ -60,9 +68,10 @@ struct ControlExecutionModeTests {
         #expect(fixture.hints.count == (mode == .guide ? 2 : 0))
     }
 
-    @Test func guideRefusesProtectedCapture() async throws {
+    @Test(arguments: ControlExecutionMode.allCases)
+    func allModesRefuseProtectedCaptureBeforePlanning(mode: ControlExecutionMode) async throws {
         let fixture = Fixture()
-        let run = try fixture.engine(.guide, protected: true)
+        let run = try fixture.engine(mode, protected: true)
         #expect(await run.run() == .finished(.failed, message: SaysoError.protectedTarget.localizedDescription))
         #expect(fixture.planned == 0)
         #expect(fixture.dispatched.isEmpty)
