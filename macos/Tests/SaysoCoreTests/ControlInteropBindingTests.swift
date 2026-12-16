@@ -92,6 +92,40 @@ struct ControlInteropBindingTests {
         #expect(actions == 0)
     }
 
+    @Test func staleAdmissionDoesNotStartMonitorOrReportAccepted() throws {
+        var context = "original"
+        var monitorStarts = 0
+        var scheduleAllowed = true
+        let snapshot = DesktopSnapshot(processIdentifier: 42, applicationName: "Fixture", windowTitle: "Fixture",
+                                       focusedRole: "AXWindow", focusedValue: "", isProtected: false)
+        let adapter = ControlInteropBinding.make(isAllowed: { true }, authorizationContext: { "original" },
+            requestAuthorization: { _, respond in respond(true) }, capture: { snapshot },
+            startAction: { _, _, _ in }, startTask: { _, approved in
+                try ControlInteropBinding.admit(approved: approved, current: context) {
+                    guard scheduleAllowed else { return false }
+                    monitorStarts += 1
+                    return true
+                }
+            })
+        let request = Data(#"{"v":1,"op":"run_task","goal":"Use fixture"}"#.utf8)
+        func call() throws -> [String: Any] {
+            let pending = try #require(JSONSerialization.jsonObject(with: adapter.handle(request)) as? [String: Any])
+            let token = try #require(pending["approval"] as? String)
+            let retry = try JSONSerialization.data(withJSONObject: ["v": 1, "op": "run_task", "goal": "Use fixture", "approval": token])
+            return try #require(JSONSerialization.jsonObject(with: adapter.handle(retry)) as? [String: Any])
+        }
+        context = "changed"
+        #expect(try call()["error"] as? String == "unavailable")
+        #expect(monitorStarts == 0)
+        context = "original"
+        scheduleAllowed = false
+        #expect(try call()["error"] as? String == "unavailable")
+        #expect(monitorStarts == 0)
+        scheduleAllowed = true
+        #expect(try call()["status"] as? String == "accepted")
+        #expect(monitorStarts == 1)
+    }
+
     @MainActor private final class Fixture {
         var window = "Fixture"
         var protected = false

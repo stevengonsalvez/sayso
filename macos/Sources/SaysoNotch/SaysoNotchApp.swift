@@ -213,8 +213,9 @@ final class SaysoAppModel: ObservableObject {
             guard let self, self.controlInteropAllowed(), !self.isControlPaused, self.controlRun == nil,
                   self.controlPreparationTask == nil, self.visualControl == nil else { throw SaysoError.unavailable("Control unavailable") }
             guard self.controlInteropPlannerAllowed() else { throw SaysoError.unavailable("Control planner consent required") }
-            guard self.controlInputMonitor.start() else { throw SaysoError.unavailable("Input monitoring required") }
-            self.runControl(cycle.goal, isInterop: true, interopContext: context)
+            try ControlInteropBinding.admit(approved: context, current: self.controlInteropContext()) {
+                self.runControl(cycle.goal, isInterop: true, interopContext: context)
+            }
         }
     )
 
@@ -2716,8 +2717,9 @@ final class SaysoAppModel: ObservableObject {
         guard controlInteropAllowed(), !isControlPaused, controlRun == nil, controlPreparationTask == nil, visualControl == nil else {
             throw SaysoError.unavailable("Control unavailable")
         }
-        guard controlInputMonitor.start() else { throw SaysoError.unavailable("Input monitoring required") }
-        runControl("Local selected control", isInterop: true, forcedStep: (step, fingerprint), interopContext: context)
+        try ControlInteropBinding.admit(approved: context, current: controlInteropContext()) {
+            runControl("Local selected control", isInterop: true, forcedStep: (step, fingerprint), interopContext: context)
+        }
     }
 
     private func startControlInterop() throws {
@@ -3185,24 +3187,25 @@ final class SaysoAppModel: ObservableObject {
         }
     }
 
+    @discardableResult
     func runControl(_ command: String, isTryNow: Bool = false, isInterop: Bool = false,
-                    forcedStep: (step: ControlPlanStep, fingerprint: String)? = nil, interopContext: String? = nil) {
-        guard desktopControlEnabled() else { return }
+                    forcedStep: (step: ControlPlanStep, fingerprint: String)? = nil, interopContext: String? = nil) -> Bool {
+        guard desktopControlEnabled() else { return false }
         guard !isTryNow || ControlTryNowPolicy.acceptsTranscript(command) else {
             controlStatus = "Try now expected Open Calculator."
-            return
+            return false
         }
-        guard !isControlPaused else { return }
+        guard !isControlPaused else { return false }
         if let run = controlRun, run.isAwaitingClarification, controlExecutionTask == nil {
             do {
                 if try run.answerClarification(command) {
                     controlStatus = "Applying clarification"
                     executeControlRun(run)
-                    return
+                    return true
                 }
             } catch {
                 controlStatus = error.localizedDescription
-                return
+                return false
             }
             // A late or unrelated reply starts its own run and action budget.
             endControl(.cancelled, message: controlStatus)
@@ -3210,7 +3213,7 @@ final class SaysoAppModel: ObservableObject {
         }
         guard controlRun == nil, controlPreparationTask == nil, visualControl == nil else {
             controlStatus = "Control command already active."
-            return
+            return false
         }
         controlGuide.hide()
         do {
@@ -3229,9 +3232,9 @@ final class SaysoAppModel: ObservableObject {
                     controlStatus = "Input monitoring could not start. Try reopening Sayso."
                 } else {
                     controlStatus = "Allow Sayso under Input Monitoring in System Settings, then run again."
-                    Task { await permissions.request(.inputMonitoring) }
+                    if !isInterop { Task { await permissions.request(.inputMonitoring) } }
                 }
-                return
+                return false
             }
             let preparationID = UUID()
             controlInteropActive = isInterop
@@ -3273,8 +3276,10 @@ final class SaysoAppModel: ObservableObject {
                     self.finishControlRun(.failed)
                 }
             }
+            return true
         } catch {
             controlStatus = error.localizedDescription
+            return false
         }
     }
 

@@ -7,6 +7,11 @@ public enum ControlInteropBinding {
         guard approved == current else { throw SaysoError.staleTarget }
     }
 
+    public static func admit(approved: String, current: String?, start: () -> Bool) throws {
+        try validateAdmission(approved: approved, current: current)
+        guard start() else { throw SaysoError.unavailable("Control unavailable") }
+    }
+
     public static func make(
         isAllowed: @escaping () -> Bool,
         authorizationContext: @escaping () -> String?,
