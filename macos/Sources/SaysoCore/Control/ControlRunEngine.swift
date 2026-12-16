@@ -68,7 +68,7 @@ public final class ControlRunEngine {
     private var running = false
     private var terminal: Outcome?
     private var review: (
-        step: ControlPlanStep, finishes: Bool, fingerprint: String?, isCalculatorCommand: Bool
+        step: ControlPlanStep, finishes: Bool, fingerprint: String?, isCalculatorCommand: Bool, instant: Bool
     )?
     private var clarification: ControlClarificationAsked?
     private var previous: String?
@@ -199,12 +199,14 @@ public final class ControlRunEngine {
                 var plannedFingerprint: String?
                 var previewFingerprint: String?
                 var isExplicitFolder = false
+                var isInstant = false
                 if let carried = approved {
                     step = carried.step
                     finishes = carried.finishes
                     approved = nil
                     isApproved = true
                     reviewedFingerprint = carried.fingerprint
+                    isInstant = carried.instant
                     if carried.isCalculatorCommand { calculatorFingerprint = carried.fingerprint }
                 } else {
                     isApproved = false
@@ -261,6 +263,14 @@ public final class ControlRunEngine {
                         )
                         isExplicitFolder = true
                         finishes = false
+                        planned(step.reason)
+                    } else if !isTryNow, calculatorTask == nil,
+                              let command = InstantControlCommand.match(cycle.goal, applications: installedApplications) {
+                        step = try ControlPlanner.plan(
+                            command: command, snapshot: snapshot, installedApplications: installedApplications
+                        )
+                        finishes = false
+                        isInstant = true
                         planned(step.reason)
                     } else {
                         let result = try await planFresh(.init(
@@ -381,7 +391,7 @@ public final class ControlRunEngine {
                         planningSource: step.planningSource, candidateTitle: step.candidateTitle,
                         requiresConfirmation: step.requiresConfirmation
                     )
-                    review = (offered, finishes, fingerprint, calculatorFingerprint != nil)
+                    review = (offered, finishes, fingerprint, calculatorFingerprint != nil, isInstant)
                     return .review(offered)
                 }
                 // Charge skipped duplicate requests to both budgets so a looping planner cannot run indefinitely.
@@ -422,8 +432,16 @@ public final class ControlRunEngine {
                 try checkCancellation()
                 guard updated.canRunAction else { return stopped(entry.result, state: updated) }
                 if generation == takeoverGeneration { onStatus(entry.result) }
+                if isInstant, entry.effect == .unknown || entry.effect == .notObserved {
+                    if case .activateApplication = step.action {
+                        await session.fail()
+                        return finish(.failed, "App launch could not be verified.")
+                    }
+                    return await complete("Action sent; effect not verified.")
+                }
                 if ControlCycleCompletion.shouldComplete(after: step.action, effect: entry.effect, goal: cycle.goal)
                     || ControlLoopPolicy.completesRun(after: step.action, explicitFolderStep: isExplicitFolder)
+                    || isInstant
                     || finishes && (entry.effect == .observed || entry.effect == .alreadySatisfied) {
                     return await complete("Control completed")
                 }

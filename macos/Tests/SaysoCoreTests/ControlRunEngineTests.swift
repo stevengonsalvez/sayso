@@ -31,6 +31,188 @@ struct ControlRunEngineTests {
         #expect(decoded.planningSource == .deterministic)
     }
 
+    @Test(arguments: ["scroll up", "scroll down", "scroll up a bit", "scroll down a bit", "scroll up 3 lines", "scroll down 100 lines", "next tab", "Scroll down.", "Next tab!"])
+    func instantCommandsBypassModelAndComplete(command: String) async throws {
+        let desktop = Desktop()
+        desktop.effect = .observed
+        let run = try desktop.engine(goal: command)
+        let first = await run.run()
+        if command.lowercased().hasPrefix("next tab") {
+            guard case let .review(step) = first else { Issue.record("Expected tab review"); return }
+            #expect(await run.run(approving: step.id) == .finished(.completed, message: "Control completed"))
+            #expect(desktop.executed.first?.approved == true)
+        } else {
+            #expect(first == .finished(.completed, message: "Control completed"))
+        }
+        #expect(desktop.requests.isEmpty)
+        #expect(desktop.executed.count == 1)
+        #expect(desktop.audit.count == 1)
+    }
+
+    @Test func instantAppRequiresApprovalAndCompletes() async throws {
+        let desktop = Desktop()
+        desktop.applications = [.init(name: "Safari", bundleIdentifier: "test.safari", applicationURL: URL(fileURLWithPath: "/Applications/Safari.app"))]
+        let run = try desktop.engine(goal: "Open Safari.")
+        guard case let .review(step) = await run.run() else { Issue.record("Expected app review"); return }
+        #expect(desktop.executed.isEmpty)
+        #expect(await run.run(approving: step.id) == .finished(.completed, message: "Control completed"))
+        #expect(desktop.executed.first?.approved == true)
+        #expect(desktop.requests.isEmpty)
+        #expect(desktop.audit.count == 1)
+    }
+
+    @Test func safetyDeniesInstantCommandWithoutModelOrDispatch() async throws {
+        let desktop = Desktop()
+        var captures = 0
+        desktop.read = {
+            captures += 1
+            return (.init(processIdentifier: 42, applicationName: "Fixture", windowTitle: "Fixture",
+                          focusedRole: "", focusedValue: "", isProtected: captures > 1, observations: [], elements: []), nil)
+        }
+        let store = ControlAuditStore(fileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
+        let run = try desktop.engine(goal: "scroll down", audit: store)
+        #expect(await run.run() == .finished(.failed, message: SaysoError.protectedTarget.localizedDescription))
+        #expect(desktop.requests.isEmpty)
+        #expect(desktop.executed.isEmpty)
+        #expect(await store.entries().first?.decision?.verdict == .deny)
+    }
+
+    @Test(arguments: [ControlExecutionMode.dryRun, .guide, .background])
+    func instantRespectsNonDrivingModes(mode: ControlExecutionMode) async throws {
+        let desktop = Desktop()
+        let run = try desktop.engine(goal: "scroll down", mode: mode)
+        guard case let .finished(outcome, _) = await run.run() else { Issue.record("Expected terminal result"); return }
+        #expect(outcome == (mode == .background ? .failed : .completed))
+        #expect(desktop.requests.isEmpty)
+        #expect(desktop.executed.isEmpty)
+        #expect(await run.sessionState().actionCount == 0)
+        #expect(desktop.hints == (mode == .guide ? ["Scroll down."] : []))
+    }
+
+    @Test func instantGuidePresentsActionableTabInstruction() async throws {
+        let desktop = Desktop()
+        let run = try desktop.engine(goal: "next tab", mode: .guide, useStream: true)
+        #expect(await run.run() == .finished(.completed, message: "Guide: Switch to the next tab."))
+        #expect(desktop.hints == ["Switch to the next tab."])
+        #expect(desktop.requests.isEmpty)
+        #expect(desktop.streamRequests == 0)
+        #expect(desktop.executed.isEmpty)
+    }
+
+    @Test func instantBypassesStreamingPlanner() async throws {
+        let desktop = Desktop()
+        let run = try desktop.engine(goal: "scroll down", useStream: true)
+        #expect(await run.run() == .finished(.completed, message: "Control completed"))
+        #expect(desktop.requests.isEmpty)
+        #expect(desktop.streamRequests == 0)
+        #expect(desktop.executed.count == 1)
+    }
+
+    @Test func instantReviewTakeoverBeforeDispatchNeedsFreshApproval() async throws {
+        let desktop = Desktop()
+        let run = try desktop.engine(goal: "next tab")
+        guard case let .review(first) = await run.run() else { Issue.record("Expected review"); return }
+        desktop.beforeDispatch = { [weak run] in _ = run?.pauseForUserTakeover() }
+        #expect(await run.run(approving: first.id) == .paused)
+        #expect(desktop.executed.isEmpty)
+        #expect(run.resumeAfterUserTakeover())
+        guard case let .review(second) = await run.run() else { Issue.record("Expected fresh review"); return }
+        #expect(first.id != second.id)
+        #expect(await run.run(approving: first.id) == .unchanged)
+        desktop.beforeDispatch = {}
+        #expect(await run.run(approving: second.id) == .finished(.completed, message: "Control completed"))
+        #expect(desktop.executed.count == 1)
+        #expect(desktop.requests.isEmpty)
+    }
+
+    @Test func ambiguousAppFailsWithoutModelOrExecution() async throws {
+        let desktop = Desktop()
+        desktop.applications = ["one", "two"].map {
+            .init(name: "Fixture", bundleIdentifier: "test." + $0, applicationURL: URL(fileURLWithPath: "/Applications/" + $0 + ".app"))
+        }
+        let run = try desktop.engine(goal: "open Fixture")
+        guard case .finished(.failed, _) = await run.run() else { Issue.record("Expected ambiguity failure"); return }
+        #expect(desktop.requests.isEmpty)
+        #expect(desktop.executed.isEmpty)
+    }
+
+    @Test(arguments: ["scroll down 0 lines", "scroll up 101 lines", "scroll down and next tab", "open https://example.test", "open Fixture and next tab", "scroll down..", "open Fixture.."])
+    func nonInstantGoalsReachModel(command: String) async throws {
+        let desktop = Desktop()
+        desktop.applications = [.init(name: "Fixture", bundleIdentifier: "test.fixture", applicationURL: URL(fileURLWithPath: "/Applications/Fixture.app"))]
+        let run = try desktop.engine(goal: command)
+        #expect(await run.run() == .finished(.completed, message: "Control completed"))
+        #expect(desktop.requests.count == 1)
+        #expect(desktop.executed.isEmpty)
+    }
+
+    @Test func tryNowDoesNotUseInstantCommands() async throws {
+        let desktop = Desktop()
+        let run = try desktop.engine(goal: "scroll down", isTryNow: true)
+        #expect(await run.run() == .finished(.completed, message: "Control completed"))
+        #expect(desktop.requests.count == 1)
+        #expect(desktop.executed.isEmpty)
+    }
+
+    @Test func instantScrollWithoutObservedEffectReportsUnverifiedWithoutReplanning() async throws {
+        let desktop = Desktop()
+        desktop.effect = .notObserved
+        let run = try desktop.engine(goal: "scroll down")
+        #expect(await run.run() == .finished(.completed, message: "Action sent; effect not verified."))
+        #expect(desktop.requests.isEmpty)
+        #expect(desktop.executed.count == 1)
+        #expect(desktop.audit.count == 1)
+    }
+
+    @Test func instantNextTabUnknownEffectReportsUnverifiedWithoutReplanning() async throws {
+        let desktop = Desktop()
+        desktop.effect = .unknown
+        let run = try desktop.engine(goal: "next tab")
+        guard case let .review(step) = await run.run() else { Issue.record("Expected review"); return }
+        #expect(await run.run(approving: step.id) == .finished(.completed, message: "Action sent; effect not verified."))
+        #expect(desktop.requests.isEmpty)
+        #expect(desktop.executed.count == 1)
+        #expect(desktop.audit.count == 1)
+    }
+
+    @Test(arguments: [ControlEffect.unknown, .notObserved])
+    func instantUnverifiedAppFailsWithoutRetry(effect: ControlEffect) async throws {
+        let desktop = Desktop()
+        desktop.effect = effect
+        desktop.applications = [.init(name: "Safari", bundleIdentifier: "test.safari", applicationURL: URL(fileURLWithPath: "/Applications/Safari.app"))]
+        let run = try desktop.engine(goal: "open Safari")
+        guard case let .review(step) = await run.run() else { Issue.record("Expected review"); return }
+        let failed = ControlRunEngine.Outcome.finished(.failed, message: "App launch could not be verified.")
+        #expect(await run.run(approving: step.id) == failed)
+        #expect(await run.run(approving: step.id) == failed)
+        #expect(await run.sessionState().result == .failed)
+        #expect(desktop.requests.isEmpty)
+        #expect(desktop.streamRequests == 0)
+        #expect(desktop.executed.count == 1)
+        #expect(desktop.audit.count == 1)
+    }
+
+    @Test func instantAppAlreadyActiveCompletes() async throws {
+        let desktop = Desktop()
+        desktop.effect = .alreadySatisfied
+        desktop.applications = [.init(name: "Safari", bundleIdentifier: "test.safari", applicationURL: URL(fileURLWithPath: "/Applications/Safari.app"))]
+        let run = try desktop.engine(goal: "open Safari")
+        guard case let .review(step) = await run.run() else { Issue.record("Expected review"); return }
+        #expect(await run.run(approving: step.id) == .finished(.completed, message: "Control completed"))
+        #expect(desktop.requests.isEmpty)
+        #expect(desktop.executed.count == 1)
+    }
+
+    @Test func instantReviewCanBeCancelled() async throws {
+        let desktop = Desktop()
+        let run = try desktop.engine(goal: "next tab")
+        guard case let .review(step) = await run.run() else { Issue.record("Expected review"); return }
+        let cancelled = await run.cancel()
+        #expect(await run.run(approving: step.id) == cancelled)
+        #expect(desktop.executed.isEmpty)
+        #expect(desktop.requests.isEmpty)
+    }
+
     @Test func answeredClarificationStillBelowFloorFailsWithoutReviewOrExecution() async throws {
         let desktop = Desktop()
         desktop.decide = { _ in (.execute(self.click(confidence: 0.3), finishes: true), self.choices) }
@@ -564,7 +746,10 @@ struct ControlRunEngineTests {
 
 @MainActor
 private final class Desktop {
+    var applications: [InstalledDesktopApplication] = []
     var requests: [ControlRunEngine.PlanRequest] = []
+    var streamRequests = 0
+    var hints: [String] = []
     var executed: [(step: ControlPlanStep, approved: Bool)] = []
     var audit: [ControlAuditEntry] = []
     var pauses: [Duration] = []
@@ -579,13 +764,17 @@ private final class Desktop {
               focusedRole: "", focusedValue: "", isProtected: false, observations: observations, elements: elements)
     }
 
-    func engine(goal: String, isTryNow: Bool = false, audit store: ControlAuditStore? = nil) throws -> ControlRunEngine {
+    func engine(goal: String, isTryNow: Bool = false, mode: ControlExecutionMode = .drive, useStream: Bool = false, audit store: ControlAuditStore? = nil) throws -> ControlRunEngine {
         try .init(
-            cycle: .init(goal: goal), isTryNow: isTryNow, mode: .drive,
+            cycle: .init(goal: goal), installedApplications: applications, isTryNow: isTryNow, mode: mode,
             plan: { request in
                 self.requests.append(request)
                 return try await self.decide(request)
             },
+            streamPlan: useStream ? { _ in
+                self.streamRequests += 1
+                return AsyncThrowingStream { $0.finish() }
+            } : nil,
             capture: { try self.read() },
             execute: { step, approved, checkDispatch in
                 try await AXDesktopController.prepareForDispatch(checkDispatch: checkDispatch) {
@@ -601,6 +790,7 @@ private final class Desktop {
                 return entry
             },
             pause: { self.pauses.append($0) },
+            onGuideHint: { self.hints.append($0) },
             audit: store
         )
     }
