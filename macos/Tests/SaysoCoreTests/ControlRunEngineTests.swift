@@ -31,7 +31,7 @@ struct ControlRunEngineTests {
         #expect(decoded.planningSource == .deterministic)
     }
 
-    @Test(arguments: ["scroll up", "scroll down", "scroll up 3 lines", "scroll down 100 lines", "next tab", "Scroll down.", "Next tab!"])
+    @Test(arguments: ["scroll up", "scroll down", "scroll up a bit", "scroll down a bit", "scroll up 3 lines", "scroll down 100 lines", "next tab", "Scroll down.", "Next tab!"])
     func instantCommandsBypassModelAndComplete(command: String) async throws {
         let desktop = Desktop()
         desktop.effect = .observed
@@ -171,6 +171,23 @@ struct ControlRunEngineTests {
         guard case let .review(step) = await run.run() else { Issue.record("Expected review"); return }
         #expect(await run.run(approving: step.id) == .finished(.completed, message: "Action sent; effect not verified."))
         #expect(desktop.requests.isEmpty)
+        #expect(desktop.executed.count == 1)
+        #expect(desktop.audit.count == 1)
+    }
+
+    @Test(arguments: [ControlEffect.unknown, .notObserved])
+    func instantUnverifiedAppFailsWithoutRetry(effect: ControlEffect) async throws {
+        let desktop = Desktop()
+        desktop.effect = effect
+        desktop.applications = [.init(name: "Safari", bundleIdentifier: "test.safari", applicationURL: URL(fileURLWithPath: "/Applications/Safari.app"))]
+        let run = try desktop.engine(goal: "open Safari")
+        guard case let .review(step) = await run.run() else { Issue.record("Expected review"); return }
+        let failed = ControlRunEngine.Outcome.finished(.failed, message: "App launch could not be verified.")
+        #expect(await run.run(approving: step.id) == failed)
+        #expect(await run.run(approving: step.id) == failed)
+        #expect(await run.sessionState().result == .failed)
+        #expect(desktop.requests.isEmpty)
+        #expect(desktop.streamRequests == 0)
         #expect(desktop.executed.count == 1)
         #expect(desktop.audit.count == 1)
     }

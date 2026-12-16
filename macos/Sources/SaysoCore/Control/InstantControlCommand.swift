@@ -9,7 +9,7 @@ enum InstantControlCommand {
             command = command.trimmingCharacters(in: .whitespacesAndNewlines)
         }
         let lower = command.lowercased()
-        if ["scroll up", "scroll down", "next tab"].contains(lower) { return command }
+        if ["scroll up", "scroll down", "scroll up a bit", "scroll down a bit", "next tab"].contains(lower) { return command }
         let words = lower.split(separator: " ")
         if words.count == 4, words[0] == "scroll", ["up", "down"].contains(words[1]),
            ["line", "lines"].contains(words[3]),

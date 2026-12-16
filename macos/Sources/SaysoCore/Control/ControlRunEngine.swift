@@ -433,6 +433,10 @@ public final class ControlRunEngine {
                 guard updated.canRunAction else { return stopped(entry.result, state: updated) }
                 if generation == takeoverGeneration { onStatus(entry.result) }
                 if isInstant, entry.effect == .unknown || entry.effect == .notObserved {
+                    if case .activateApplication = step.action {
+                        await session.fail()
+                        return finish(.failed, "App launch could not be verified.")
+                    }
                     return await complete("Action sent; effect not verified.")
                 }
                 if ControlCycleCompletion.shouldComplete(after: step.action, effect: entry.effect, goal: cycle.goal)
