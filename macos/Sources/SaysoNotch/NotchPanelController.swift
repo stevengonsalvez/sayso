@@ -629,8 +629,8 @@ private struct VoiceWorkspaceContent: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(model.settings.mode == .dictation ? SaysoPalette.cobalt : SaysoPalette.amberDark)
-                .disabled((model.settings.mode == .control && !model.settings.desktopControlEnabled)
-                    || (!model.transcriber.canStop && !model.transcriber.canStart))
+                .disabled(!model.transcriber.canStop && (!model.transcriber.canStart
+                    || (model.settings.mode == .control && !model.settings.desktopControlEnabled)))
             }
 
             Button(action: collapse) {

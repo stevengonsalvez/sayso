@@ -2643,7 +2643,7 @@ final class SaysoAppModel: ObservableObject {
         if enabled {
             startAutomation()
             permissions.refresh()
-            controlStatus = settings.desktopControlEnabled ? "Ready" : "Could not enable Desktop Control."
+            controlStatus = settings.desktopControlEnabled ? "Desktop Control enabled." : "Could not enable Desktop Control."
         } else {
             discardControlLiveVoice(cancelTask: false)
             automation.stop()
