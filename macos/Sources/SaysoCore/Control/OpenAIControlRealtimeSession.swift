@@ -8,6 +8,17 @@ public struct ControlRealtimeProposal: Equatable, Sendable {
         self.id = id
         self.goal = goal
     }
+
+    static func acceptsGoal(_ goal: String) -> Bool {
+        guard !goal.isEmpty, goal.utf8.count <= 512, !goal.contains("://"),
+              !goal.utf8.contains(where: { $0 < 32 || $0 == 127 }) else { return false }
+        return !goal.unicodeScalars.contains { scalar in
+            return switch scalar.value {
+            case 0x061C, 0x200E ... 0x200F, 0x202A ... 0x202E, 0x2066 ... 0x2069: true
+            default: false
+            }
+        }
+    }
 }
 
 public enum ControlRealtimeTaskResult: String, Sendable {
@@ -308,8 +319,7 @@ public final class OpenAIControlRealtimeSession {
               let fields = try JSONSerialization.jsonObject(with: Data(arguments.utf8)) as? [String: String],
               fields.count == 1, let rawGoal = fields["goal"] else { throw RealtimeError.invalidEvent }
         let goal = rawGoal.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !goal.isEmpty, goal.utf8.count <= 512, !goal.contains("://"),
-              !goal.utf8.contains(where: { $0 < 32 || $0 == 127 }) else { throw RealtimeError.invalidEvent }
+        guard ControlRealtimeProposal.acceptsGoal(goal) else { throw RealtimeError.invalidEvent }
         guard !handledCalls.contains(id), handledCalls.count < 40 else { throw RealtimeError.invalidEvent }
         handledCalls.insert(id)
         pendingCall = id

@@ -10,26 +10,43 @@ import Testing
         guard let directory = ProcessInfo.processInfo.environment["SAYSO_CONTROL_RENDER_DIR"],
               !directory.isEmpty else { return }
 
-        var preview = ControlLiveVoicePreview()
-        let session = try #require(preview.begin(enabled: true, microphoneConsent: true))
-        preview.started(session)
-        preview.offer(.init(id: "fixture-review", goal: "Scroll down in the sample workspace"), session: session)
-        #expect(preview.phase == .review)
-        let live = ControlLiveVoiceOptions(
-            enabled: .constant(true), controlEnabled: true, canStart: false, preview: preview,
-            targetName: "Fixture App", start: { _ in }, decline: {}, stop: {}, submit: {}
-        )
+        let live = try review(goal: "Scroll down in the sample workspace")
         let before = try render(live: nil)
         let after = try render(live: live)
-        #expect(before != after)
+        #expect(before.png != after.png)
 
         let output = URL(fileURLWithPath: directory, isDirectory: true)
         try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
-        try before.write(to: output.appendingPathComponent("control-live-before.png"), options: .atomic)
-        try after.write(to: output.appendingPathComponent("control-live-after.png"), options: .atomic)
+        try before.png.write(to: output.appendingPathComponent("control-live-before.png"), options: .atomic)
+        try after.png.write(to: output.appendingPathComponent("control-live-after.png"), options: .atomic)
     }
 
-    private func render(live: ControlLiveVoiceOptions?) throws -> Data {
+    @Test func longProposalRendersItsFinalWordsAtCommandCardWidth() throws {
+        let prefix = String(repeating: "Review WIDE SAMPLE ROW ", count: 20)
+        let first = try render(live: review(goal: prefix + "LAST WORDS 1111"))
+        let second = try render(live: review(goal: prefix + "LAST WORDS 8888"))
+        let short = try render(live: review(goal: "LAST WORDS 1111"))
+
+        #expect(first.height > short.height)
+        #expect(first.height == second.height)
+        // The two fixtures vary only in the tail, so a clipped tail would render identical pixels.
+        #expect(first.png != second.png)
+    }
+
+    private func review(goal: String) throws -> ControlLiveVoiceOptions {
+        var preview = ControlLiveVoicePreview()
+        let session = try #require(preview.begin(enabled: true, microphoneConsent: true))
+        preview.started(session)
+        preview.offer(.init(id: "fixture-review", goal: goal), session: session)
+        #expect(preview.phase == .review)
+        #expect(preview.text == goal)
+        return ControlLiveVoiceOptions(
+            enabled: .constant(true), controlEnabled: true, canStart: false, preview: preview,
+            targetName: "Fixture App", start: { _ in }, decline: {}, stop: {}, submit: {}
+        )
+    }
+
+    private func render(live: ControlLiveVoiceOptions?) throws -> (png: Data, height: Int) {
         let content = VStack(alignment: .leading, spacing: 18) {
             ControlCommandCard(
                 desktopEnabled: .constant(true), localAccessEnabled: .constant(false), mode: .constant(.drive),
@@ -48,6 +65,6 @@ import Testing
         view.cacheDisplay(in: view.bounds, to: bitmap)
         let png = try #require(bitmap.representation(using: .png, properties: [:]))
         #expect(png.count > 3_000)
-        return png
+        return (png, bitmap.pixelsHigh)
     }
 }

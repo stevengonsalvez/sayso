@@ -3324,6 +3324,12 @@ final class SaysoAppModel: ObservableObject {
         return target == app.flatMap(ControlLiveTarget.init)
     }
 
+    private func closeLiveVoiceIfTargetChanged(to app: NSRunningApplication) {
+        guard controlLiveVoiceTarget != nil, !matchesControlLiveVoiceTarget(app) else { return }
+        discardControlLiveVoice(cancelTask: false)
+        controlStatus = "Live voice target changed. Start a new preview."
+    }
+
     func relaunchApp() {
         let bundleURL = Bundle.main.bundleURL
         let process = Process()
@@ -3846,6 +3852,7 @@ final class SaysoAppModel: ObservableObject {
         if let bundleIdentifier = step.action.validatedNextTargetBundleIdentifier,
            target.bundleIdentifier != bundleIdentifier { return }
         desktop.target = target
+        closeLiveVoiceIfTargetChanged(to: target)
     }
 
     private func requestControlCancellation(_ run: ControlRunEngine, status: String) {
@@ -3885,11 +3892,7 @@ final class SaysoAppModel: ObservableObject {
                 if self.lastExternalApplication?.processIdentifier != app.processIdentifier {
                     self.controlGuide.hide()
                 }
-                if self.controlLiveVoice.phase != .running,
-                   self.controlLiveVoiceTarget != nil, !self.matchesControlLiveVoiceTarget(app) {
-                    self.discardControlLiveVoice()
-                    self.controlStatus = "Live voice target changed. Start a new preview."
-                }
+                self.closeLiveVoiceIfTargetChanged(to: app)
                 self.lastExternalApplication = app
             }
         }
@@ -5436,23 +5439,25 @@ private struct ControlWorkspace: View {
                 }
 
                 ControlCommandCard(
-                    desktopEnabled: Binding(get: { model.settings.desktopControlEnabled }, set: model.setAutomation),
+                    desktopEnabled: Binding(get: { model.settings.desktopControlEnabled },
+                                            set: { model.setAutomation($0) }),
                     localAccessEnabled: Binding(get: { model.settings.controlLocalAccessEnabled },
-                                                set: model.setControlLocalAccess),
-                    mode: Binding(get: { model.settings.controlExecutionMode }, set: model.setControlExecutionMode),
+                                                set: { model.setControlLocalAccess($0) }),
+                    mode: Binding(get: { model.settings.controlExecutionMode },
+                                  set: { model.setControlExecutionMode($0) }),
                     command: $command, isPaused: model.isControlPaused, isLive: model.isControlLiveVoiceActive,
-                    capture: model.captureDesktop, verify: model.runSafeDemoControl,
-                    run: { _ = model.runControl(command) }, resume: model.resumeControl,
+                    capture: { model.captureDesktop() }, verify: { model.runSafeDemoControl() },
+                    run: { _ = model.runControl(command) }, resume: { model.resumeControl() },
                     cancel: { model.cancelControl() },
                     liveOptions: ControlLiveVoiceOptions(
                         enabled: Binding(get: { model.settings.controlLiveVoicePreviewEnabled },
-                                         set: model.setControlLiveVoicePreview),
+                                         set: { model.setControlLiveVoicePreview($0) }),
                         controlEnabled: model.settings.desktopControlEnabled,
                         canStart: model.canStartControlLiveVoice, preview: model.controlLiveVoice,
                         targetName: model.controlLiveVoiceTargetName,
                         start: { model.startControlLiveVoice(microphoneConsent: $0) },
-                        decline: model.declineControlLiveVoice,
-                        stop: { model.discardControlLiveVoice() }, submit: model.submitControlLiveVoice
+                        decline: { model.declineControlLiveVoice() },
+                        stop: { model.discardControlLiveVoice() }, submit: { model.submitControlLiveVoice() }
                     )
                 )
 

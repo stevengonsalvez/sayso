@@ -101,9 +101,10 @@ struct ControlLiveVoiceOptions: View {
                         .foregroundStyle(SaysoPalette.muted)
                 }
                 if !preview.text.isEmpty {
-                    Text(preview.text)
+                    Text(verbatim: preview.text)
+                        .lineLimit(preview.phase == .review ? nil : 4)
+                        .fixedSize(horizontal: false, vertical: preview.phase == .review)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .lineLimit(4)
                         .padding(10)
                         .background(SaysoPalette.brandNavyWell, in: RoundedRectangle(cornerRadius: 8))
                 }

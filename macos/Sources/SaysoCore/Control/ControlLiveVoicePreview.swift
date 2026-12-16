@@ -35,7 +35,7 @@ public struct ControlLiveVoicePreview: Equatable, Sendable {
     }
 
     public mutating func offer(_ task: ControlRealtimeProposal, session id: UUID) {
-        guard isCurrent(id), phase == .listening else { return }
+        guard isCurrent(id), phase == .listening, ControlRealtimeProposal.acceptsGoal(task.goal) else { return }
         proposal = task
         text = task.goal
         phase = .review

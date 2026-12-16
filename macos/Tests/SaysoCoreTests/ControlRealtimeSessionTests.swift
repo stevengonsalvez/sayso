@@ -12,6 +12,29 @@ struct ControlRealtimeSessionTests {
     }
 
     @MainActor
+    @Test(arguments: ["\u{202E}", "\u{2067}", "\u{200F}"])
+    func bidiControlsCloseSessionBeforeReview(control: String) async throws {
+        let socket = FixtureRealtimeSocket()
+        let realtime = OpenAIControlRealtimeSession(socket: socket)
+        var proposals: [ControlRealtimeProposal] = []
+        var failure: String?
+        realtime.start(onReady: {}, onProposal: { proposals.append($0) }, onFeedback: { _ in }, onEnd: { failure = $0 })
+        defer { realtime.stop() }
+
+        try await waitUntil { socket.count("session.update") == 1 }
+        socket.event(#"{"type":"session.updated"}"#)
+        socket.speech("bidi-input")
+        try await waitUntil { socket.count("response.create") == 1 }
+        socket.created("bidi-response")
+        socket.done("bidi-response", call: "bidi-call", goal: "review \(control)sample")
+
+        try await waitUntil { failure != nil }
+        #expect(proposals.isEmpty)
+        #expect(socket.closes == 1)
+        #expect(socket.count("conversation.item.create") == 0)
+    }
+
+    @MainActor
     @Test func handshakeEndsWithoutSessionUpdate() async throws {
         let socket = FixtureRealtimeSocket()
         let realtime = OpenAIControlRealtimeSession(socket: socket, handshakeLimit: .milliseconds(20))
@@ -145,6 +168,33 @@ struct ControlRealtimeSessionTests {
         #expect(submitted == ["scroll down"])
         #expect(socket.opens == 1)
         #expect(failure == nil)
+    }
+
+    @MainActor
+    @Test func closingDuringApprovedTaskDropsResultFeedback() async throws {
+        let socket = FixtureRealtimeSocket()
+        let realtime = OpenAIControlRealtimeSession(socket: socket)
+        var proposal: ControlRealtimeProposal?
+        realtime.start(onReady: {}, onProposal: { proposal = $0 }, onFeedback: { _ in }, onEnd: { _ in })
+        defer { realtime.stop() }
+
+        try await waitUntil { socket.count("session.update") == 1 }
+        socket.event(#"{"type":"session.updated"}"#)
+        socket.speech("fixture-input")
+        try await waitUntil { socket.count("response.create") == 1 }
+        socket.created("fixture-response")
+        socket.done("fixture-response", call: "fixture-call", goal: "open Fixture App")
+        try await waitUntil { proposal != nil }
+        let approved = try #require(proposal)
+
+        realtime.stop()
+        realtime.complete(approved, result: .completed)
+        realtime.audioSink(Data([0, 1]))
+        await Task.yield()
+        #expect(socket.closes == 1)
+        #expect(socket.count("response.create") == 1)
+        #expect(socket.count("input_audio_buffer.append") == 0)
+        #expect(socket.count("conversation.item.create") == 0)
     }
 
     @MainActor
