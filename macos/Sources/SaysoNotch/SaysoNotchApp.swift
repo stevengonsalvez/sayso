@@ -134,6 +134,7 @@ final class SaysoAppModel: ObservableObject {
     @Published var settings: SaysoSettings
     @Published var lastTranscript: Transcript?
     @Published var controlStatus = "Ready"
+    @Published private(set) var isControlPaused = false
     @Published var currentSnapshot: DesktopSnapshot?
     @Published var controlEntries: [ControlAuditEntry] = []
     @Published var pendingControlStep: ControlPlanStep?
@@ -291,6 +292,7 @@ final class SaysoAppModel: ObservableObject {
     private let hotKeyEngine = HotKeyEngine()
     private let controlFnHotKeyEngine = HotKeyEngine()
     private let shortcutManager = SaysoShortcutManager()
+    private var hasRegisteredControlChord = false
     private let notch: NotchPanelController
     private var controlKeyDownTime: Date?
     private let launchDate = Date()
@@ -337,11 +339,24 @@ final class SaysoAppModel: ObservableObject {
         return installer
     }()
     private var transcriberChangeObserver: AnyCancellable?
+    private lazy var controlInputMonitor = ControlInputMonitor(
+        awaitingUserDecision: { [weak self] in
+            guard let self else { return false }
+            return self.pendingControlStep != nil || self.controlRun?.isAwaitingClarification == true
+        },
+        clarificationHotKey: { [weak self] in
+            guard let self, self.controlRun?.isAwaitingClarification == true,
+                  self.controlHotKey.isFnKey || self.hasRegisteredControlChord else { return nil }
+            return self.controlHotKey
+        },
+        onSignal: { [weak self] in self?.handleControlInput($0) }
+    )
     private var controlRun: ControlRunEngine?
+    private let controlGuide = ControlGuidePanel()
     private var controlExecutionTask: Task<Void, Never>?
     private var controlPreparationTask: Task<Void, Never>?
     private var controlPreparationID: UUID?
-    private var controlTryNowArmed = false
+    private var controlTryNowMode: ControlExecutionMode?
     private var controlReadinessTask: Task<Void, Never>?
     private var controlReadinessID: UUID?
     private var historyAudioTask: Task<Void, Never>?
@@ -833,7 +848,7 @@ final class SaysoAppModel: ObservableObject {
         ) {
             controlFnHotKeyEngine.start(for: .fnKey)
         }
-        shortcutManager.register(action: .control, hotKey: controlHotKey)
+        hasRegisteredControlChord = shortcutManager.register(action: .control, hotKey: controlHotKey)
         shortcutManager.register(action: .toggleNotch, hotKey: toggleNotchHotKey)
     }
 
@@ -908,7 +923,7 @@ final class SaysoAppModel: ObservableObject {
             transcriber.stop()
             return
         }
-        controlTryNowArmed = false
+        controlTryNowMode = nil
         if settings.mode == .control {
             startOrStopDictation()
             return
@@ -925,6 +940,10 @@ final class SaysoAppModel: ObservableObject {
     }
 
     func startControlTryNow() {
+        guard controlTryNowAllowedInMode else {
+            controlStatus = controlTryNowReadiness
+            return
+        }
         guard transcriber.canStart, !isStartingDictation, controlReadinessTask == nil else { return }
         switch ControlTryNowPolicy.readinessIssue(
             mode: settings.mode,
@@ -935,7 +954,7 @@ final class SaysoAppModel: ObservableObject {
             controlStatus = "Choose Control before Try now. Nothing executed."
             return
         case .enableDesktopControl:
-            controlStatus = "Try now needs Desktop Control enabled in Settings. Nothing executed."
+            controlStatus = "Try now needs Desktop Control enabled in the Control pane. Nothing executed."
             return
         case .accessibilityPermission:
             controlStatus = "Try now needs Accessibility permission. Nothing executed."
@@ -945,6 +964,7 @@ final class SaysoAppModel: ObservableObject {
             break
         }
         controlStatus = "Checking Jev credential readiness..."
+        let mode = settings.controlExecutionMode
         isCheckingControlTryNowReadiness = true
         let readinessID = UUID()
         controlReadinessID = readinessID
@@ -965,22 +985,40 @@ final class SaysoAppModel: ObservableObject {
                   self.controlReadinessID == readinessID,
                   self.settings.mode == .control else { return }
             guard self.settings.desktopControlEnabled,
+                  self.settings.controlExecutionMode == mode,
                   AXIsProcessTrusted(),
                   self.transcriber.canStart else {
                 self.controlStatus = "Try now readiness changed. Nothing executed."
                 return
             }
-            self.controlStatus = "Ready. Listening for Open Calculator."
-            self.controlTryNowArmed = true
+            self.controlStatus = self.controlTryNowPreviewsOnly
+                ? "Preview only. Listening for Open Calculator."
+                : "Ready. Listening for Open Calculator."
+            self.controlTryNowMode = mode
             if !self.requestDictationStart(onboardingTest: false) {
-                self.controlTryNowArmed = false
+                self.controlTryNowMode = nil
             }
         }
     }
 
+    private var controlTryNowPreviewsOnly: Bool {
+        settings.controlExecutionMode == .dryRun || settings.controlExecutionMode == .guide
+    }
+
+    var controlTryNowTitle: String {
+        if isCheckingControlTryNowReadiness { return "Checking readiness..." }
+        return controlTryNowPreviewsOnly ? "Try now: Preview Open Calculator" : "Try now: Open Calculator"
+    }
+
+    var controlTryNowAllowedInMode: Bool {
+        ControlTryNowPolicy.supportsExecutionMode(settings.controlExecutionMode)
+    }
+
     var controlTryNowReadiness: String {
+        if !controlTryNowAllowedInMode { return "Background cannot open Calculator." }
         if !settings.desktopControlEnabled { return "Enable Desktop Control before trying." }
         if !AXIsProcessTrusted() { return "Accessibility permission required; no action will run." }
+        if controlTryNowPreviewsOnly { return "\(settings.controlExecutionMode.title) previews the action without opening Calculator." }
         if hasTypeSafeKey { return "Ready: Accessibility and Jev credential configured." }
         return "Accessibility ready; Jev credential checked securely at start."
     }
@@ -1498,8 +1536,8 @@ final class SaysoAppModel: ObservableObject {
         }
         guard settings.mode == .dictation else {
             handsFreeCycle.disarm()
-            let isTryNow = controlTryNowArmed
-            controlTryNowArmed = false
+            let tryNowMode = controlTryNowMode
+            controlTryNowMode = nil
             liveInsertion?.discard()
             liveInsertion = nil
             discardTranscriptAudio(transcript)
@@ -1507,7 +1545,11 @@ final class SaysoAppModel: ObservableObject {
             activeRecordingSession = nil
             activeDictationSettings = nil
             dictationDestination = nil
-            runControl(transcript.text, isTryNow: isTryNow)
+            if let tryNowMode, tryNowMode != settings.controlExecutionMode {
+                controlStatus = "Control mode changed. Start Try now again."
+                return
+            }
+            runControl(transcript.text, isTryNow: tryNowMode != nil)
             return
         }
         if let current = lastTranscript {
@@ -2267,6 +2309,60 @@ final class SaysoAppModel: ObservableObject {
         objectWillChange.send()
     }
 
+    func selectControlPlanner(_ value: String) throws {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        let selected = try ControlPlannerModel(parsing: trimmed)
+        let previous = try? ControlPlannerModel(setting: settings.controlPlannerModel)
+        if selected.apiKeyServiceIdentifier != previous?.apiKeyServiceIdentifier {
+            settings.controlPlannerCloudConsentProvider = nil
+        }
+        settings.controlPlannerModel = trimmed
+        settingsStore.save(settings)
+        if selected != previous, let run = controlRun, run.usesModelStream {
+            requestControlCancellation(run, status: "Control planner changed.")
+        }
+    }
+
+    static func permitsControlPlannerAXUpload(_ planner: ControlPlannerModel, settings: SaysoSettings) -> Bool {
+        guard let provider = planner.apiKeyServiceIdentifier,
+              settings.controlPlannerCloudConsentProvider == provider,
+              let active = try? ControlPlannerModel(setting: settings.controlPlannerModel) else { return false }
+        return active.apiKeyServiceIdentifier == provider
+    }
+
+    static func controlStreamPlanner(
+        for planner: ControlPlannerModel,
+        settings: @escaping () throws -> SaysoSettings,
+        open: @escaping (ControlRunEngine.PlanRequest, Bool) throws -> AsyncThrowingStream<String, Error>
+    ) -> ControlRunEngine.StreamPlanner? {
+        guard planner.vendor != .jev else { return nil }
+        return { request in
+            let cloudConsent = Self.permitsControlPlannerAXUpload(planner, settings: try settings())
+            guard !planner.requiresAPIKey || cloudConsent else {
+                throw SaysoError.unavailable("Allow AX text sharing for the selected Control provider.")
+            }
+            return try open(request, cloudConsent)
+        }
+    }
+
+    func setControlPlannerAXConsent(_ allowed: Bool, for planner: ControlPlannerModel) {
+        guard let provider = planner.apiKeyServiceIdentifier,
+              let active = try? ControlPlannerModel(setting: settings.controlPlannerModel),
+              active.apiKeyServiceIdentifier == provider else { return }
+        settings.controlPlannerCloudConsentProvider = allowed ? provider : nil
+        settingsStore.save(settings)
+        if !allowed, let run = controlRun, run.usesModelStream {
+            requestControlCancellation(run, status: "Control planner AX sharing turned off.")
+        }
+    }
+
+    func controlPlannerKey(for planner: ControlPlannerModel) -> String? {
+        guard let service = planner.apiKeyServiceIdentifier,
+              let key = secrets.secret(named: service)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !key.isEmpty else { return nil }
+        return key
+    }
+
     func addPronunciation(_ entry: SaysoPronunciationEntry) {
         settings.pronunciations.append(entry)
         save()
@@ -2446,6 +2542,7 @@ final class SaysoAppModel: ObservableObject {
             startAutomation()
         } else {
             automation.stop()
+            controlGuide.hide()
             clearPendingControlStep()
             controlPreparationTask?.cancel()
             controlPreparationTask = nil
@@ -2453,6 +2550,14 @@ final class SaysoAppModel: ObservableObject {
             endControl(.cancelled, message: "Desktop control disabled.")
             if let run = controlRun { requestControlCancellation(run, status: "Desktop control disabled.") }
         }
+        save()
+    }
+
+    func setControlExecutionMode(_ mode: ControlExecutionMode) {
+        guard mode != settings.controlExecutionMode else { return }
+        controlGuide.hide()
+        if controlRun != nil || controlPreparationTask != nil { cancelControl() }
+        settings.controlExecutionMode = mode
         save()
     }
 
@@ -2854,7 +2959,7 @@ final class SaysoAppModel: ObservableObject {
 
     private func desktopControlEnabled() -> Bool {
         guard settings.desktopControlEnabled else {
-            controlStatus = "Enable desktop control in Settings before acting."
+            controlStatus = "Enable Desktop Control in the Control pane before acting."
             return false
         }
         return true
@@ -2912,6 +3017,7 @@ final class SaysoAppModel: ObservableObject {
             controlStatus = "Try now expected Open Calculator."
             return
         }
+        guard !isControlPaused else { return }
         if let run = controlRun, run.isAwaitingClarification, controlExecutionTask == nil {
             do {
                 if try run.answerClarification(command) {
@@ -2931,10 +3037,22 @@ final class SaysoAppModel: ObservableObject {
             controlStatus = "Control command already active."
             return
         }
+        controlGuide.hide()
         do {
             let target = try controlTarget()
+            let mode = settings.controlExecutionMode
             let cycle = try JevControlRunState(goal: command)
             _ = try ControlRunEngine.validatedCalculatorTask(for: cycle)
+            guard controlInputMonitor.start() else {
+                permissions.refresh()
+                if permissions.states[.inputMonitoring] == .granted {
+                    controlStatus = "Input monitoring could not start. Try reopening Sayso."
+                } else {
+                    controlStatus = "Allow Sayso under Input Monitoring in System Settings, then run again."
+                    Task { await permissions.request(.inputMonitoring) }
+                }
+                return
+            }
             let preparationID = UUID()
             controlPreparationID = preparationID
             controlStatus = "Preparing control command"
@@ -2956,10 +3074,14 @@ final class SaysoAppModel: ObservableObject {
                 guard self.controlRun == nil else { return }
                 do {
                     let run = try self.makeControlRun(
-                        cycle: cycle, target: target, applications: applications, isTryNow: isTryNow
+                        cycle: cycle, target: target, applications: applications, isTryNow: isTryNow, mode: mode
                     )
                     self.controlRun = run
-                    self.executeControlRun(run)
+                    if self.isControlPaused {
+                        run.pauseForUserTakeover()
+                    } else {
+                        self.executeControlRun(run)
+                    }
                 } catch {
                     self.controlStatus = error.localizedDescription
                     self.finishControlRun(.failed)
@@ -2970,23 +3092,22 @@ final class SaysoAppModel: ObservableObject {
         }
     }
 
-    func approvePendingControl() {
+    func approvePendingControl(stepID: UUID) {
+        guard !isControlPaused, pendingControlStep?.id == stepID,
+              let run = controlRun, run.pendingReviewID == stepID else { return }
         guard desktopControlEnabled() else {
             clearPendingControlStep()
-            if let run = controlRun { requestControlCancellation(run, status: "Desktop control disabled.") }
+            requestControlCancellation(run, status: "Desktop control disabled.")
             return
         }
-        guard let step = pendingControlStep, let run = controlRun else { return }
         clearPendingControlStep()
-        executeControlRun(run, approving: step.id)
+        executeControlRun(run, approving: stepID)
     }
 
-    func discardPendingControl() {
+    func discardPendingControl(stepID: UUID) {
+        guard !isControlPaused, pendingControlStep?.id == stepID,
+              let run = controlRun, run.pendingReviewID == stepID else { return }
         clearPendingControlStep()
-        guard let run = controlRun else {
-            controlStatus = "Action discarded"
-            return
-        }
         requestControlCancellation(run, status: "Action discarded")
     }
 
@@ -3008,14 +3129,21 @@ final class SaysoAppModel: ObservableObject {
     private func startControlModule() {
         modules.enable("control")
         // Answers are checked against the exact reviewed step inside the coordinator before they reach here.
-        controlCoordinator.onDecision = { [weak self] decision, _ in
+        controlCoordinator.onDecision = { [weak self] decision, _, stepID in
             MainActor.assumeIsolated {
-                if decision == .approved { self?.approvePendingControl() } else { self?.discardPendingControl() }
+                if decision == .approved {
+                    self?.approvePendingControl(stepID: stepID)
+                } else {
+                    self?.discardPendingControl(stepID: stepID)
+                }
             }
         }
         controlAnswerSubscriptions = [
             moduleEvents.subscribe(ControlCancelRequested.self) { [weak self] _ in
                 MainActor.assumeIsolated { self?.cancelControl() }
+            },
+            moduleEvents.subscribe(ControlResumeRequested.self) { [weak self] _ in
+                MainActor.assumeIsolated { self?.resumeControl() }
             },
             moduleEvents.subscribe(ControlClarificationChosen.self) { [weak self] chosen in
                 MainActor.assumeIsolated { self?.runControl(chosen.choice) }
@@ -3023,13 +3151,39 @@ final class SaysoAppModel: ObservableObject {
         ]
     }
 
-    func cancelControl() {
+    private func handleControlInput(_ signal: ControlInputMonitor.Signal) {
+        switch signal {
+        case .takeover:
+            guard !isControlPaused, controlRun != nil || controlPreparationTask != nil else { return }
+            if let run = controlRun, !run.pauseForUserTakeover() { return }
+            isControlPaused = true
+            clearPendingControlStep()
+            controlStatus = "Control paused after keyboard or mouse input."
+            moduleEvents.publish(ControlRunPaused())
+        case .emergencyCancel:
+            cancelControl(status: "Control cancelled by Esc Esc.")
+        case .unavailable:
+            cancelControl(status: "Control cancelled because input monitoring stopped.")
+        }
+    }
+
+    func resumeControl() {
+        guard isControlPaused, desktopControlEnabled() else { return }
+        if let run = controlRun, !run.resumeAfterUserTakeover() { return }
+        isControlPaused = false
+        controlStatus = "Resuming Control"
+        controlCoordinator.plan(reason: "Resuming")
+        if let run = controlRun { executeControlRun(run) }
+    }
+
+    func cancelControl(status: String? = nil) {
+        controlGuide.hide()
         clearPendingControlStep()
         if controlPreparationTask != nil {
             controlPreparationTask?.cancel()
             controlPreparationTask = nil
             controlPreparationID = nil
-            controlStatus = "Control command cancelled."
+            controlStatus = status ?? "Control command cancelled."
             endControl(.cancelled, message: controlStatus)
             return
         }
@@ -3037,31 +3191,58 @@ final class SaysoAppModel: ObservableObject {
             controlStatus = "No active control task"
             return
         }
-        requestControlCancellation(run, status: "Cancellation requested. Current macOS action may still finish.")
+        let message = status ?? "Cancellation requested. Current macOS action may still finish."
+        requestControlCancellation(run, status: message)
     }
 
     private func makeControlRun(
         cycle: JevControlRunState,
         target: NSRunningApplication,
         applications: [InstalledDesktopApplication],
-        isTryNow: Bool
+        isTryNow: Bool,
+        mode: ControlExecutionMode
     ) throws -> ControlRunEngine {
         let desktop = ControlDesktopContext(target: target)
+        var capturedSnapshot: DesktopSnapshot?
+        let planner = try ControlPlannerModel(setting: isTryNow ? nil : settings.controlPlannerModel)
+        let streamPlan = Self.controlStreamPlanner(for: planner, settings: { [weak self] in
+            guard let self else { throw CancellationError() }
+            return self.settings
+        }) { [weak self] request, cloudConsent in
+            guard let self else { throw CancellationError() }
+            let key = planner.requiresAPIKey ? self.controlPlannerKey(for: planner) : nil
+            guard !planner.requiresAPIKey || key != nil else {
+                throw SaysoError.unavailable("Save an API key for the selected Control planner.")
+            }
+            self.controlStatus = "Consulting Control planner..."
+            return ControlModelPlanner(
+                model: planner, apiKey: key, cloudConsent: cloudConsent, mode: request.mode
+            ).lines(goal: request.goal, snapshot: request.snapshot, recentActions: request.recentActions)
+        }
         return try ControlRunEngine(
-            cycle: cycle, installedApplications: applications, isTryNow: isTryNow,
+            cycle: cycle, installedApplications: applications, isTryNow: isTryNow, mode: mode,
             plan: { [weak self] request in
                 guard let self else { throw CancellationError() }
                 return try await self.planWithJevCycle(request, desktop: desktop)
             },
+            streamPlan: streamPlan,
             capture: { [weak self] in
                 guard let self else { throw CancellationError() }
                 let snapshot = try self.controller.capture(application: desktop.target)
+                if mode == .guide { capturedSnapshot = snapshot }
                 self.currentSnapshot = snapshot
                 return (snapshot, desktop.target.bundleIdentifier)
             },
-            execute: { [weak self] step, approved in
+            execute: { [weak self] step, approved, checkDispatch in
                 guard let self else { throw CancellationError() }
-                let entry = try await self.controller.execute(step, approved: approved, targetApplication: desktop.target)
+                if step.planningSource == .model, planner.requiresAPIKey,
+                   !Self.permitsControlPlannerAXUpload(planner, settings: self.settings) {
+                    throw SaysoError.unavailable("Control planner AX sharing turned off.")
+                }
+                let entry = try await self.controller.execute(
+                    step, approved: approved, targetApplication: desktop.target, audit: self.controlAudit,
+                    checkDispatch: checkDispatch, mode: mode
+                )
                 await self.controlAudit.append(entry)
                 self.controlEntries = await self.controlAudit.entries()
                 if !Task.isCancelled {
@@ -3069,8 +3250,21 @@ final class SaysoAppModel: ObservableObject {
                 }
                 return entry
             },
-            onStatus: { [weak self] status in self?.controlStatus = status },
-            onPlanned: { [weak self] reason in self?.controlCoordinator.plan(reason: reason) }
+            onStatus: { [weak self] status in
+                guard let self, !self.isControlPaused else { return }
+                self.controlStatus = status
+            },
+            onPlanned: { [weak self] reason in self?.controlCoordinator.plan(reason: reason) },
+            onGuideHint: { [weak self] reason in
+                guard let self else { throw CancellationError() }
+                guard let capturedSnapshot, !desktop.target.isTerminated,
+                      self.lastExternalApplication?.processIdentifier == desktop.target.processIdentifier else {
+                    throw SaysoError.staleTarget
+                }
+                _ = try self.controller.verify(capturedSnapshot, targetApplication: desktop.target)
+                self.controlGuide.show(reason)
+            },
+            audit: controlAudit
         )
     }
 
@@ -3090,7 +3284,8 @@ final class SaysoAppModel: ObservableObject {
             snapshot: request.snapshot,
             recentActions: request.recentActions,
             installedApplications: request.installedApplications,
-            previous: request.previous
+            previous: request.previous,
+            mode: request.mode
         )
         let decision: JevDecision
         do {
@@ -3112,7 +3307,7 @@ final class SaysoAppModel: ObservableObject {
     }
 
     private func executeControlRun(_ run: ControlRunEngine, approving stepID: UUID? = nil) {
-        guard controlRun === run, controlExecutionTask == nil else { return }
+        guard controlRun === run, controlExecutionTask == nil, !isControlPaused else { return }
         guard desktopControlEnabled() else {
             requestControlCancellation(run, status: "Desktop control disabled.")
             return
@@ -3121,18 +3316,37 @@ final class SaysoAppModel: ObservableObject {
             guard let self else { return }
             let outcome = await run.run(approving: stepID)
             guard !Task.isCancelled, self.controlRun === run else { return }
+            switch outcome {
+            case .review, .paused, .finished(.failed, _):
+                let entries = await self.controlAudit.entries()
+                guard !Task.isCancelled, self.controlRun === run else { return }
+                self.controlEntries = entries
+            default:
+                break
+            }
             self.controlExecutionTask = nil
             switch outcome {
             case let .review(step):
+                guard run.pendingReviewID == step.id else {
+                    self.executeControlRun(run)
+                    return
+                }
                 self.pendingControlStep = step
                 self.controlStatus = "Review required: \(step.reason)"
-                self.controlCoordinator.requestReview(reason: step.reason)
+                self.controlCoordinator.requestReview(reason: step.reason, stepID: step.id)
             case let .clarification(question):
+                guard run.isAwaitingClarification else {
+                    self.executeControlRun(run)
+                    return
+                }
                 self.controlStatus = question.question
                 self.moduleEvents.publish(question)
             case let .finished(result, message):
                 self.controlStatus = message
                 self.finishControlRun(result)
+            case .paused:
+                // Resume may arrive while the cancelled planner is unwinding.
+                if !self.isControlPaused { self.executeControlRun(run) }
             case .unchanged:
                 break
             }
@@ -3148,6 +3362,8 @@ final class SaysoAppModel: ObservableObject {
     /// The only place a Control run is announced as finished; the coordinator ignores later calls for the same run,
     /// so a cancel followed by a late completion cannot show "completed" after the user cancelled.
     private func endControl(_ outcome: ControlRunFinished.Outcome, message: String) {
+        controlInputMonitor.stop()
+        isControlPaused = false
         pendingControlStep = nil
         controlCoordinator.end(outcome, message: message)
     }
@@ -3203,6 +3419,9 @@ final class SaysoAppModel: ObservableObject {
             guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
                   app.bundleIdentifier != ownBundleIdentifier else { return }
             Task { @MainActor [weak self] in
+                if self?.lastExternalApplication?.processIdentifier != app.processIdentifier {
+                    self?.controlGuide.hide()
+                }
                 self?.lastExternalApplication = app
             }
         }
@@ -4632,7 +4851,13 @@ private struct VoiceOutputWorkspace: View {
 private struct ControlWorkspace: View {
     @ObservedObject var model: SaysoAppModel
     @State private var command = ""
-    @State private var jevKeyInput = ""
+    @State private var plannerText = ""
+    @State private var plannerError: String?
+    @State private var plannerKeyInput = ""
+
+    private var selectedPlanner: ControlPlannerModel? {
+        try? ControlPlannerModel(setting: model.settings.controlPlannerModel)
+    }
 
     var body: some View {
         ScrollView {
@@ -4653,25 +4878,85 @@ private struct ControlWorkspace: View {
                     ModePicker(model: model)
                 }
 
-                // TypeSafe / Jev API Key Card
-                SaysoSectionHeader(text: "AI Control Model (Jev-Use)")
-                SaysoApiKeyCard(
-                    providerName: "TypeSafe / Jev",
-                    hasKey: model.hasTypeSafeKey,
-                    apiKeyURL: URL(string: "https://typesafe.ai"),
-                    apiKeyInput: $jevKeyInput,
-                    onSave: {
-                        model.saveTypeSafeKey(jevKeyInput)
-                        jevKeyInput = ""
-                    },
-                    onClear: {
-                        model.removeTypeSafeKey()
+                SaysoSectionHeader(text: "Control planner")
+                SaysoCard {
+                    HStack {
+                        TextField("Planner model", text: $plannerText, prompt: Text("jev or vendor:model"))
+                            .accessibilityLabel("Control planner model")
+                            .onSubmit(savePlanner)
+                        Button("Save Model", action: savePlanner)
                     }
-                )
+                    Text("Use jev or vendor:model with Anthropic, OpenAI, OpenRouter, Gemini, Ollama or LM Studio.")
+                        .font(.caption)
+                        .foregroundStyle(SaysoPalette.muted)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Text("Cloud planners send AX text context to the selected provider. This includes your goal, active app, window title, UI labels, observations, and recent actions.")
+                        .font(.caption)
+                        .foregroundStyle(SaysoPalette.muted)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if let plannerError {
+                        Text(plannerError)
+                            .font(.caption)
+                            .foregroundStyle(SaysoPalette.amber)
+                    }
+                }
+
+                if let selectedPlanner {
+                    if selectedPlanner.vendor == .jev {
+                        SaysoApiKeyCard(
+                            providerName: "TypeSafe / Jev",
+                            hasKey: model.hasTypeSafeKey,
+                            apiKeyURL: URL(string: "https://typesafe.ai"),
+                            apiKeyInput: $plannerKeyInput,
+                            onSave: {
+                                if model.saveTypeSafeKey(plannerKeyInput) { plannerKeyInput = "" }
+                            },
+                            onClear: { model.removeTypeSafeKey() }
+                        )
+                        Text("TypeSafe / Jev receives your Control goal and visible AX context when it plans an action.")
+                            .font(.caption)
+                            .foregroundStyle(SaysoPalette.muted)
+                    } else if let provider = CloudProviderCatalog.all.first(where: {
+                        $0.keychainServiceIdentifier == selectedPlanner.apiKeyServiceIdentifier
+                    }) {
+                        SaysoCard {
+                            Toggle("Allow \(provider.displayName) to receive AX text", isOn: Binding(
+                                get: { SaysoAppModel.permitsControlPlannerAXUpload(selectedPlanner, settings: model.settings) },
+                                set: { model.setControlPlannerAXConsent($0, for: selectedPlanner) }
+                            ))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        SaysoApiKeyCard(
+                            providerName: provider.displayName,
+                            hasKey: model.controlPlannerKey(for: selectedPlanner) != nil,
+                            apiKeyURL: provider.apiKeyURL,
+                            apiKeyInput: $plannerKeyInput,
+                            onSave: {
+                                if model.saveProviderKey(plannerKeyInput, for: provider) { plannerKeyInput = "" }
+                            },
+                            onClear: { model.removeProviderKey(for: provider) }
+                        )
+                        .id(provider.id)
+                        Text("Keys are shared with provider settings.")
+                            .font(.caption)
+                            .foregroundStyle(SaysoPalette.muted)
+                    }
+                }
 
                 SaysoSectionHeader(text: "Command & Actions")
                 SaysoCard {
                     VStack(alignment: .leading, spacing: 14) {
+                        Toggle("Enable Desktop Control", isOn: Binding(
+                            get: { model.settings.desktopControlEnabled },
+                            set: { model.setAutomation($0) }
+                        ))
+                        .toggleStyle(.switch)
+                        .accessibilityIdentifier("settings-desktop-control-toggle")
+
+                        Text("Sayso can move the pointer and press keys in other apps. Risky steps show review cards.")
+                            .font(.caption)
+                            .foregroundStyle(SaysoPalette.muted)
+
                         HStack(spacing: 12) {
                             Button {
                                 model.captureDesktop()
@@ -4691,6 +4976,11 @@ private struct ControlWorkspace: View {
                         }
                         .disabled(!model.settings.desktopControlEnabled)
 
+                        ControlExecutionModePicker(mode: Binding(
+                            get: { model.settings.controlExecutionMode },
+                            set: { model.setControlExecutionMode($0) }
+                        ))
+
                         HStack(spacing: 10) {
                             TextField("e.g. click Settings, scroll down, open Safari...", text: $command)
                                 .onSubmit { model.runControl(command) }
@@ -4702,21 +4992,17 @@ private struct ControlWorkspace: View {
                                         .strokeBorder(LinearGradient(colors: [Color.black.opacity(0.8), Color.white.opacity(0.06)], startPoint: .top, endPoint: .bottom), lineWidth: 1)
                                 )
 
-                            Button {
-                                model.runControl(command)
-                            } label: {
-                                Label("Run", systemImage: "arrow.up.right")
+                            ControlRunButtons(isPaused: model.isControlPaused) {
+                                if model.isControlPaused { model.resumeControl() }
+                                else { model.runControl(command) }
+                            } cancel: {
+                                model.cancelControl()
                             }
-                            .buttonStyle(.borderedProminent)
-                            .tint(SaysoPalette.cobalt)
-
-                            Button("Cancel", role: .cancel) { model.cancelControl() }
-                                .buttonStyle(.bordered)
                         }
                         .disabled(!model.settings.desktopControlEnabled)
 
                         if !model.settings.desktopControlEnabled {
-                            Label("Enable desktop control in Settings before acting.", systemImage: "lock.fill")
+                            Label("Enable Desktop Control above before acting.", systemImage: "lock.fill")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(SaysoPalette.muted)
                         }
@@ -4810,12 +5096,13 @@ private struct ControlWorkspace: View {
                             Label("Review required: \(pending.reason)", systemImage: "exclamationmark.shield")
                                 .foregroundStyle(SaysoPalette.amber)
                             Spacer()
-                            Button("Discard") { model.discardPendingControl() }
-                            Button("Approve") { model.approvePendingControl() }
+                            Button("Discard") { model.discardPendingControl(stepID: pending.id) }
+                            Button("Approve") { model.approvePendingControl(stepID: pending.id) }
                                 .buttonStyle(.borderedProminent)
                                 .tint(SaysoPalette.crimson)
                         }
                     }
+                    .id(pending.id)
                 }
 
                 if !model.controlEntries.isEmpty {
@@ -4855,6 +5142,21 @@ private struct ControlWorkspace: View {
         }
         .background(SaysoPalette.brandNavyDark)
         .navigationTitle("Desktop Control")
+        .onAppear {
+            plannerText = model.settings.controlPlannerModel ?? "jev"
+            plannerError = selectedPlanner == nil ? "Choose a valid Control planner model." : nil
+        }
+    }
+
+    private func savePlanner() {
+        do {
+            try model.selectControlPlanner(plannerText)
+            plannerText = model.settings.controlPlannerModel ?? "jev"
+            plannerKeyInput = ""
+            plannerError = nil
+        } catch {
+            plannerError = error.localizedDescription
+        }
     }
 
     private var statusTint: Color {
@@ -5985,6 +6287,7 @@ private struct SaysoApiKeyCard: View {
                         SecureField("Enter API key...", text: $apiKeyInput)
                     }
                 }
+                .accessibilityLabel("API key")
                 .textFieldStyle(.plain)
                 .padding(8)
                 .background(SaysoPalette.brandNavyWell, in: RoundedRectangle(cornerRadius: 8))
@@ -6006,6 +6309,7 @@ private struct SaysoApiKeyCard: View {
                                 .strokeBorder(SaysoPalette.brandNavyContainer, lineWidth: 0.5)
                         )
                 }
+                .accessibilityLabel(isVisible ? "Hide API key" : "Show API key")
                 .buttonStyle(.plain)
             }
 
