@@ -42,9 +42,14 @@ enum ControlActionPreview {
     }
 
     private static func label(_ name: String?) -> String? {
-        guard let name, !name.isEmpty, name.count <= 64,
-              name.contains(where: { $0.isLetter || $0.isNumber }),
-              name.allSatisfy({ $0.isLetter || $0.isNumber || $0 == " " || $0 == "-" }) else { return nil }
+        guard let name, !name.isEmpty, name.count <= 64 else { return nil }
+        if ["+", "-", "−", "×", "÷", "="].contains(name) { return "“\(name)”" }
+
+        // A suffix can mark a control label. Dots inside the label can expose hosts or filenames.
+        let suffix = ["…", "...", " →"].first { name.hasSuffix($0) } ?? ""
+        let title = name.dropLast(suffix.count)
+        guard title.contains(where: { $0.isLetter || $0.isNumber }),
+              title.allSatisfy({ $0.isLetter || $0.isNumber || " -'’".contains($0) }) else { return nil }
         return "“\(name)”"
     }
 }

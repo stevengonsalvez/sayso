@@ -110,6 +110,24 @@ struct ControlExecutionModeTests {
         #expect(fixture.hints == (mode == .guide ? previews.map(\.1) : []))
     }
 
+    @Test func groundedPreviewPreservesControlPunctuationAndRedactsDestinations() throws {
+        let visible = ["Save…", "Save...", "Don't Save", "Don’t Save", "Sign In →", "+", "−", "×", "÷", "="]
+        let redacted = [
+            "/Users/fixture/private.txt", "https://example.invalid/?q=fixture-private",
+            "fixture@example.invalid", "example.invalid", "Private? fixture",
+        ]
+        for title in visible + redacted {
+            let snapshot = DesktopSnapshot(
+                processIdentifier: 42, applicationName: "Fixture", windowTitle: "Fixture window",
+                focusedRole: "", focusedValue: "", isProtected: false,
+                elements: [.init(id: "button", role: "AXButton", title: title)]
+            )
+            let step = try ControlPlanner.plan(command: "click \(title)", snapshot: snapshot)
+            let preview = ControlActionPreview.instruction(for: step.action, snapshot: snapshot, applications: [])
+            #expect(preview == (visible.contains(title) ? "Click “\(title)”." : "Click the visible control."))
+        }
+    }
+
     @Test(arguments: [ControlExecutionMode.dryRun, .guide, .background])
     func deterministicCalculatorAndFolderCannotBypassMode(mode: ControlExecutionMode) async throws {
         let fixture = Fixture()

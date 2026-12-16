@@ -132,8 +132,8 @@ public enum JevControlBridge {
         let directActions: [CycleOperation: DesktopAction] = [
             .pressReturn: .key(.return, expectedFingerprint: fingerprint),
             .pressEscape: .key(.escape, expectedFingerprint: fingerprint),
-            .scrollDown: .scroll(lines: 6, expectedFingerprint: fingerprint),
-            .scrollUp: .scroll(lines: -6, expectedFingerprint: fingerprint),
+            .scrollDown: .scroll(lines: -6, expectedFingerprint: fingerprint),
+            .scrollUp: .scroll(lines: 6, expectedFingerprint: fingerprint),
         ]
         for (operation, action) in directActions where !mode.allowsPlanning(for: action) {
             operations[operation.rawValue] = nil
