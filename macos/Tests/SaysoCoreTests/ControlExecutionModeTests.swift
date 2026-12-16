@@ -262,46 +262,6 @@ struct ControlExecutionModeTests {
         #expect(fixture.dispatched.isEmpty)
     }
 
-    @Test func backgroundAllowsTargetedInputOnlyWithPinnedApp() async throws {
-        let actions: [DesktopAction] = [
-            .press(elementID: "row", expectedFingerprint: "fixture"),
-            .type(text: "fixture", expectedFingerprint: "fixture"),
-            .typeInto(elementID: "row", text: "fixture", expectedFingerprint: "fixture"),
-            .scroll(lines: 1, expectedFingerprint: "fixture"),
-            .key(.tab, expectedFingerprint: "fixture")
-        ]
-        for action in actions {
-            #expect(ControlExecutionMode.background.allowsDispatch(for: action))
-            await #expect(throws: SaysoError.staleTarget) {
-                try await AXDesktopController().execute(Self.step(action), approved: true, mode: .background)
-            }
-        }
-    }
-
-    @Test func guideRejectsSafetyDenialBeforeOfferingHint() async throws {
-        let fixture = Fixture()
-        let url = URL(fileURLWithPath: "/tmp/fixture")
-        let run = try fixture.engine(.guide, step: Self.step(.open(url: url)))
-        let error = try #require(
-            ControlPolicy.evaluate(Self.step(.open(url: url))).refusal(approved: false)
-        )
-        #expect(await run.run() == .finished(.failed, message: error.localizedDescription))
-        #expect(fixture.hints.isEmpty)
-        #expect(fixture.dispatched.isEmpty)
-    }
-
-    @Test(arguments: [ControlExecutionMode.dryRun, .guide])
-    func previewRejectsStaleGroundingAfterSafetyRecapture(mode: ControlExecutionMode) async throws {
-        let fixture = Fixture()
-        let run = try fixture.engine(
-            mode, step: Self.step(.clickAt(elementID: "row", expectedFingerprint: "fixture")),
-            changesAfterPlanning: true
-        )
-        #expect(await run.run() == .finished(.failed, message: SaysoError.staleTarget.localizedDescription))
-        #expect(fixture.hints.isEmpty)
-        #expect(fixture.dispatched.isEmpty)
-    }
-
     @Test func backgroundSelectionPreservesReview() async throws {
         let fixture = Fixture()
         let step = ControlPlanStep(

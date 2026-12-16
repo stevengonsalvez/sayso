@@ -89,6 +89,16 @@ struct ControlRunEngineTests {
         #expect(desktop.hints == (mode == .guide ? ["Scroll down."] : []))
     }
 
+    @Test func instantGuidePresentsActionableTabInstruction() async throws {
+        let desktop = Desktop()
+        let run = try desktop.engine(goal: "next tab", mode: .guide, useStream: true)
+        #expect(await run.run() == .finished(.completed, message: "Guide: Switch to the next tab."))
+        #expect(desktop.hints == ["Switch to the next tab."])
+        #expect(desktop.requests.isEmpty)
+        #expect(desktop.streamRequests == 0)
+        #expect(desktop.executed.isEmpty)
+    }
+
     @Test func instantBypassesStreamingPlanner() async throws {
         let desktop = Desktop()
         let run = try desktop.engine(goal: "scroll down", useStream: true)
