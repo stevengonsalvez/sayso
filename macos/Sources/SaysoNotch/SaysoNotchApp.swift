@@ -1064,6 +1064,12 @@ final class SaysoAppModel: ObservableObject {
         ControlTryNowPolicy.supportsExecutionMode(settings.controlExecutionMode)
     }
 
+    var missingControlPermission: PermissionKind? {
+        let route = settings.resolvedDictationSettings(forBundleIdentifier: lastExternalApplication?.bundleIdentifier)
+        return NotchControlPrompt.missingPermission(permissions.states, needsSpeech:
+            transcriber.requiresSpeechRecognition(language: route.language, route: route.route))
+    }
+
     var controlTryNowReadiness: String {
         if !controlTryNowAllowedInMode { return "Background cannot open Calculator." }
         if !settings.desktopControlEnabled { return "Enable Desktop Control before trying." }
@@ -2636,6 +2642,8 @@ final class SaysoAppModel: ObservableObject {
         settings.desktopControlEnabled = enabled
         if enabled {
             startAutomation()
+            permissions.refresh()
+            controlStatus = settings.desktopControlEnabled ? "Desktop Control enabled." : "Could not enable Desktop Control."
         } else {
             discardControlLiveVoice(cancelTask: false)
             automation.stop()

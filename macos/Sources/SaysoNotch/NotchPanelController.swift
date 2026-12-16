@@ -354,6 +354,45 @@ private struct FloatingHUD: View {
     }
 }
 
+struct NotchControlPrompt: View {
+    let enabled: Bool
+    let permission: PermissionKind?
+    let tryTitle: String
+    let readiness: String
+    let canTry: Bool
+    let enable: () -> Void
+    let tryNow: () -> Void
+
+    static func missingPermission(_ states: [PermissionKind: PermissionState], needsSpeech: Bool) -> PermissionKind? {
+        var required: [PermissionKind] = [.accessibility, .inputMonitoring, .microphone]
+        if needsSpeech { required.append(.speechRecognition) }
+        return required.first { states[$0] != .granted }
+    }
+
+    var primaryAction: () -> Void { enabled ? tryNow : enable }
+
+    var body: some View {
+        Button(enabled ? tryTitle : "Enable Desktop Control", action: primaryAction)
+            .buttonStyle(.bordered)
+            .tint(SaysoPalette.amber)
+            .controlSize(.small)
+            .disabled(enabled && !canTry)
+            .accessibilityHint(enabled ? "Starts listening for the spoken command Open Calculator" : "Turns on Desktop Control without starting a command")
+        if let permission {
+            Text("Privacy & Security: allow \(permission.displayName)")
+                .font(.caption)
+                .foregroundStyle(SaysoPalette.muted)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+        } else if enabled {
+            Text(readiness)
+                .font(.caption)
+                .foregroundStyle(SaysoPalette.muted)
+                .multilineTextAlignment(.center)
+        }
+    }
+}
+
 private struct VoiceWorkspaceContent: View {
     @ObservedObject var model: SaysoAppModel
     let collapse: () -> Void
@@ -533,18 +572,14 @@ private struct VoiceWorkspaceContent: View {
             )
 
             if model.settings.mode == .control, !statusModel.isControlReview, !isLive, model.transcriber.canStart {
-                Button(model.controlTryNowTitle) {
-                    model.startControlTryNow()
-                }
-                .buttonStyle(.bordered)
-                .tint(SaysoPalette.amber)
-                .controlSize(.small)
-                .disabled(model.isCheckingControlTryNowReadiness || !model.controlTryNowAllowedInMode)
-                .accessibilityHint("Starts listening for the spoken command Open Calculator")
-                Text(model.controlTryNowReadiness)
-                    .font(.caption)
-                    .foregroundStyle(SaysoPalette.muted)
-                    .multilineTextAlignment(.center)
+                NotchControlPrompt(
+                    enabled: model.settings.desktopControlEnabled,
+                    permission: model.missingControlPermission,
+                    tryTitle: model.controlTryNowTitle, readiness: model.controlTryNowReadiness,
+                    canTry: !model.isCheckingControlTryNowReadiness && model.controlTryNowAllowedInMode,
+                    enable: { model.setAutomation(true) },
+                    tryNow: { model.startControlTryNow() }
+                )
             }
 
             if isLive {
@@ -594,7 +629,8 @@ private struct VoiceWorkspaceContent: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(model.settings.mode == .dictation ? SaysoPalette.cobalt : SaysoPalette.amberDark)
-                .disabled(!model.transcriber.canStop && !model.transcriber.canStart)
+                .disabled(!model.transcriber.canStop && (!model.transcriber.canStart
+                    || (model.settings.mode == .control && !model.settings.desktopControlEnabled)))
             }
 
             Button(action: collapse) {
