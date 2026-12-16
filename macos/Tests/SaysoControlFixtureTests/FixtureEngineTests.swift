@@ -22,12 +22,9 @@ import Testing
                 capture: { (self.snapshot, nil) },
                 execute: { step, approved in
                     #expect(approved)
-                    let before = self.snapshot
                     self.executions += 1
                     self.completed = true
-                    return ControlAuditEntry(action: step.action, beforeFingerprint: before.fingerprint,
-                                             afterFingerprint: self.snapshot.fingerprint,
-                                             effect: .observed, result: "Result: completed")
+                    return ControlAuditEntry(step: step, effect: .observed, result: "Result: completed")
                 }
             )
         }
