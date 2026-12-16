@@ -188,7 +188,8 @@ import Testing
 
     @Test func visualClickUsesOneDestinationGrantAndOneExactReview() async throws {
         let fixture = Fixture()
-        let perception = fixture.perception()
+        let audit = ControlAuditStore(fileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
+        let perception = fixture.perception(audit: audit)
         try perception.grantPreview(for: fixture.binding)
         let frame = try #require(try await perception.capture(binding: fixture.binding))
         var sends = 0
@@ -232,6 +233,15 @@ import Testing
         #expect(eventTypes == [.leftMouseDown, .leftMouseUp])
         #expect(routes == [.hid, .hid])
         #expect(fixture.captures == 3)
+        let entries = await audit.entries()
+        #expect(entries.count == 2)
+        #expect(entries.map(\.actionKind) == [.clickAt, .clickAt])
+        #expect(entries.map(\.executionMethod) == [.pointerClick, .unspecified])
+        #expect(entries.allSatisfy { $0.decision?.rule == .pointerReview && $0.effect == .unknown })
+        let log = String(decoding: try JSONEncoder().encode(entries), as: UTF8.self)
+        for marker in ["Fixture control", "fixture:model", "test.sayso.Fixture", "-597.5", "click 40 20"] {
+            #expect(!log.contains(marker))
+        }
     }
 
     @Test func visualApprovalFailsClosedOnPrivateModePixelChangeOrReadOnlyMode() async throws {
@@ -302,6 +312,65 @@ import Testing
             }
         }
         #expect(!dispatched)
+    }
+
+    @Test func policyDeniesRiskyLiveLabelAndRecordsFailedVisualDispatch() async throws {
+        let fixture = Fixture()
+        let audit = ControlAuditStore(fileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
+        let perception = fixture.perception(audit: audit)
+        try perception.grantPreview(for: fixture.binding)
+        let frame = try #require(try await perception.capture(binding: fixture.binding))
+        try await perception.authorizeExport(of: frame, to: "fixture:model")
+        let export = try await perception.startVisualExport(
+            of: frame, to: "fixture:model", targetLabel: "Fixture control", validateAccess: {}
+        ) { _, validate in try validate() }
+        let review = try #require(try await perception.reviewVisualClick(exportID: export, reply: "click 12 13"))
+        fixture.hitLabel = "Delete confidential fixture"
+
+        await #expect(throws: SaysoError.invalidAction("Control safety policy denied this action")) {
+            try await perception.dispatchReviewedVisualClick(reviewID: review.id) { _, _, _, _ in
+                Issue.record("A denied visual target reached the click route")
+            }
+        }
+        let entries = await audit.entries()
+        let failure = try #require(entries.first)
+        #expect(failure.dispatchFailed)
+        #expect(failure.decision?.verdict == .deny)
+        #expect(failure.decision?.rule == .targetNameFloor)
+        #expect(failure.effect == .unknown)
+        #expect(!String(decoding: try JSONEncoder().encode(entries), as: UTF8.self).contains("confidential fixture"))
+    }
+
+    @Test func hardwareMotionAfterVisualApprovalRevokesBeforePosting() async throws {
+        let fixture = Fixture()
+        let perception = fixture.perception()
+        try perception.grantPreview(for: fixture.binding)
+        let frame = try #require(try await perception.capture(binding: fixture.binding))
+        try await perception.authorizeExport(of: frame, to: "fixture:model")
+        let export = try await perception.startVisualExport(
+            of: frame, to: "fixture:model", targetLabel: "Fixture control", validateAccess: {}
+        ) { _, validate in try validate() }
+        let review = try #require(try await perception.reviewVisualClick(exportID: export, reply: "click 12 13"))
+        let event = try #require(CGEvent(source: nil))
+        event.setIntegerValueField(.eventSourceUnixProcessID, value: 0)
+        event.setIntegerValueField(.eventSourceStateID, value: Int64(CGEventSourceStateID.hidSystemState.rawValue))
+        fixture.onCapture = {
+            var input = ControlInputClassifier()
+            for tick in UInt64(1)...3 {
+                event.timestamp = tick
+                if input.observe(ControlInputSample(.mouseMoved, event: event), awaitingDecision: false) == .takeover {
+                    perception.revoke()
+                    return
+                }
+            }
+            Issue.record("Hardware motion after approval should take over")
+        }
+
+        await #expect(throws: ControlVisionError.staleReview) {
+            try await perception.dispatchReviewedVisualClick(reviewID: review.id) { _, _, _, _ in
+                Issue.record("A taken-over review reached the pointer route")
+            }
+        }
     }
 
     @Test func visualReviewBindsToAXHitAndRejectsNewNativeAction() async throws {
@@ -402,6 +471,7 @@ import Testing
         var isFrontmost = true
         var accessibleTarget = false
         var rejectVisualHit: ControlVisionError?
+        var hitLabel: String?
         var permitsDriveAction = true
         var verificationLimit = false
         var white: CGFloat = 0
@@ -411,7 +481,7 @@ import Testing
         var onInspect: (ControlPerception.Verification) async -> Void = { _ in }
         var verifications: [ControlPerception.Verification] = []
 
-        func perception() -> ControlPerception {
+        func perception(audit: ControlAuditStore? = nil) -> ControlPerception {
             ControlPerception(
                 inspect: { _, verification in
                     self.verifications.append(verification)
@@ -442,9 +512,10 @@ import Testing
                 },
                 verifyVisualHit: { _, _, label in
                     if let rejection = self.rejectVisualHit { throw rejection }
-                    return label
+                    return self.hitLabel ?? label
                 },
-                now: { self.instant }
+                now: { self.instant },
+                audit: audit
             )
         }
     }

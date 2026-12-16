@@ -342,7 +342,8 @@ final class SaysoAppModel: ObservableObject {
     private lazy var controlInputMonitor = ControlInputMonitor(
         awaitingUserDecision: { [weak self] in
             guard let self else { return false }
-            return self.visualControl != nil || self.pendingControlStep != nil || self.controlRun?.isAwaitingClarification == true
+            if let visualControl = self.visualControl { return visualControl.awaitsUserDecision() }
+            return self.pendingControlStep != nil || self.controlRun?.isAwaitingClarification == true
         },
         clarificationHotKey: { [weak self] in
             guard let self, self.controlRun?.isAwaitingClarification == true,
@@ -352,7 +353,9 @@ final class SaysoAppModel: ObservableObject {
         onSignal: { [weak self] in self?.handleControlInput($0) }
     )
     private var controlRun: ControlRunEngine?
-    private var visualControl: (id: UUID, cancel: @MainActor () -> Void)?
+    private var visualControl: (
+        id: UUID, awaitsUserDecision: @MainActor () -> Bool, cancel: @MainActor () -> Void
+    )?
     private let controlGuide = ControlGuidePanel()
     private var controlExecutionTask: Task<Void, Never>?
     private var controlPreparationTask: Task<Void, Never>?
@@ -2358,12 +2361,13 @@ final class SaysoAppModel: ObservableObject {
     }
 
     func beginVisualControl(
-        selection: ControlPlannerModel, onCancel: @escaping @MainActor () -> Void
+        selection: ControlPlannerModel, awaitsUserDecision: @escaping @MainActor () -> Bool,
+        onCancel: @escaping @MainActor () -> Void
     ) throws -> UUID {
         try validateVisualPlanner(selection: selection)
         guard visualControl == nil, controlInputMonitor.start() else { throw ControlVisionError.unavailable }
         let id = UUID()
-        visualControl = (id, onCancel)
+        visualControl = (id, awaitsUserDecision, onCancel)
         return id
     }
 

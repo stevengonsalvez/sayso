@@ -100,8 +100,7 @@ public enum ControlWindowCapture {
             }
             throw ControlVisionError.unverifiedPoint
         }
-        guard isVisualTargetFrontmost(binding), topWindowMatches(window, at: point),
-              !ControlPolicy.isDestructiveControlTitle(verifiedLabel) else {
+        guard isVisualTargetFrontmost(binding), topWindowMatches(window, at: point) else {
             throw ControlVisionError.unverifiedPoint
         }
         return verifiedLabel

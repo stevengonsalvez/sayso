@@ -35,11 +35,13 @@ struct ControlVisionEntry: View {
             let planner = try model.makeVisualPlanner(selection: selection)
             let label = label.trimmingCharacters(in: .whitespacesAndNewlines)
             workflow.cancel()
-            let session = try model.beginVisualControl(selection: selection) { [weak workflow] in
-                workflow?.cancel()
-            }
+            let session = try model.beginVisualControl(
+                selection: selection,
+                awaitsUserDecision: { [weak workflow] in workflow?.awaitsUserDecision == true },
+                onCancel: { [weak workflow] in workflow?.cancel() }
+            )
             error = nil
-            workflow.begin(application: target, label: label, planner: planner,
+            workflow.begin(application: target, label: label, planner: planner, audit: model.controlAudit,
                            isPrivate: { [weak model] bundle in
                                model?.settings.controlPrivateApplications.contains(bundle) ?? true
                            }, validateAccess: { [weak model] in

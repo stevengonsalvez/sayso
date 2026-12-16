@@ -66,6 +66,27 @@ public struct ControlAuditEntry: Codable, Equatable, Identifiable, Sendable {
         decisionOnly = true
     }
 
+    enum VisualClickOutcome {
+        case review, posted, failed
+    }
+
+    init(visualDecision decision: ControlSafetyDecision?, outcome: VisualClickOutcome) {
+        id = UUID()
+        timestamp = .now
+        actionKind = .clickAt
+        effect = .unknown
+        planningSource = .model
+        executionMethod = outcome == .posted ? .pointerClick : .unspecified
+        self.decision = decision
+        dispatchFailed = outcome == .failed
+        decisionOnly = outcome != .posted
+        result = switch outcome {
+        case .review: decision.map { Self.decisionResult($0.verdict) } ?? "Unknown review outcome"
+        case .posted: ControlOutcome.result(for: ActionKind.clickAt, effect: .unknown)
+        case .failed: Self.failureResult
+        }
+    }
+
     private static let failureResult = "Control dispatch failed"
 
     private static func decisionResult(_ verdict: ControlSafetyDecision.Verdict) -> String {

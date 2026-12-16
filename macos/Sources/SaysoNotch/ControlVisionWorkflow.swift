@@ -5,7 +5,15 @@ import SwiftUI
 
 @MainActor
 final class ControlVisionWorkflow: ObservableObject {
-    @Published private(set) var busy = false
+    enum Phase: Equatable {
+        case inactive, working, awaitingReview
+
+        var awaitsUserDecision: Bool { self == .awaitingReview }
+    }
+
+    @Published private(set) var phase: Phase = .inactive
+    var busy: Bool { phase != .inactive }
+    var awaitsUserDecision: Bool { phase.awaitsUserDecision && panel?.isVisible == true }
     @Published private(set) var status: String?
 
     private var operation = UUID()
@@ -17,7 +25,7 @@ final class ControlVisionWorkflow: ObservableObject {
     private var releaseAccess: (@MainActor () -> Void)?
 
     func begin(
-        application: NSRunningApplication, label: String, planner: ControlVisionPlanner,
+        application: NSRunningApplication, label: String, planner: ControlVisionPlanner, audit: ControlAuditStore,
         isPrivate: @escaping @MainActor (String) -> Bool,
         validateAccess: @escaping @MainActor () throws -> Void,
         releaseAccess: @escaping @MainActor () -> Void
@@ -25,9 +33,9 @@ final class ControlVisionWorkflow: ObservableObject {
         cancel()
         self.releaseAccess = releaseAccess
         let id = operation
-        let perception = ControlPerception(isPrivate: isPrivate)
+        let perception = ControlPerception(isPrivate: isPrivate, audit: audit)
         self.perception = perception
-        busy = true
+        phase = .working
         work = Task { @MainActor in
             do {
                 try validateAccess()
@@ -68,6 +76,7 @@ final class ControlVisionWorkflow: ObservableObject {
     }
 
     func cancel() {
+        phase = .inactive
         operation = UUID()
         work?.cancel()
         work = nil
@@ -82,7 +91,6 @@ final class ControlVisionWorkflow: ObservableObject {
         let release = releaseAccess
         releaseAccess = nil
         release?()
-        busy = false
         status = nil
     }
 
@@ -90,7 +98,8 @@ final class ControlVisionWorkflow: ObservableObject {
         frame: ControlPerceptionFrame, perception: ControlPerception, planner: ControlVisionPlanner, label: String,
         validateAccess: @escaping @MainActor () throws -> Void, id: UUID
     ) {
-        guard id == operation, panel?.isVisible == true else { return }
+        guard id == operation, awaitsUserDecision else { return }
+        phase = .working
         panel?.orderOut(nil)
         timeout?.cancel()
         work = Task { @MainActor in
@@ -129,7 +138,8 @@ final class ControlVisionWorkflow: ObservableObject {
     }
 
     private func approve(_ reviewID: UUID, perception: ControlPerception, operationID: UUID) {
-        guard operationID == operation, panel?.isVisible == true else { return }
+        guard operationID == operation, awaitsUserDecision else { return }
+        phase = .working
         panel?.orderOut(nil)
         timeout?.cancel()
         work = Task { @MainActor in
@@ -177,6 +187,7 @@ final class ControlVisionWorkflow: ObservableObject {
         panel.contentView = host
         panel.setContentSize(host.fittingSize)
         panel.center()
+        phase = .awaitingReview
         panel.orderFrontRegardless()
     }
 }

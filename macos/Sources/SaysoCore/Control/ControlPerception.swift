@@ -85,6 +85,7 @@ public final class ControlPerception {
     private let now: @MainActor () -> ContinuousClock.Instant
     private let isPrivate: @MainActor (String) -> Bool
     private let visualTargetIsFrontmost: @MainActor (ControlWindowBinding) -> Bool
+    private let audit: ControlAuditStore?
     private let requireVisualAXMiss: @MainActor (String, ControlWindowBinding) throws -> Void
     private let verifyVisualHit: @MainActor (Window, CGPoint, String) async throws -> String
     private var consent: ControlWindowBinding?
@@ -97,14 +98,15 @@ public final class ControlPerception {
     private var preparingVisualReview = false
     private var clickReview: (id: UUID, point: ControlVisionPoint, targetLabel: String)?
 
-    public convenience init(isPrivate: @escaping @MainActor (String) -> Bool) {
+    public convenience init(isPrivate: @escaping @MainActor (String) -> Bool, audit: ControlAuditStore? = nil) {
         self.init(
             inspect: ControlWindowCapture.inspect,
             screenshot: ControlWindowCapture.screenshot,
             isPrivate: isPrivate,
             visualTargetIsFrontmost: ControlWindowCapture.isVisualTargetFrontmost,
             requireVisualAXMiss: { try AXDesktopController().requireUnresolvedVisualTarget($0, binding: $1) },
-            verifyVisualHit: ControlWindowCapture.verifyVisualHit
+            verifyVisualHit: ControlWindowCapture.verifyVisualHit,
+            audit: audit
         )
     }
 
@@ -117,13 +119,15 @@ public final class ControlPerception {
         visualTargetIsFrontmost: @escaping @MainActor (ControlWindowBinding) -> Bool = { _ in true },
         requireVisualAXMiss: @escaping @MainActor (String, ControlWindowBinding) throws -> Void = { _, _ in },
         verifyVisualHit: @escaping @MainActor (Window, CGPoint, String) async throws -> String = { _, _, label in label },
-        now: @escaping @MainActor () -> ContinuousClock.Instant = { .now }
+        now: @escaping @MainActor () -> ContinuousClock.Instant = { .now },
+        audit: ControlAuditStore? = nil
     ) {
         self.inspect = inspect
         self.screenshot = screenshot
         self.isPrivate = isPrivate
         self.visualTargetIsFrontmost = visualTargetIsFrontmost
         self.requireVisualAXMiss = requireVisualAXMiss
+        self.audit = audit
         self.verifyVisualHit = verifyVisualHit
         self.now = now
     }
@@ -275,6 +279,10 @@ public final class ControlPerception {
             let image = try await recheckVisualFrame(export)
             let label = try await verifyVisualHit(export.window, quartzPoint, export.targetLabel)
             try checkVisualExport(export)
+            let decision = ControlPolicy.evaluateVisualClick(verifiedTargetName: label)
+            await audit?.append(.init(visualDecision: decision, outcome: .review))
+            if decision.verdict == .deny, let refusal = decision.refusal(approved: false) { throw refusal }
+            try checkVisualExport(export)
             let id = UUID()
             visualExport?.deadline = now() + .seconds(20)
             clickReview = (id, point, label)
@@ -302,21 +310,32 @@ public final class ControlPerception {
         }
         clickReview = nil
         defer { if visualExport?.id == export.id { visualExport = nil } }
-        try checkVisualExport(export)
-        try requireVisualAXMiss(export.targetLabel, export.frame.binding)
-        _ = try await recheckVisualFrame(export)
-        guard let point = export.frame.quartzPoint(for: review.point.pixelCentre) else {
-            throw ControlVisionError.invalidProposal
-        }
-        let label = try await verifyVisualHit(export.window, point, review.targetLabel)
-        guard label == review.targetLabel else { throw ControlVisionError.unverifiedPoint }
-        try checkVisualExport(export)
-        try perform(export.window, point, label) {
-            try self.checkVisualExport(export)
+        var decision: ControlSafetyDecision?
+        do {
+            try checkVisualExport(export)
+            try requireVisualAXMiss(export.targetLabel, export.frame.binding)
+            _ = try await recheckVisualFrame(export)
+            guard let point = export.frame.quartzPoint(for: review.point.pixelCentre) else {
+                throw ControlVisionError.invalidProposal
+            }
+            let label = try await verifyVisualHit(export.window, point, review.targetLabel)
+            let liveDecision = ControlPolicy.evaluateVisualClick(verifiedTargetName: label)
+            decision = liveDecision
+            if let refusal = liveDecision.refusal(approved: true) { throw refusal }
+            guard label == review.targetLabel else { throw ControlVisionError.unverifiedPoint }
+            try checkVisualExport(export)
+            try perform(export.window, point, label) {
+                try self.checkVisualExport(export)
+            }
+            await audit?.append(.init(visualDecision: liveDecision, outcome: .posted))
+        } catch {
+            await audit?.append(.init(visualDecision: decision, outcome: .failed))
+            throw error
         }
     }
 
     private func checkVisualExport(_ export: VisualExport) throws {
+        try Task.checkCancellation()
         guard visualExport?.id == export.id, now() < export.deadline,
               visualTargetIsFrontmost(export.frame.binding) else { throw ControlVisionError.staleReview }
         try export.validateAccess()

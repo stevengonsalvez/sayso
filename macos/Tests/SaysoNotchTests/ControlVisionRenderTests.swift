@@ -27,6 +27,12 @@ import Testing
         #expect(try pixels(isActive: true) == active)
     }
 
+    @Test func onlyVisibleReviewPhaseAllowsPointerTravel() {
+        #expect(ControlVisionWorkflow.Phase.awaitingReview.awaitsUserDecision)
+        #expect(!ControlVisionWorkflow.Phase.working.awaitsUserDecision)
+        #expect(!ControlVisionWorkflow.Phase.inactive.awaitsUserDecision)
+    }
+
     @Test func renderVisionReviewUsingSyntheticWindow() throws {
         let environment = ProcessInfo.processInfo.environment
         guard let directory = environment["SAYSO_VISION_PNG_DIR"] ?? environment["SAYSO_CONTROL_RENDER_DIR"],
