@@ -136,13 +136,14 @@ private final class StreamingClientBox: @unchecked Sendable {
     }
 }
 
-private func makeStreamingCloudTap(
-    client: StreamingTranscriptionClient,
+private func makePCM16StreamingTap(
+    sendAudio: @escaping (Data) -> Void,
     targetSampleRate: Int,
     inputFormat: AVAudioFormat,
     archive: SessionAudioArchive?,
-    levelReporter: AudioLevelReporter
-) -> (AVAudioPCMBuffer, AVAudioTime) -> Void {
+    levelReporter: AudioLevelReporter,
+    allowNativeFallback: Bool = false
+) -> ((AVAudioPCMBuffer, AVAudioTime) -> Void)? {
     let targetFormat = AVAudioFormat(
         commonFormat: .pcmFormatInt16,
         sampleRate: Double(targetSampleRate),
@@ -150,6 +151,7 @@ private func makeStreamingCloudTap(
         interleaved: true
     )
     let converter = targetFormat.flatMap { AVAudioConverter(from: inputFormat, to: $0) }
+    guard converter != nil || allowNativeFallback else { return nil }
 
     return { buffer, _ in
         archive?.append(buffer)
@@ -173,13 +175,13 @@ private func makeStreamingCloudTap(
             if status != .error, conversionError == nil {
                 let frameCount = Int(output.frameLength)
                 if frameCount > 0, let samples = output.int16ChannelData {
-                    client.sendAudio(Data(bytes: samples[0], count: frameCount * 2))
+                    sendAudio(Data(bytes: samples[0], count: frameCount * 2))
                 }
             }
         } else if let floatData = buffer.floatChannelData {
             let frameCount = Int(buffer.frameLength)
             let data = PCM16Converter.data(from: floatData[0], frameCount: frameCount)
-            client.sendAudio(data)
+            sendAudio(data)
         }
     }
 }
@@ -222,6 +224,8 @@ public final class LiveTranscriber: NSObject, ObservableObject {
     private var cloudAudioURL: URL?
     private var retainsCloudAudio = false
     private var usesCloudTranscription = false
+    private var usesRealtimeControl = false
+    private var onRealtimeControlStop: (() -> Void)?
     private var cloudPreviewTask: SFSpeechRecognitionTask?
     private var cloudStreamingClient: StreamingTranscriptionClient?
     private var activeExecutionMode: TranscriptionExecutionMode = .streaming
@@ -471,7 +475,58 @@ public final class LiveTranscriber: NSObject, ObservableObject {
         }
     }
 
+    /// Sends PCM from the existing microphone and device-lease path without creating a recording.
+    public func startRealtimeControlAudio(
+        preferredAudioInputUID: AudioInputDeviceUID?,
+        onAudio: @escaping @Sendable (Data) -> Void,
+        onStop: @escaping () -> Void
+    ) async -> Bool {
+        guard canStart, let attempt = startGate.begin() else { return false }
+        isStarting = true
+        onRealtimeControlStop = onStop
+        defer {
+            finishStartAttempt(attempt)
+            if !usesRealtimeControl { onRealtimeControlStop = nil }
+        }
+        error = nil
+        partialText = ""
+        phase = .requestingPermission
+        guard await microphoneAuthorized(attempt: attempt), isStartCurrent(attempt) else { return false }
+        await prepareAudioInput(preferredAudioInputUID)
+        guard isStartCurrent(attempt) else {
+            stopAudioEngine()
+            return false
+        }
+        let input = audioEngine.inputNode
+        let format = input.outputFormat(forBus: 0)
+        let levels = AudioLevelReporter { [weak self] level in
+            guard self?.usesRealtimeControl == true else { return }
+            self?.audioLevel = level
+        }
+        guard let tap = makePCM16StreamingTap(
+            sendAudio: onAudio, targetSampleRate: OpenAIControlRealtimeSession.sampleRate,
+            inputFormat: format, archive: nil, levelReporter: levels
+        ) else {
+            fail(.unavailable("Live voice microphone format"))
+            return false
+        }
+        input.installTap(onBus: 0, bufferSize: 1_024, format: format, block: tap)
+        do {
+            audioEngine.prepare()
+            try audioEngine.start()
+            usesRealtimeControl = true
+            phase = .listening
+            return true
+        } catch {
+            fail(.unavailable("Live voice microphone capture"))
+            return false
+        }
+    }
+
     public func stop() {
+        let realtimeStopped = onRealtimeControlStop
+        onRealtimeControlStop = nil
+        defer { realtimeStopped?() }
         audioLevel = 0
         cancelHandsFreeTimers()
         if startGate.isPending {
@@ -480,6 +535,12 @@ public final class LiveTranscriber: NSObject, ObservableObject {
             phase = .idle
             partialText = ""
             terminate(.cancelled)
+            return
+        }
+        if usesRealtimeControl {
+            usesRealtimeControl = false
+            stopAudioEngine()
+            phase = .idle
             return
         }
         if usesCloudTranscription {
@@ -817,18 +878,14 @@ public final class LiveTranscriber: NSObject, ObservableObject {
                         }
                     }
                 )
-                input.installTap(
-                    onBus: 0,
-                    bufferSize: 1_024,
-                    format: format,
-                    block: makeStreamingCloudTap(
-                        client: streamingClient,
-                        targetSampleRate: streamingRoute.sampleRate,
-                        inputFormat: format,
-                        archive: archive,
-                        levelReporter: levelReporter
-                    )
-                )
+                guard let tap = makePCM16StreamingTap(
+                    sendAudio: streamingClient.sendAudio, targetSampleRate: streamingRoute.sampleRate,
+                    inputFormat: format, archive: archive, levelReporter: levelReporter, allowNativeFallback: true
+                ) else {
+                    fail(.unavailable("Streaming microphone format"))
+                    return false
+                }
+                input.installTap(onBus: 0, bufferSize: 1_024, format: format, block: tap)
             } else {
                 var previewRequest: SFSpeechAudioBufferRecognitionRequest?
                 if activeExecutionMode == .streaming,

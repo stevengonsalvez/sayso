@@ -296,6 +296,7 @@ public struct SaysoSettings: Codable, Equatable, Sendable {
     public var byokConsentGranted = false
     public var voiceEditCloudConsent = false
     public var desktopControlEnabled = false
+    public var controlLiveVoicePreviewEnabled = false
     public var controlPrivateApplications: Set<String> = []
     public var controlLocalAccessEnabled = false
     public var controlExecutionMode: ControlExecutionMode = .dryRun
@@ -409,6 +410,7 @@ public struct SaysoSettings: Codable, Equatable, Sendable {
         case mode, overlayPresentation, language, route, transcriptionExecutionMode, translationEnabled, outputLanguage, speechLanguage, speechVoiceIdentifier, speechRate
         case autoInsert, livePartialInsertion, restoreClipboardAfterPaste, handsFree, handsFreeContinuous, handsFreeSilenceSeconds, handsFreeMaximumDurationSeconds, handsFreeMaximumSessionDurationSeconds, hotKeyActivation, hotKeyHoldThresholdSeconds, preferredAudioInputUID, saveSessionAudio, soundCues, onboardingCompleted
         case cloudConsentGranted, byokConsentGranted, voiceEditCloudConsent, desktopControlEnabled, clipboardModuleEnabled, fileShelfEnabled, nowPlayingEnabled, systemStatsEnabled, calculatorEnabled, colorPickerEnabled, fileToolsEnabled, privacyGuardEnabled, snippetsEnabled, batteryHealthEnabled
+        case controlLiveVoicePreviewEnabled
         case byokBaseURL, byokTranscriptionModel, byokTranslationModel, byokRewriteModel, cleanupEnabled, formatSpokenNumbers, cloudCleanupEnabled, byokCleanupBaseURL, byokCleanupModel
         case lexicon, legacyLexiconMigrated, autoCorrectionsEnabled, autoCorrectionsPromotionThreshold
         case dictationProfile, dictationProfileOverrides
@@ -475,6 +477,7 @@ public struct SaysoSettings: Codable, Equatable, Sendable {
         byokConsentGranted = decoded(Bool.self, .byokConsentGranted, fallback: cloudConsentGranted)
         voiceEditCloudConsent = decoded(Bool.self, .voiceEditCloudConsent, fallback: voiceEditCloudConsent)
         desktopControlEnabled = decoded(Bool.self, .desktopControlEnabled, fallback: desktopControlEnabled)
+        controlLiveVoicePreviewEnabled = decoded(Bool.self, .controlLiveVoicePreviewEnabled, fallback: false)
         controlPrivateApplications = decoded(Set<String>.self, .controlPrivateApplications, fallback: [])
         controlLocalAccessEnabled = decoded(Bool.self, .controlLocalAccessEnabled, fallback: false)
         if values.contains(.controlExecutionMode) {
