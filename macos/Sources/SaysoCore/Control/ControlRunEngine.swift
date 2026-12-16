@@ -12,6 +12,7 @@ public final class ControlRunEngine {
     }
 
     public typealias Planner = (PlanRequest) async throws -> (plan: JevCyclePlan, alternatives: [String])
+    public typealias StreamPlanner = (PlanRequest) throws -> AsyncThrowingStream<String, Error>
     public typealias Capture = () throws -> (snapshot: DesktopSnapshot, bundleIdentifier: String?)
     public typealias Execute = (ControlPlanStep, _ approved: Bool) async throws -> ControlAuditEntry
 
@@ -28,6 +29,20 @@ public final class ControlRunEngine {
     private let calculatorTask: CalculatorControlTask?
     private let session: ControlSession
     private let plan: Planner
+    private let streamPlan: StreamPlanner?
+    private struct StreamTarget: Equatable {
+        let processIdentifier: Int32
+        let bundleIdentifier: String?
+        let applicationName: String
+
+        init(_ snapshot: DesktopSnapshot, bundleIdentifier: String?) {
+            processIdentifier = snapshot.processIdentifier
+            self.bundleIdentifier = bundleIdentifier
+            applicationName = snapshot.applicationName
+        }
+    }
+
+    private var stream: (consumer: ControlPlanStream, target: StreamTarget)?
     private let capture: Capture
     private let execute: Execute
     private let pause: (Duration) async throws -> Void
@@ -36,7 +51,7 @@ public final class ControlRunEngine {
     private var started = false
     private var running = false
     private var terminal: Outcome?
-    private var review: (step: ControlPlanStep, finishes: Bool)?
+    private var review: (step: ControlPlanStep, finishes: Bool, fingerprint: String?)?
     private var clarification: ControlClarificationAsked?
     private var previous: String?
     private var hasAnsweredClarification = false
@@ -51,6 +66,7 @@ public final class ControlRunEngine {
         isTryNow: Bool = false,
         limits: ControlSessionLimits = .init(),
         plan: @escaping Planner,
+        streamPlan: StreamPlanner? = nil,
         capture: @escaping Capture,
         execute: @escaping Execute,
         pause: @escaping (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
@@ -63,6 +79,7 @@ public final class ControlRunEngine {
         calculatorTask = try Self.validatedCalculatorTask(for: cycle, limits: limits)
         session = ControlSession(limits: limits)
         self.plan = plan
+        self.streamPlan = isTryNow ? nil : streamPlan
         self.capture = capture
         self.execute = execute
         self.pause = pause
@@ -82,6 +99,7 @@ public final class ControlRunEngine {
     }
 
     public var isAwaitingClarification: Bool { clarification != nil }
+    public var usesModelStream: Bool { streamPlan != nil }
 
     public func answerClarification(_ reply: String, now: Date = .now) throws -> Bool {
         guard !running, terminal == nil, let clarification,
@@ -127,6 +145,16 @@ public final class ControlRunEngine {
                 var isApproved = false
                 var isExplicitFolder = false
                 if let carried = approved {
+                    if let fingerprint = carried.fingerprint {
+                        let (current, bundleIdentifier) = try capture()
+                        try checkCancellation()
+                        guard !current.isProtected else { throw SaysoError.protectedTarget }
+                        guard current.fingerprint == fingerprint else { throw SaysoError.staleTarget }
+                        if carried.step.planningSource == .model, let stream,
+                           StreamTarget(current, bundleIdentifier: bundleIdentifier) != stream.target {
+                            throw SaysoError.staleTarget
+                        }
+                    }
                     step = carried.step
                     finishes = carried.finishes
                     approved = nil
@@ -181,16 +209,17 @@ public final class ControlRunEngine {
                         finishes = false
                         planned(step.reason)
                     } else {
-                        let result = try await plan(.init(
+                        let result = try await nextPlan(.init(
                             goal: cycle.goal, snapshot: snapshot, recentActions: cycle.recentActions,
                             installedApplications: installedApplications, previous: previous
-                        ))
+                        ), bundleIdentifier: bundleIdentifier)
                         try checkCancellation()
                         switch result.plan {
                         case .done:
                             return await complete("Control completed")
                         case .blocked:
-                            throw SaysoError.invalidAction("Jev could not find a safe next action.")
+                            let planner = streamPlan == nil ? "Jev" : "The Control planner"
+                            throw SaysoError.invalidAction("\(planner) could not find a safe next action.")
                         case .wait:
                             waitCount += 1
                             guard waitCount <= 2 else {
@@ -233,7 +262,7 @@ public final class ControlRunEngine {
                                     planningSource: step.planningSource, candidateTitle: step.candidateTitle,
                                     requiresConfirmation: step.requiresConfirmation
                                 )
-                                review = (offered, finishes)
+                                review = (offered, finishes, result.fingerprint)
                                 return .review(offered)
                             }
                             isApproved = true
@@ -283,6 +312,59 @@ public final class ControlRunEngine {
         }
     }
 
+    private func nextPlan(_ request: PlanRequest, bundleIdentifier: String?) async throws -> (
+        plan: JevCyclePlan, alternatives: [String], fingerprint: String?
+    ) {
+        guard let streamPlan else {
+            let result = try await plan(request)
+            return (result.plan, result.alternatives, nil)
+        }
+        do {
+            return (try await nextStreamStep(request, bundleIdentifier: bundleIdentifier, streamPlan), [], request.snapshot.fingerprint)
+        } catch is ControlPlanStream.EndOfTurn {
+            try checkCancellation()
+            discardStream()
+            let (fresh, freshBundleIdentifier) = try capture()
+            try checkCancellation()
+            let updated = PlanRequest(
+                goal: request.goal, snapshot: fresh, recentActions: cycle.recentActions,
+                installedApplications: request.installedApplications, previous: request.previous
+            )
+            return (try await nextStreamStep(updated, bundleIdentifier: freshBundleIdentifier, streamPlan), [], fresh.fingerprint)
+        }
+    }
+
+    private func nextStreamStep(
+        _ request: PlanRequest, bundleIdentifier: String?, _ streamPlan: StreamPlanner
+    ) async throws -> JevCyclePlan {
+        try checkCancellation()
+        guard !request.snapshot.isProtected else { throw SaysoError.protectedTarget }
+        let target = StreamTarget(request.snapshot, bundleIdentifier: bundleIdentifier)
+        let consumer: ControlPlanStream
+        if let stream, stream.target == target {
+            consumer = stream.consumer
+        } else {
+            discardStream()
+            consumer = ControlPlanStream(lines: try streamPlan(request))
+            stream = (consumer, target)
+        }
+        return try await consumer.next(
+            snapshot: request.snapshot, installedApplications: request.installedApplications
+        ) {
+            let (current, currentBundleIdentifier) = try capture()
+            try checkCancellation()
+            guard StreamTarget(current, bundleIdentifier: currentBundleIdentifier) == target else {
+                throw ControlPlanStream.EndOfTurn.targetChanged
+            }
+            return current
+        }
+    }
+
+    private func discardStream() {
+        stream?.consumer.stop()
+        stream = nil
+    }
+
     private static func calculatorClearButton(in snapshot: DesktopSnapshot) -> DesktopElement? {
         snapshot.elements.first { ["All Clear", "Clear"].contains($0.title) && $0.supportsPress }
     }
@@ -310,6 +392,7 @@ public final class ControlRunEngine {
         if let terminal { return terminal }
         let outcome = Outcome.finished(result, message: message)
         terminal = outcome
+        discardStream()
         review = nil
         clarification = nil
         return outcome

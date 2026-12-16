@@ -4,8 +4,14 @@ import Foundation
 /// Streaming approach inspired by Freefall 0.2.0 (MIT), https://github.com/walidboulanouar/freefall.
 @MainActor
 final class ControlPlanStream {
+    enum EndOfTurn: Error {
+        case needsObservation
+        case targetChanged
+    }
+
     private var iterator: AsyncThrowingStream<String, Error>.Iterator?
     private var pendingRead: Task<String?, Error>?
+    private var producedCommand = false
 
     init(lines: AsyncThrowingStream<String, Error>) {
         iterator = lines.makeAsyncIterator()
@@ -43,9 +49,15 @@ final class ControlPlanStream {
             try Task.checkCancellation()
             guard iterator != nil else { throw CancellationError() }
             guard let rawLine else {
-                throw SaysoError.invalidAction("The Control planner ended without a completion or block line.")
+                if producedCommand { throw EndOfTurn.needsObservation }
+                throw SaysoError.invalidAction("The Control planner returned an empty stream.")
             }
-            switch try ControlPlanLine(parsing: rawLine) {
+            let line = try ControlPlanLine(parsing: rawLine)
+            let current = try capture()
+            try Task.checkCancellation()
+            guard !current.isProtected else { throw SaysoError.protectedTarget }
+            guard current.fingerprint == snapshot.fingerprint else { throw SaysoError.staleTarget }
+            switch line {
             case .done:
                 stop()
                 return .done
@@ -53,10 +65,9 @@ final class ControlPlanStream {
                 stop()
                 return .blocked
             case let .command(command, confidence):
-                let current = try capture()
-                guard !current.isProtected else { throw SaysoError.protectedTarget }
-                guard current.fingerprint == snapshot.fingerprint else { throw SaysoError.staleTarget }
-                return .execute(try ground(command, confidence: confidence, in: current, installedApplications), finishes: false)
+                let step = try ground(command, confidence: confidence, in: current, installedApplications)
+                producedCommand = true
+                return .execute(step, finishes: false)
             }
         } catch {
             stop()
