@@ -38,7 +38,19 @@ jobs:
           fi
 
       - name: Run native tests with test keychain
-        run: python3 Scripts/with-test-keychain.py swift test --enable-code-coverage --parallel
+        env:
+          SAYSO_CONTROL_RENDER_DIR: ${{ runner.temp }}/sayso-control-offscreen-renders
+        run: |
+          mkdir -p "$SAYSO_CONTROL_RENDER_DIR"
+          python3 Scripts/with-test-keychain.py swift test --enable-code-coverage --parallel
+
+      - name: Upload synthetic Control renders
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: control-offscreen-renders
+          path: ${{ runner.temp }}/sayso-control-offscreen-renders/control-*.png
+          if-no-files-found: error
+          retention-days: 3
 
       - name: Report Coverage
         if: always()

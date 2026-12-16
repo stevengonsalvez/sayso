@@ -25,7 +25,8 @@ struct ControlRunEngineStreamTests {
             producer.finish()
         }
         let watchdog = Task {
-            try await Task.sleep(for: .seconds(2))
+            try await Task.sleep(for: ControlStreamTestTiming.deadlockBackstop)
+            Issue.record("The first action did not dispatch while the producer was open.")
             producer.finish()
         }
         defer {
@@ -149,7 +150,7 @@ struct ControlRunEngineStreamTests {
         let started = AsyncStream<Bool>.makeStream()
         var watchdogFired = false
         let watchdog = Task {
-            try await Task.sleep(for: .seconds(2))
+            try await Task.sleep(for: ControlStreamTestTiming.deadlockBackstop)
             watchdogFired = true
             started.continuation.yield(false)
             producer.finish()

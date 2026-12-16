@@ -3398,7 +3398,7 @@ final class SaysoAppModel: ObservableObject {
         }
     }
 
-    private func controlTarget() throws -> NSRunningApplication {
+    func controlTarget() throws -> NSRunningApplication {
         guard let app = lastExternalApplication else {
             throw SaysoError.unavailable("Choose another app, then return to Sayso Control")
         }
@@ -4848,6 +4848,30 @@ private struct VoiceOutputWorkspace: View {
     }
 }
 
+struct ControlStatusSummary: View {
+    let grounded: Bool
+    let status: String
+    let tint: Color
+
+    var body: some View {
+        HStack {
+            Label("Status", systemImage: "scope")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(tint)
+            Spacer()
+            Text(grounded ? "Grounded" : "Awaiting capture")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(tint, in: Capsule())
+        }
+        Text(status)
+            .font(.body.weight(.medium))
+            .foregroundStyle(.white)
+    }
+}
+
 private struct ControlWorkspace: View {
     @ObservedObject var model: SaysoAppModel
     @State private var command = ""
@@ -5012,22 +5036,9 @@ private struct ControlWorkspace: View {
                 SaysoSectionHeader(text: "Control Status")
                 SaysoCard {
                     VStack(alignment: .leading, spacing: 12) {
-                        HStack {
-                            Label("Status", systemImage: "scope")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(statusTint)
-                            Spacer()
-                            Text(model.currentSnapshot == nil ? "Awaiting capture" : "Grounded")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 5)
-                                .background(statusTint, in: Capsule())
-                        }
-
-                        Text(model.controlStatus)
-                            .font(.body.weight(.medium))
-                            .foregroundStyle(.white)
+                        ControlStatusSummary(
+                            grounded: model.currentSnapshot != nil, status: model.controlStatus, tint: statusTint
+                        )
 
                         if !AXIsProcessTrusted() {
                             Divider().background(SaysoPalette.brandNavyContainer)
@@ -5089,6 +5100,8 @@ private struct ControlWorkspace: View {
                         }
                     }
                 }
+
+                ControlPerceptionSection(model: model)
 
                 if let pending = model.pendingControlStep {
                     SaysoCard {
@@ -5413,7 +5426,7 @@ private struct LanguageWorkspace: View {
 
 // MARK: - Sayso Android Brand Card Components
 
-private struct SaysoSectionHeader: View {
+struct SaysoSectionHeader: View {
     let text: String
 
     var body: some View {
@@ -5433,7 +5446,7 @@ private struct SaysoSectionHeader: View {
     }
 }
 
-private struct SaysoCard<Content: View>: View {
+struct SaysoCard<Content: View>: View {
     let content: Content
 
     init(@ViewBuilder content: () -> Content) {

@@ -38,7 +38,7 @@ struct ControlStreamTargetTests {
         let pending = AsyncThrowingStream<String, Error>.makeStream()
         let opened = AsyncStream<Bool>.makeStream()
         let watchdog = Task {
-            try await Task.sleep(for: .seconds(2))
+            try await Task.sleep(for: ControlStreamTestTiming.deadlockBackstop)
             opened.continuation.yield(false)
             pending.continuation.finish()
         }

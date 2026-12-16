@@ -118,6 +118,12 @@ git grep -n 'func instantCommandsBypassModelAndComplete' -- macos/Tests
 
 Check the matching test names and outcomes in the native CI log for the same commit. Record any live behavior separately. Render tests can verify layout, but a screenshot of a button cannot prove that pressing it works.
 
+### Offscreen before-and-after renders
+
+The macOS CI run creates a fresh directory under the runner's temporary directory and passes its path to the native tests as `SAYSO_CONTROL_RENDER_DIR`. `ControlPerceptionRenderTests` renders Control Status before Window Preview and after adding it, using a synthetic checklist. It draws the views offscreen without capturing the desktop or a user app.
+
+Open **Actions**, select the macOS run for the exact PR head, and download **control-offscreen-renders** under **Artifacts**. The artifact contains `control-perception-before.png` and `control-perception-after.png` and expires after three days. With an existing local output directory, the same test accepts `SAYSO_CONTROL_RENDER_DIR` or the legacy `SAYSO_PERCEPTION_PNG_DIR`.
+
 ## 6. Report what ran
 
 Record the commit, dirty state, macOS and Swift versions, suite names and counts, exact decisions, observed labels, exit statuses and sanitized evidence links. Mark skipped, failed and blocked checks explicitly. Preserve the first failure even if a rerun passes. For [#157](https://github.com/stevengonsalvez/sayso/issues/157), link the merged PR and named proof in the [parity matrix](https://github.com/stevengonsalvez/sayso/issues/157#issuecomment-7748852083). Keep routine worker updates in one worktree comment.
