@@ -15,6 +15,10 @@ public enum ControlExecutionMode: String, Codable, CaseIterable, Sendable {
         }
     }
 
+    func allowsPlanning(for action: DesktopAction) -> Bool {
+        self != .background || allowsDispatch(for: action)
+    }
+
     public func allowsDispatch(for action: DesktopAction) -> Bool {
         switch self {
         case .dryRun, .guide:

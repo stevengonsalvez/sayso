@@ -855,11 +855,10 @@ private func openOutcome(
 }
 
 @Test func controlAuditEntryDecodesLegacyEntriesAsUnknownEffect() throws {
+    let action = DesktopAction.activate(bundleIdentifier: "com.example.Fixture")
+    let step = ControlPlanStep(action: action, confidence: 1, reason: "fixture", planningSource: .jev)
     let entry = ControlAuditEntry(
-        action: .activate(bundleIdentifier: "com.apple.Safari"),
-        beforeFingerprint: "before", afterFingerprint: nil,
-        effect: .notObserved, planningSource: .jev,
-        executionMethod: .pointerClick, result: "observed target active"
+        step: step, effect: .notObserved, executionMethod: .pointerClick, result: "observed target active"
     )
     let encoded = try JSONEncoder().encode(entry)
     #expect(try JSONDecoder().decode(ControlAuditEntry.self, from: encoded).effect == .notObserved)
@@ -867,6 +866,10 @@ private func openOutcome(
     #expect(try JSONDecoder().decode(ControlAuditEntry.self, from: encoded).executionMethod == .pointerClick)
 
     var legacy = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+    legacy["actionKind"] = nil
+    legacy["action"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(action))
+    legacy["beforeFingerprint"] = "fixture"
+    legacy["result"] = "observed target active"
     legacy["effect"] = nil
     legacy["planningSource"] = nil
     legacy["executionMethod"] = nil

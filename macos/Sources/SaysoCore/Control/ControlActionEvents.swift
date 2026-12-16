@@ -5,9 +5,6 @@ import Foundation
 // Targeted mouse routing and event tagging inspired by Freefall (MIT).
 // https://github.com/walidboulanouar/freefall/blob/38935eb473e61f1976d1522080972f3a8f081107/app/Sources/FreefallClient/EventPoster.swift
 enum ControlActionEvents {
-    // ASCII "SAYSO". Shared with the Control takeover observer.
-    static let tag: Int64 = 0x53_41_59_53_4F
-
     enum Destination: Equatable {
         case process(pid_t, window: CGWindowID?)
         case hid
@@ -35,14 +32,14 @@ enum ControlActionEvents {
         return .sent
     }
 
-    static func destination(pid: pid_t, window: CGWindowID?, allowsHID: Bool) throws -> Destination {
-        if let window { return .process(pid, window: window) }
-        guard allowsHID else { throw SaysoError.staleTarget }
-        return .hid
+    static func requireReviewedPointer(mode: ControlExecutionMode, approved: Bool) throws {
+        guard mode == .drive, approved else {
+            throw SaysoError.invalidAction("Pointer movement requires approved Drive control.")
+        }
     }
 
     static func post(_ event: CGEvent, to destination: Destination) {
-        event.setIntegerValueField(.eventSourceUserData, value: tag)
+        ControlEventOrigin.markAsSayso(event)
         switch destination {
         case let .process(pid, window):
             if let window {
@@ -55,16 +52,26 @@ enum ControlActionEvents {
         }
     }
 
+    struct PointerWindow: Equatable {
+        let id: CGWindowID
+        let bounds: CGRect
+    }
+
     static func window(ownedBy pid: pid_t, containing points: [CGPoint]) -> CGWindowID? {
+        pointerWindow(ownedBy: pid, containing: points)?.id
+    }
+
+    static func pointerWindow(ownedBy pid: pid_t, containing points: [CGPoint]) -> PointerWindow? {
         let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
             as? [[String: Any]] ?? []
-        let matches = windows.compactMap { window -> CGWindowID? in
+        let matches = windows.compactMap { window -> PointerWindow? in
             guard window[kCGWindowOwnerPID as String] as? pid_t == pid,
                   window[kCGWindowLayer as String] as? Int == 0,
                   let bounds = window[kCGWindowBounds as String] as? [String: Any],
                   let frame = CGRect(dictionaryRepresentation: bounds as CFDictionary),
-                  points.allSatisfy(frame.contains) else { return nil }
-            return window[kCGWindowNumber as String] as? CGWindowID
+                  points.allSatisfy(frame.contains),
+                  let id = window[kCGWindowNumber as String] as? CGWindowID, id != kCGNullWindowID else { return nil }
+            return PointerWindow(id: id, bounds: frame)
         }
         return matches.count == 1 ? matches.first : nil
     }
@@ -136,15 +143,45 @@ enum ControlActionEvents {
         return readValue ? .notObserved : .unknown
     }
 
-    static func gesture(
-        down: CGEvent, release: CGEvent, to destination: Destination,
+    static func reviewedDrag(
+        from source: CGPoint, through lift: CGPoint, to target: CGPoint,
+        mode: ControlExecutionMode, approved: Bool,
+        beforeDown: () throws -> Void, validateHeld: () throws -> Void,
+        cursor: () -> CGPoint? = { CGEvent(source: nil)?.location },
         post send: (CGEvent, Destination) -> Void = post,
         isolation: isolated (any Actor)? = #isolation,
-        body: () async throws -> Void
-    ) async rethrows {
-        send(down, destination)
-        defer { send(release, destination) }
-        try await body()
+        pause: () async throws -> Void = { try await Task.sleep(for: .milliseconds(16)) }
+    ) async throws -> Bool {
+        try requireReviewedPointer(mode: mode, approved: approved)
+        let down = try mouse(.leftMouseDown, at: source)
+        let release = try mouse(.leftMouseUp, at: source)
+        let moves = try [mouse(.leftMouseDragged, at: lift), mouse(.leftMouseDragged, at: target)]
+        try Task.checkCancellation()
+        try beforeDown()
+        guard let current = cursor(), current.x.isFinite, current.y.isFinite else { throw SaysoError.staleTarget }
+        var lastPosted = source
+        var reachedTarget = false
+        send(down, .hid)
+        defer {
+            // Release once. After interruption, use the current cursor so cleanup does not drag it back.
+            release.location = reachedTarget ? target : cursor() ?? lastPosted
+            send(release, .hid)
+        }
+        do {
+            try await sendDragSteps(moves, pause: pause, revalidate: {
+                try Task.checkCancellation()
+                try validateHeld()
+                guard let current = cursor(), abs(current.x - lastPosted.x) <= 1,
+                      abs(current.y - lastPosted.y) <= 1 else { throw SaysoError.staleTarget }
+            }) { event in
+                lastPosted = event.location
+                send(event, .hid)
+            }
+            reachedTarget = true
+        } catch {
+            // Mouse-down may already have had an effect. Finish the hold without any fallback.
+        }
+        return reachedTarget
     }
 
     static func sendDragSteps(

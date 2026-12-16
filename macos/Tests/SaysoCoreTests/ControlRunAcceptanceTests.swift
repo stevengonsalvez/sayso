@@ -6,9 +6,13 @@ import Testing
 /// Only the planner and the desktop executor are faked, so no speech, Jev or Accessibility is involved.
 private final class Executor: @unchecked Sendable {
     private let lock = NSLock()
-    private var steps: [String] = []
-    var executed: [String] { lock.withLock { steps } }
-    func run(_ reason: String) { lock.withLock { steps.append(reason) } }
+    private var steps: [(reason: String, id: UUID)] = []
+    var executed: [String] { lock.withLock { steps.map(\.reason) } }
+    var acceptedIDs: [UUID] { lock.withLock { steps.map(\.id) } }
+
+    func run(_ reason: String, stepID: UUID) {
+        lock.withLock { steps.append((reason, stepID)) }
+    }
 }
 
 private struct Harness {
@@ -35,8 +39,8 @@ private struct Harness {
         let executor = self.executor
         _ = bus.subscribe(ControlRunFinished.self) { [finishes] in finishes.add($0) }
         // The app routes approved answers to its guarded executor; here the executor just records.
-        coordinator.onDecision = { decision, reason in
-            if decision == .approved { executor.run(reason) }
+        coordinator.onDecision = { decision, reason, stepID in
+            if decision == .approved { executor.run(reason, stepID: stepID) }
         }
     }
 
@@ -65,13 +69,15 @@ private struct Harness {
 @Test func approvingAReviewExecutesTheReviewedStepOnce() {
     let h = Harness()
     _ = h.coordinator.begin(goal: "Open Calculator")
-    h.coordinator.requestReview(reason: "Open Calculator app")
+    let stepID = UUID()
+    h.coordinator.requestReview(reason: "Open Calculator app", stepID: stepID)
 
     let approve = h.host.engine.primary?.actions.first { $0.id.hasPrefix("approve-") }
     #expect(h.host.perform(actionID: approve!.id, stackID: "confirmation", moduleID: "control"))
     #expect(!h.host.perform(actionID: approve!.id, stackID: "confirmation", moduleID: "control"))
 
     #expect(h.executor.executed == ["Open Calculator app"])
+    #expect(h.executor.acceptedIDs == [stepID])
     h.coordinator.end(.completed, message: "Verified Calculator")
     #expect(h.finishes.values.map(\.outcome) == [.completed])
 }

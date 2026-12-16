@@ -20,6 +20,7 @@ struct ControlActionRoutingTests {
         )
         #expect(step.action == action)
         #expect(step.reason.contains("interruption may select the source"))
+        #expect(step.reason.contains("Moves the pointer."))
         #expect(ControlPolicy.requiresConfirmation(step))
         #expect(ControlPolicy.requiresConfirmation(.init(action: action, confidence: 1, reason: "Fixture")))
         #expect(desktop.dispatched.isEmpty)
@@ -42,12 +43,18 @@ struct ControlActionRoutingTests {
         }
     }
 
-    @Test func targetedRouteOnlyAllowsHIDWhenExplicitlyEligible() throws {
-        #expect(try ControlActionEvents.destination(pid: 42, window: 7, allowsHID: true) == .process(42, window: 7))
-        #expect(try ControlActionEvents.destination(pid: 42, window: nil, allowsHID: true) == .hid)
-        #expect(throws: SaysoError.staleTarget) {
-            try ControlActionEvents.destination(pid: 42, window: nil, allowsHID: false)
+    @Test(arguments: [ControlExecutionMode.background, .dryRun, .guide, .drive])
+    func unapprovedOrNonDriveDragPostsNothing(mode: ControlExecutionMode) async {
+        var posts = 0
+        await #expect(throws: SaysoError.self) {
+            try await ControlActionEvents.reviewedDrag(
+                from: .zero, through: .init(x: 10, y: 10), to: .init(x: 20, y: 20),
+                mode: mode, approved: mode != .drive,
+                beforeDown: { Issue.record("Disallowed route reached target validation") }, validateHeld: {},
+                cursor: { .zero }, post: { _, _ in posts += 1 }, pause: {}
+            )
         }
+        #expect(posts == 0)
     }
 
     @Test func AXFallbackRequiresDefiniteUnsupportedBeforeFirstAction() throws {
@@ -61,72 +68,80 @@ struct ControlActionRoutingTests {
         #expect(steps == 2)
     }
 
-    @Test func gestureReleasesAtSourceWhenRevalidationFailsAfterDown() async throws {
-        let point = CGPoint(x: 10, y: 10)
-        let down = try ControlActionEvents.mouse(.leftMouseDown, at: point)
-        let release = try ControlActionEvents.mouse(.leftMouseUp, at: point)
-        var posted: [(CGEventType, CGPoint)] = []
-        do {
-            try await ControlActionEvents.gesture(
-                down: down, release: release, to: .process(42, window: 7),
-                post: { event, _ in posted.append((event.type, event.location)) }
-            ) {
-                await Task.yield()
-                throw CancellationError()
-            }
-            Issue.record("Expected cancellation after mouse-down")
-        } catch is CancellationError {
-            #expect(posted.map(\.0) == [.leftMouseDown, .leftMouseUp])
-            #expect(posted.map(\.1) == [point, point])
+    @Test func invalidTargetOrLostMonitorBeforeDownPostsNothing() async {
+        var posts = 0
+        await #expect(throws: SaysoError.staleTarget) {
+            try await ControlActionEvents.reviewedDrag(
+                from: .zero, through: .init(x: 10, y: 10), to: .init(x: 20, y: 20),
+                mode: .drive, approved: true,
+                beforeDown: { throw SaysoError.staleTarget }, validateHeld: {},
+                cursor: { .zero }, post: { _, _ in posts += 1 }, pause: {}
+            )
         }
+        #expect(posts == 0)
     }
 
     @Test(arguments: [false, true])
-    func pacedDragRevalidatesEachMoveAndRelease(abort: Bool) async throws {
+    func reviewedDragVerifiesEachHeldEventAndReleasesOnce(takeover: Bool) async throws {
         let source = CGPoint(x: 10, y: 10)
         let midpoint = CGPoint(x: 15, y: 10)
         let destination = CGPoint(x: 20, y: 10)
-        let down = try ControlActionEvents.mouse(.leftMouseDown, at: source)
-        let release = try ControlActionEvents.mouse(.leftMouseUp, at: source)
-        let lift = try ControlActionEvents.mouse(.leftMouseDragged, at: midpoint)
-        let drop = try ControlActionEvents.mouse(.leftMouseDragged, at: destination)
+        let userPosition = CGPoint(x: 75, y: 90)
+        var cursor = CGPoint.zero
         var trace: [String] = []
-        var releasePoint: CGPoint?
+        var routes: [ControlActionEvents.Destination] = []
+        var positions: [CGPoint] = []
         var checks = 0
-        do {
-            try await ControlActionEvents.gesture(
-                down: down, release: release, to: .process(42, window: 7),
-                post: { event, _ in
-                    if event.type == .leftMouseDown {
-                        trace.append("down")
-                    } else {
-                        trace.append("up")
-                        releasePoint = event.location
-                    }
+        let finished = try await ControlActionEvents.reviewedDrag(
+            from: source, through: midpoint, to: destination,
+            mode: .drive, approved: true,
+            beforeDown: { trace.append("verify down") },
+            validateHeld: {
+                trace.append("verify held")
+                checks += 1
+                if takeover && checks == 2 {
+                    cursor = userPosition
+                    throw CancellationError()
                 }
-            ) {
-                try await ControlActionEvents.sendDragSteps(
-                    [lift, drop], pause: { trace.append("pause") },
-                    revalidate: {
-                        trace.append("verify")
-                        checks += 1
-                        if abort && checks == 2 { throw SaysoError.staleTarget }
-                    },
-                    send: { event in trace.append(event.location == midpoint ? "lift" : "drop") }
-                )
-                release.location = destination
-            }
-            #expect(!abort)
-        } catch SaysoError.staleTarget {
-            #expect(abort)
-        }
-        if abort {
-            #expect(trace == ["down", "pause", "verify", "lift", "pause", "verify", "up"])
-            #expect(releasePoint == source)
+            },
+            cursor: { cursor },
+            post: { event, route in
+                routes.append(route)
+                cursor = event.location
+                positions.append(cursor)
+                switch event.type {
+                case .leftMouseDown: trace.append("down")
+                case .leftMouseDragged: trace.append(cursor == midpoint ? "lift" : "drop")
+                case .leftMouseUp: trace.append("up")
+                default: Issue.record("Unexpected event")
+                }
+            }, pause: { trace.append("pause") }
+        )
+        #expect(finished != takeover)
+        #expect(routes == Array(repeating: .hid, count: takeover ? 3 : 4))
+        if takeover {
+            #expect(trace == ["verify down", "down", "pause", "verify held", "lift", "pause", "verify held", "up"])
+            #expect(positions == [source, midpoint, userPosition])
         } else {
-            #expect(trace == ["down", "pause", "verify", "lift", "pause", "verify", "drop", "pause", "verify", "up"])
-            #expect(releasePoint == destination)
+            #expect(trace == ["verify down", "down", "pause", "verify held", "lift", "pause", "verify held",
+                              "drop", "pause", "verify held", "up"])
+            #expect(positions == [source, midpoint, destination, destination])
         }
+    }
+
+    @Test func unreportedCursorMovementAbortsWithoutRepositioning() async throws {
+        let moved = CGPoint(x: 90, y: 90)
+        var cursor = CGPoint.zero
+        var posted: [(CGEventType, CGPoint)] = []
+        let finished = try await ControlActionEvents.reviewedDrag(
+            from: .zero, through: .init(x: 10, y: 10), to: .init(x: 20, y: 20),
+            mode: .drive, approved: true, beforeDown: {}, validateHeld: {},
+            cursor: { cursor }, post: { event, _ in posted.append((event.type, event.location)) },
+            pause: { cursor = moved }
+        )
+        #expect(!finished)
+        #expect(posted.map(\.0) == [.leftMouseDown, .leftMouseUp])
+        #expect(posted.last?.1 == moved)
     }
 
     @Test func textTargetAXLocatorMustBelongToPinnedProcess() {
@@ -151,7 +166,7 @@ struct ControlActionRoutingTests {
         #expect(desktop.plannerCalls == 0)
     }
 
-    @Test(arguments: [ControlExecutionMethod.accessibilityUnconfirmed, .pidEventUnconfirmed])
+    @Test(arguments: [ControlExecutionMethod.accessibilityUnconfirmed, .pidEventUnconfirmed, .pointerDragUnconfirmed])
     func uncertainDispatchStopsBeforeAnyPlannerRetry(method: ControlExecutionMethod) async throws {
         let desktop = Fixture(effect: .unknown, method: method)
         let run = try desktop.engine(goal: "Scroll the fixture")
@@ -170,9 +185,13 @@ struct ControlActionRoutingTests {
         desktop.plans = [.execute(press, finishes: false), .execute(key, finishes: false), .done]
         let run = try desktop.engine(goal: "Apply and move the caret")
 
-        #expect(await run.run() == .review(key))
+        guard case let .review(offered) = await run.run() else {
+            Issue.record("Expected a reviewed key after the accepted press")
+            return
+        }
+        #expect(offered.action == key.action)
         #expect(desktop.dispatched == [press.action])
-        #expect(await run.run(approving: key.id) == .finished(.completed, message: "Control completed"))
+        #expect(await run.run(approving: offered.id) == .finished(.completed, message: "Control completed"))
         #expect(desktop.dispatched == [press.action, key.action])
         #expect(desktop.plannerCalls == 3)
     }
@@ -278,14 +297,14 @@ struct ControlActionRoutingTests {
                     return (.execute(step, finishes: false), [])
                 },
                 capture: { (self.snapshot, "test.fixture") },
-                execute: { step, _ in
+                execute: { step, _, checkDispatch in
+                    try checkDispatch()
                     self.dispatched.append(step.action)
                     let method: ControlExecutionMethod = switch step.action {
                     case .press: .accessibility
                     default: .pidEvent
                     }
-                    return .init(step: step, beforeFingerprint: self.snapshot.fingerprint,
-                                 afterFingerprint: nil, effect: self.effect, executionMethod: self.method ?? method, result: "Fixture")
+                    return .init(step: step, effect: self.effect, executionMethod: self.method ?? method, result: "Fixture")
                 }
             )
         }

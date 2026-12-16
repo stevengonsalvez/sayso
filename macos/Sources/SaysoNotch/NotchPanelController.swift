@@ -388,8 +388,6 @@ private struct VoiceWorkspaceContent: View {
         !model.livePreviewText.isEmpty ? model.livePreviewText : model.transcriber.partialText
     }
 
-    private var status: String { statusModel.text }
-
     private var actionTitle: String {
         if model.settings.mode == .control {
             if model.transcriber.canStop { return "Stop Control" }
@@ -519,38 +517,13 @@ private struct VoiceWorkspaceContent: View {
                 .accessibilityValue(activeText.isEmpty ? "Ready to dictate" : activeText)
             }
 
-            // Module activity (download progress, retry, Control review) keeps its own explicit line under main's live view.
-            if !isLive, model.primaryModuleActivity != nil {
-                HStack(spacing: 4) {
-                    Button(action: { if let tap = statusModel.tapAction { model.performModuleAction(tap) } else { collapse() } }) {
-                        Text(status)
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(statusModel.criticalActions.isEmpty ? SaysoPalette.amber : SaysoPalette.crimson)
-                            .lineLimit(2)
-                            .multilineTextAlignment(.center)
-                            .frame(maxWidth: .infinity, minHeight: 24)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityValue(status)
-                    .help(statusModel.tapAction.map { "\(status). Click to \($0.title)." } ?? "\(status). Click to collapse.")
-                    // Media lines carry transport controls, only while the text is that line; they share the status row
-                    // so the fixed panel height holds.
-                    if let shown = statusModel.activity, shown.kind == .media {
-                        MediaTransportButtons(actions: shown.actions) { model.performModuleAction($0) }
-                    }
-                }
-            }
-
-            if !statusModel.criticalActions.isEmpty {
-                HStack(spacing: 8) {
-                    ForEach(statusModel.criticalActions, id: \.id) { action in
-                        Button(action.title) { model.performModuleAction(action.id) }
-                            .buttonStyle(.borderedProminent)
-                            .tint(action.id == "approve" || action.id.hasPrefix("approve-") || action.id.hasPrefix("choice-") ? SaysoPalette.cobalt : SaysoPalette.crimson)
-                            .accessibilityLabel("\(action.title): \(status)")
-                    }
-                }
-            }
+            NotchModuleActivityRows(
+                status: statusModel,
+                showsActivity: !isLive && model.primaryModuleActivity != nil,
+                collapse: collapse,
+                perform: { model.performModuleAction($0) },
+                tap: { model.performModuleAction($0) }
+            )
 
             if model.settings.mode == .control, !isLive, model.transcriber.canStart {
                 Button(model.controlTryNowTitle) {
@@ -624,6 +597,46 @@ private struct VoiceWorkspaceContent: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel("\(model.activeShortcutAccessibilityHint) for \(model.settings.mode == .dictation ? "Dictation" : "Control"), collapse workspace")
+        }
+    }
+}
+
+struct NotchModuleActivityRows: View {
+    let status: NotchStatus
+    let showsActivity: Bool
+    let collapse: () -> Void
+    let perform: (String) -> Void
+    let tap: (NotchTapAction) -> Void
+
+    var body: some View {
+        if showsActivity {
+            HStack(spacing: 4) {
+                Button(action: { if let action = status.tapAction { tap(action) } else { collapse() } }) {
+                    Text(status.text)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(status.criticalActions.isEmpty ? SaysoPalette.amber : SaysoPalette.crimson)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: .infinity, minHeight: 24)
+                }
+                .buttonStyle(.plain)
+                .accessibilityValue(status.text)
+                .help(status.tapAction.map { "\(status.text). Click to \($0.title)." } ?? "\(status.text). Click to collapse.")
+                if let shown = status.activity, shown.kind == .media {
+                    MediaTransportButtons(actions: shown.actions, perform: perform)
+                }
+            }
+        }
+
+        if !status.criticalActions.isEmpty {
+            HStack(spacing: 8) {
+                ForEach(status.criticalActions, id: \.id) { action in
+                    Button(action.title) { perform(action.id) }
+                        .buttonStyle(.borderedProminent)
+                        .tint(action.id == "approve" || action.id.hasPrefix("approve-") || action.id.hasPrefix("choice-") ? SaysoPalette.cobalt : SaysoPalette.crimson)
+                        .accessibilityLabel("\(action.title): \(status.text)")
+                }
+            }
         }
     }
 }

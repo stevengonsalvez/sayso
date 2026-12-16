@@ -1,0 +1,252 @@
+import CoreGraphics
+import Foundation
+@testable import SaysoCore
+import Testing
+
+@MainActor
+@Suite struct ControlPerceptionTests {
+    @Test func noConsentOrPrivateModeNeverStartsCapture() async throws {
+        let fixture = Fixture()
+        let perception = fixture.perception()
+        await #expect(throws: ControlPerceptionError.consentRequired) {
+            try await perception.capture(binding: fixture.binding)
+        }
+        try perception.grantPreview(for: fixture.binding)
+        fixture.isPrivate = true
+        await #expect(throws: ControlPerceptionError.privateApplication) {
+            try await perception.capture(binding: fixture.binding)
+        }
+        #expect(fixture.captures == 0)
+        #expect(throws: ControlPerceptionError.privateApplication) {
+            try perception.grantPreview(for: fixture.binding)
+        }
+    }
+
+    @Test func mismatchedIdentityNeverStartsCapture() async throws {
+        let fixture = Fixture()
+        let perception = fixture.perception()
+        try perception.grantPreview(for: fixture.binding)
+        fixture.window = Self.makeWindow(ControlWindowBinding(
+            processIdentifier: 412, processStart: Date(timeIntervalSince1970: 2),
+            windowID: 17, bundleIdentifier: "test.sayso.Fixture"
+        ))
+        await #expect(throws: ControlPerceptionError.staleWindow) {
+            try await perception.capture(binding: fixture.binding)
+        }
+        #expect(fixture.captures == 0)
+    }
+
+    @Test func movedWindowAndProtectedContentDiscardInFlightPixels() async throws {
+        let fixture = Fixture()
+        let perception = fixture.perception()
+        try perception.grantPreview(for: fixture.binding)
+        fixture.onCapture = {
+            fixture.window = Self.makeWindow(fixture.binding, bounds: fixture.window.bounds.offsetBy(dx: 1, dy: 0))
+        }
+        await #expect(throws: ControlPerceptionError.staleWindow) {
+            try await perception.capture(binding: fixture.binding)
+        }
+        try perception.grantPreview(for: fixture.binding)
+        fixture.onCapture = { fixture.protectedContent = true }
+        await #expect(throws: ControlPerceptionError.protectedContent) {
+            try await perception.capture(binding: fixture.binding)
+        }
+        #expect(fixture.captures == 2)
+    }
+
+    @Test func revocationAndCancellationDiscardInFlightPixels() async throws {
+        let fixture = Fixture()
+        let perception = fixture.perception()
+        try perception.grantPreview(for: fixture.binding)
+        fixture.onCapture = { perception.revoke() }
+        await #expect(throws: ControlPerceptionError.consentRequired) {
+            try await perception.capture(binding: fixture.binding)
+        }
+
+        try perception.grantPreview(for: fixture.binding)
+        fixture.onCapture = { withUnsafeCurrentTask { $0?.cancel() } }
+        let task = Task { try await perception.capture(binding: fixture.binding) }
+        await #expect(throws: CancellationError.self) { try await task.value }
+    }
+
+    @Test func lumaGateAndHeartbeatKeepOnlyFreshFrames() async throws {
+        let fixture = Fixture()
+        let perception = fixture.perception()
+        try perception.grantPreview(for: fixture.binding)
+        let first = try #require(try await perception.capture(binding: fixture.binding))
+        try perception.grantPreview(for: fixture.binding)
+        let unchanged = try await perception.capture(binding: fixture.binding)
+        #expect(unchanged == nil)
+        await #expect(throws: ControlPerceptionError.staleWindow) { try await perception.localPreview(of: first) }
+        fixture.white = 1
+        let changed = try #require(try await perception.capture(binding: fixture.binding))
+        #expect(changed.id != first.id)
+        fixture.instant += .seconds(2)
+        let heartbeat = try #require(try await perception.capture(binding: fixture.binding))
+        #expect(heartbeat.id != changed.id)
+    }
+
+    @Test func revocationDuringPreflightNeverStartsScreenshot() async throws {
+        let fixture = Fixture()
+        let perception = fixture.perception()
+        try perception.grantPreview(for: fixture.binding)
+        fixture.onInspect = { verification in
+            guard verification == .full else { return }
+            await Task.yield()
+            perception.revoke()
+        }
+        await #expect(throws: ControlPerceptionError.consentRequired) {
+            try await perception.capture(binding: fixture.binding)
+        }
+        #expect(fixture.captures == 0)
+    }
+
+    @Test func privacyChangeDuringExportVerificationPreventsHandoff() async throws {
+        let fixture = Fixture()
+        let perception = fixture.perception()
+        try perception.grantPreview(for: fixture.binding)
+        let frame = try #require(try await perception.capture(binding: fixture.binding))
+        _ = try await perception.localPreview(of: frame)
+        #expect(fixture.verifications == [.identity, .full, .full, .identity])
+        try await perception.authorizeExport(of: frame, to: "Fixture destination")
+        fixture.onInspect = { [unowned fixture] verification in
+            guard verification == .full else { return }
+            await Task.yield()
+            fixture.isPrivate = true
+        }
+        await #expect(throws: ControlPerceptionError.privateApplication) {
+            try await perception.withAuthorizedExport(of: frame, to: "Fixture destination") { _ in
+                Issue.record("Privacy changed before transport handoff.")
+            }
+        }
+    }
+
+    @Test func verificationLimitIsDistinctFromProtectedContent() async throws {
+        let fixture = Fixture()
+        let perception = fixture.perception()
+        try perception.grantPreview(for: fixture.binding)
+        fixture.verificationLimit = true
+        await #expect(throws: ControlPerceptionError.verificationLimit) {
+            try await perception.capture(binding: fixture.binding)
+        }
+        #expect(fixture.captures == 0)
+    }
+
+    @Test func frameTransformUsesDownscaledPixelsAndQuartzOrigin() async throws {
+        let fixture = Fixture()
+        let perception = fixture.perception()
+        try perception.grantPreview(for: fixture.binding)
+        let frame = try #require(try await perception.capture(binding: fixture.binding))
+        #expect(frame.quartzPoint(for: CGPoint(x: 40, y: 20)) == CGPoint(x: -600, y: 220))
+        #expect(frame.quartzPoint(for: CGPoint(x: 80, y: 0)) == nil)
+        #expect(frame.quartzPoint(for: CGPoint(x: -.infinity, y: 0)) == nil)
+    }
+
+    @Test func previewDoesNotAuthorizeExportAndExportGrantIsOneShot() async throws {
+        let fixture = Fixture()
+        let perception = fixture.perception()
+        try perception.grantPreview(for: fixture.binding)
+        let frame = try #require(try await perception.capture(binding: fixture.binding))
+        #expect(try await perception.localPreview(of: frame).width == 80)
+        var sends = 0
+        await #expect(throws: ControlPerceptionError.consentRequired) {
+            try await perception.withAuthorizedExport(of: frame, to: "Fixture destination") { _ in sends += 1 }
+        }
+        try await perception.authorizeExport(of: frame, to: "Fixture destination")
+        await #expect(throws: ControlPerceptionError.consentRequired) {
+            try await perception.withAuthorizedExport(of: frame, to: "Changed destination") { _ in sends += 1 }
+        }
+        try await perception.authorizeExport(of: frame, to: "Fixture destination")
+        try await perception.withAuthorizedExport(of: frame, to: "Fixture destination") { _ in sends += 1 }
+        await #expect(throws: ControlPerceptionError.consentRequired) {
+            try await perception.withAuthorizedExport(of: frame, to: "Fixture destination") { _ in sends += 1 }
+        }
+        #expect(sends == 1)
+    }
+
+    @Test func privacyChangesAndExpiredFramesBlockPreviouslyAuthorizedExport() async throws {
+        let fixture = Fixture()
+        let perception = fixture.perception()
+        try perception.grantPreview(for: fixture.binding)
+        let frame = try #require(try await perception.capture(binding: fixture.binding))
+        try await perception.authorizeExport(of: frame, to: "Fixture destination")
+        fixture.isPrivate = true
+        await #expect(throws: ControlPerceptionError.privateApplication) {
+            try await perception.withAuthorizedExport(of: frame, to: "Fixture destination") { _ in
+                Issue.record("Private frame escaped capture gate.")
+            }
+        }
+        fixture.isPrivate = false
+        try await perception.authorizeExport(of: frame, to: "Fixture destination")
+        fixture.instant += .seconds(5)
+        await #expect(throws: ControlPerceptionError.staleWindow) {
+            try await perception.withAuthorizedExport(of: frame, to: "Fixture destination") { _ in
+                Issue.record("Expired frame escaped capture gate.")
+            }
+        }
+    }
+
+    @Test func privateApplicationSettingsRoundTripAndDefaultOff() throws {
+        let decoder = JSONDecoder()
+        let oldSettings = try decoder.decode(SaysoSettings.self, from: Data("{}".utf8))
+        #expect(oldSettings.controlPrivateApplications.isEmpty)
+        var settings = oldSettings
+        settings.controlPrivateApplications = ["test.sayso.Fixture"]
+        let saved = try JSONEncoder().encode(settings)
+        #expect(try decoder.decode(SaysoSettings.self, from: saved).controlPrivateApplications
+                == settings.controlPrivateApplications)
+    }
+
+    private static func makeWindow(
+        _ binding: ControlWindowBinding, bounds: CGRect = CGRect(x: -800, y: 120, width: 400, height: 200)
+    ) -> ControlPerception.Window {
+        .init(binding: binding, bounds: bounds, displayID: 7, scale: 2)
+    }
+
+    @MainActor
+    private final class Fixture {
+        let binding = ControlWindowBinding(
+            processIdentifier: 412, processStart: Date(timeIntervalSince1970: 1),
+            windowID: 17, bundleIdentifier: "test.sayso.Fixture"
+        )
+        lazy var window = makeWindow(binding)
+        var isPrivate = false
+        var protectedContent = false
+        var verificationLimit = false
+        var white: CGFloat = 0
+        var captures = 0
+        var instant = ContinuousClock.now
+        var onCapture: () -> Void = {}
+        var onInspect: (ControlPerception.Verification) async -> Void = { _ in }
+        var verifications: [ControlPerception.Verification] = []
+
+        func perception() -> ControlPerception {
+            ControlPerception(
+                inspect: { _, verification in
+                    self.verifications.append(verification)
+                    await self.onInspect(verification)
+                    if verification == .full, self.verificationLimit {
+                        throw ControlPerceptionError.verificationLimit
+                    }
+                    guard !self.protectedContent else { throw ControlPerceptionError.protectedContent }
+                    return self.window
+                },
+                screenshot: { _, validate, authorize in
+                    try await validate()
+                    try authorize()
+                    self.captures += 1
+                    let context = try #require(CGContext(
+                        data: nil, width: 80, height: 40, bitsPerComponent: 8, bytesPerRow: 80,
+                        space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue
+                    ))
+                    context.setFillColor(gray: self.white, alpha: 1)
+                    context.fill(CGRect(x: 0, y: 0, width: 80, height: 40))
+                    self.onCapture()
+                    return try #require(context.makeImage())
+                },
+                isPrivate: { _ in self.isPrivate },
+                now: { self.instant }
+            )
+        }
+    }
+}
