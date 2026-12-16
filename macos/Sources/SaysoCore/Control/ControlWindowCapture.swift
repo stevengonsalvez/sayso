@@ -22,6 +22,147 @@ public enum ControlWindowCapture {
         )
     }
 
+    public static func activateVisualCaptureTarget(_ binding: ControlWindowBinding) async throws {
+        _ = try await inspect(binding, .identity)
+        let pid = binding.processIdentifier
+        if NSWorkspace.shared.frontmostApplication?.processIdentifier != pid {
+            guard let app = NSRunningApplication(processIdentifier: pid), app.activate() else {
+                throw ControlPerceptionError.staleWindow
+            }
+            for _ in 0..<8 {
+                if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid { break }
+                try await Task.sleep(for: .milliseconds(125))
+            }
+        }
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
+            throw ControlPerceptionError.staleWindow
+        }
+        _ = try await inspect(binding, .identity)
+    }
+
+    static func isVisualTargetFrontmost(_ binding: ControlWindowBinding) -> Bool {
+        guard let app = NSWorkspace.shared.frontmostApplication else { return false }
+        return app.processIdentifier == binding.processIdentifier && app.bundleIdentifier == binding.bundleIdentifier
+            && TextOutputTargetIdentity.processStartTime(of: binding.processIdentifier) == binding.processStart
+    }
+
+
+    static func postVisualClick(
+        to reviewedWindow: ControlPerception.Window, at point: CGPoint, targetLabel _: String,
+        verifyAccess: @MainActor () throws -> Void
+    ) throws {
+        let binding = reviewedWindow.binding
+        try ControlActionEvents.reviewedClick(at: point, mode: .drive, approved: true, beforeDown: {
+            try verifyAccess()
+            guard !IsSecureEventInputEnabled(), isVisualTargetFrontmost(binding),
+                  reviewedWindow.bounds.contains(point), topWindowMatches(reviewedWindow, at: point),
+                  let window = ControlActionEvents.pointerWindow(ownedBy: binding.processIdentifier, containing: [point]),
+                  window.id == binding.windowID, window.bounds == reviewedWindow.bounds else {
+                throw ControlPerceptionError.staleWindow
+            }
+            try ControlActionEvents.requireReleasedPointerButtons()
+        })
+    }
+
+    static func verifyVisualHit(
+        _ window: ControlPerception.Window, at point: CGPoint, targetLabel: String
+    ) async throws -> String {
+        let binding = window.binding
+        let pid = binding.processIdentifier
+        guard window.bounds.contains(point), isVisualTargetFrontmost(binding), topWindowMatches(window, at: point) else {
+            throw ControlPerceptionError.staleWindow
+        }
+        let verifiedLabel = try await checkAX {
+            let (_, axWindow, id, bounds) = try focusedWindow(pid: pid)
+            guard id == binding.windowID, bounds == window.bounds else { throw ControlPerceptionError.staleWindow }
+            let systemWide = AXUIElementCreateSystemWide()
+            AXUIElementSetMessagingTimeout(systemWide, 0.15)
+            var hit: AXUIElement?
+            guard AXUIElementCopyElementAtPosition(systemWide, Float(point.x), Float(point.y), &hit) == .success,
+                  var node = hit else { throw ControlVisionError.unverifiedPoint }
+
+            let deadline = ContinuousClock.now + .milliseconds(350)
+            var matchedLabel: String?
+            for _ in 0..<32 {
+                guard ContinuousClock.now < deadline else { throw ControlVisionError.unverifiedPoint }
+                try checkRole(node, pid: pid)
+                if CFEqual(node, axWindow) {
+                    guard let matchedLabel else { throw ControlVisionError.unverifiedPoint }
+                    return matchedLabel
+                }
+                try requireNoninteractiveVisualHit(node)
+                if let label = try staticTextLabel(node),
+                   label.compare(targetLabel, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame {
+                    matchedLabel = label
+                }
+                guard let parent = try optionalElement(kAXParentAttribute, from: node) else { break }
+                node = parent
+            }
+            throw ControlVisionError.unverifiedPoint
+        }
+        guard isVisualTargetFrontmost(binding), topWindowMatches(window, at: point) else {
+            throw ControlVisionError.unverifiedPoint
+        }
+        return verifiedLabel
+    }
+
+    private nonisolated static func staticTextLabel(_ node: AXUIElement) throws -> String? {
+        guard try attribute(kAXRoleAttribute, from: node) as? String == "AXStaticText" else { return nil }
+        for name in [kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute] {
+            if let value = try attribute(name, from: node) as? String {
+                let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty && trimmed.utf8.prefix(257).count <= 256 { return trimmed }
+            }
+        }
+        return nil
+    }
+
+    private nonisolated static func requireNoninteractiveVisualHit(_ node: AXUIElement) throws {
+        let passiveRoles: Set<String> = ["AXStaticText", "AXGroup", "AXLayoutArea", "AXScrollArea", "AXWebArea",
+                                         "AXDocument", "AXUnknown", "AXSplitGroup"]
+        guard let role = try attribute(kAXRoleAttribute, from: node) as? String, passiveRoles.contains(role) else {
+            throw ControlVisionError.accessibilityTargetAvailable
+        }
+        var names: CFArray?
+        let status = AXUIElementCopyActionNames(node, &names)
+        let passiveActions: Set<String> = ["AXScrollToVisible", "AXScrollUp", "AXScrollDown", "AXScrollLeft", "AXScrollRight"]
+        switch status {
+        case .success:
+            guard let actions = names as? [String], Set(actions).isSubset(of: passiveActions) else {
+                throw ControlVisionError.accessibilityTargetAvailable
+            }
+        case .actionUnsupported:
+            break
+        default:
+            throw ControlVisionError.unverifiedPoint
+        }
+        for name in [kAXFocusedAttribute, kAXValueAttribute, kAXSelectedAttribute] {
+            var settable = DarwinBoolean(false)
+            switch AXUIElementIsAttributeSettable(node, name as CFString, &settable) {
+            case .success:
+                if settable.boolValue { throw ControlVisionError.accessibilityTargetAvailable }
+            case .attributeUnsupported:
+                break
+            default:
+                throw ControlVisionError.unverifiedPoint
+            }
+        }
+    }
+
+    private static func topWindowMatches(_ window: ControlPerception.Window, at point: CGPoint) -> Bool {
+        guard let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+                as? [[String: Any]] else { return false }
+        for info in windows {
+            guard (info[kCGWindowAlpha as String] as? Double) != 0,
+                  let dictionary = info[kCGWindowBounds as String] as? NSDictionary,
+                  let bounds = CGRect(dictionaryRepresentation: dictionary as CFDictionary),
+                  bounds.contains(point) else { continue }
+            return info[kCGWindowNumber as String] as? CGWindowID == window.binding.windowID
+                && info[kCGWindowOwnerPID as String] as? pid_t == window.binding.processIdentifier && bounds == window.bounds
+        }
+        return false
+    }
+
     static func inspect(
         _ binding: ControlWindowBinding, _ verification: ControlPerception.Verification
     ) async throws -> ControlPerception.Window {

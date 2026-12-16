@@ -343,9 +343,6 @@ extension AXCandidateCapture {
             guard let checkPointerInput,
                   let window = ControlActionEvents.pointerWindow(ownedBy: application.processIdentifier, containing: [target.point])
             else { throw SaysoError.staleTarget }
-            let down = try ControlActionEvents.mouse(.leftMouseDown, at: target.point)
-            let up = try ControlActionEvents.mouse(.leftMouseUp, at: target.point)
-            try ControlActionEvents.verifyCanPost()
             guard try hitDecision(target: target.element, in: root, at: target.point) == .pointer else {
                 throw SaysoError.staleTarget
             }
@@ -358,10 +355,10 @@ extension AXCandidateCapture {
                   try hitDecision(target: current.element, in: root, at: current.point) == .pointer,
                   ControlActionEvents.pointerWindow(ownedBy: application.processIdentifier, containing: [target.point]) == window
             else { throw SaysoError.staleTarget }
-            try checkPointerInput()
-            try checkPointerDispatch(application)
-            ControlActionEvents.post(down, to: .hid)
-            ControlActionEvents.post(up, to: .hid)
+            try ControlActionEvents.reviewedClick(at: target.point, mode: mode, approved: approved, beforeDown: {
+                try checkPointerInput()
+                try checkPointerDispatch(application)
+            })
             let method: ControlExecutionMethod = .pointerClick
             if !wasSelected {
                 for _ in 0..<5 {
@@ -448,11 +445,7 @@ extension AXCandidateCapture {
         guard !app.isTerminated, NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier else {
             throw SaysoError.staleTarget
         }
-        if requireReleasedButtons {
-            guard ![CGMouseButton.left, .right, .center].contains(where: {
-                CGEventSource.buttonState(.hidSystemState, button: $0)
-            }) else { throw SaysoError.staleTarget }
-        }
+        if requireReleasedButtons { try ControlActionEvents.requireReleasedPointerButtons() }
     }
 
 }

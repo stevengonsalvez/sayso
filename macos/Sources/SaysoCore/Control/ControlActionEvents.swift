@@ -205,6 +205,29 @@ enum ControlActionEvents {
         ).location != NSNotFound
     }
 
+    static func requireReleasedPointerButtons() throws {
+        guard ![CGMouseButton.left, .right, .center].contains(where: {
+            CGEventSource.buttonState(.hidSystemState, button: $0)
+        }) else { throw SaysoError.staleTarget }
+    }
+
+    @MainActor
+    static func reviewedClick(
+        at point: CGPoint, mode: ControlExecutionMode, approved: Bool,
+        beforeDown: @MainActor () throws -> Void,
+        verifyPosting: () throws -> Void = verifyCanPost,
+        post send: (CGEvent, Destination) -> Void = post
+    ) throws {
+        try requireReviewedPointer(mode: mode, approved: approved)
+        let down = try mouse(.leftMouseDown, at: point)
+        let up = try mouse(.leftMouseUp, at: point)
+        try verifyPosting()
+        try Task.checkCancellation()
+        try beforeDown()
+        send(down, .hid)
+        send(up, .hid)
+    }
+
     static func reviewedDrag(
         from source: CGPoint, through lift: CGPoint, to target: CGPoint,
         mode: ControlExecutionMode, approved: Bool,

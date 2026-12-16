@@ -146,6 +146,15 @@ public enum ControlPolicy {
         return .init(score >= reviewScore ? .confirm : .allow, .localRisk, riskScore: score)
     }
 
+    // A visual point carries observed AX evidence and exact human review rather than model confidence.
+    static func evaluateVisualClick(verifiedTargetName: String) -> ControlSafetyDecision {
+        guard !verifiedTargetName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return .init(.deny, .invalidAction)
+        }
+        if isRiskyName(verifiedTargetName) { return .init(.deny, .targetNameFloor) }
+        return .init(.confirm, .pointerReview)
+    }
+
     private static func target(of action: DesktopAction, in snapshot: DesktopSnapshot?) -> (name: String?, role: String?) {
         switch action {
         case .type, .key(.return, _), .key(.space, _):

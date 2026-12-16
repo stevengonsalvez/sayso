@@ -31,8 +31,20 @@ struct ControlModelTransport {
 
     var isLocal: Bool { vendor == .ollama || vendor == .lmstudio }
 
-    func request(system: String, prompt: String) throws -> URLRequest {
-        let endpoint: String
+    private var endpoint: String {
+        switch vendor {
+        case .jev: return ""
+        case .anthropic: return "\(cloudBaseURL)/messages"
+        case .openai, .openrouter: return "\(cloudBaseURL)/chat/completions"
+        case .gemini: return "\(cloudBaseURL)/models/\(model):streamGenerateContent?alt=sse"
+        case .ollama: return "http://127.0.0.1:11434/api/chat"
+        case .lmstudio: return "http://127.0.0.1:1234/v1/chat/completions"
+        }
+    }
+
+    var visionDestination: String { "\(vendor.rawValue):\(model) @ \(endpoint)" }
+
+    func request(system: String, prompt: String, visionPNG: Data? = nil) throws -> URLRequest {
         var headers: [String: String] = [:]
         let user = ["role": "user", "content": prompt]
         let messages = [["role": "system", "content": system], user]
@@ -41,24 +53,20 @@ struct ControlModelTransport {
         case .jev:
             throw ControlModelPlannerError.useTypedJev
         case .anthropic:
-            endpoint = "\(cloudBaseURL)/messages"
             headers["x-api-key"] = apiKey
             headers["anthropic-version"] = "2023-06-01"
             body["system"] = system
             body["messages"] = [user]
             body["max_tokens"] = Self.outputTokenCap
         case .openai:
-            endpoint = "\(cloudBaseURL)/chat/completions"
             headers["Authorization"] = apiKey.map { "Bearer \($0)" }
             body["max_completion_tokens"] = Self.outputTokenCap
             if Self.openAILowEffortModels.contains(model) { body["reasoning_effort"] = "low" }
         case .openrouter:
-            endpoint = "\(cloudBaseURL)/chat/completions"
             headers["Authorization"] = apiKey.map { "Bearer \($0)" }
             body["max_tokens"] = Self.outputTokenCap
             body["provider"] = ["allow_fallbacks": false]
         case .gemini:
-            endpoint = "\(cloudBaseURL)/models/\(model):streamGenerateContent?alt=sse"
             headers["x-goog-api-key"] = apiKey
             var generationConfig: [String: Any] = ["maxOutputTokens": Self.outputTokenCap]
             switch model {
@@ -78,14 +86,15 @@ struct ControlModelTransport {
                 "generationConfig": generationConfig,
             ]
         case .ollama:
-            endpoint = "http://127.0.0.1:11434/api/chat"
             body["options"] = ["num_predict": Self.outputTokenCap]
         case .lmstudio:
-            endpoint = "http://127.0.0.1:1234/v1/chat/completions"
             body["max_tokens"] = Self.outputTokenCap
             if let apiKey, !apiKey.isEmpty, apiKey.utf8.allSatisfy({ (33 ... 126).contains($0) }) {
                 headers["Authorization"] = "Bearer \(apiKey)"
             }
+        }
+        if let visionPNG {
+            try attachVisionPNG(visionPNG, system: system, prompt: prompt, body: &body)
         }
         guard let url = URL(string: endpoint) else { throw ControlModelPlannerError.invalidSelection }
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
@@ -97,6 +106,38 @@ struct ControlModelTransport {
             request.setValue(value, forHTTPHeaderField: field)
         }
         return request
+    }
+
+    private func attachVisionPNG(
+        _ png: Data, system: String, prompt: String, body: inout [String: Any]
+    ) throws {
+        let signature: [UInt8] = [137, 80, 78, 71, 13, 10, 26, 10]
+        guard png.count <= 5 * 1024 * 1024, png.starts(with: signature) else {
+            throw ControlVisionError.unavailable
+        }
+        let image = png.base64EncodedString()
+        let systemMessage = ["role": "system", "content": system]
+        let text = ["type": "text", "text": prompt]
+        switch vendor {
+        case .jev:
+            throw ControlModelPlannerError.useTypedJev
+        case .anthropic:
+            let source = ["type": "base64", "media_type": "image/png", "data": image]
+            let content: [[String: Any]] = [text, ["type": "image", "source": source]]
+            body["messages"] = [["role": "user", "content": content]]
+        case .openai, .openrouter, .lmstudio:
+            let content: [[String: Any]] = [
+                text, ["type": "image_url", "image_url": ["url": "data:image/png;base64,\(image)"]]
+            ]
+            body["messages"] = [systemMessage, ["role": "user", "content": content] as [String: Any]]
+        case .gemini:
+            let parts: [[String: Any]] = [
+                ["text": prompt], ["inlineData": ["mimeType": "image/png", "data": image]]
+            ]
+            body["contents"] = [["role": "user", "parts": parts]]
+        case .ollama:
+            body["messages"] = [systemMessage, ["role": "user", "content": prompt, "images": [image]] as [String: Any]]
+        }
     }
 
     func validate(_ response: URLResponse) throws {

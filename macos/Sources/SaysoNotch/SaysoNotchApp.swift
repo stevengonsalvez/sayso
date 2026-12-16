@@ -342,6 +342,7 @@ final class SaysoAppModel: ObservableObject {
     private lazy var controlInputMonitor = ControlInputMonitor(
         awaitingUserDecision: { [weak self] in
             guard let self else { return false }
+            if let visualControl = self.visualControl { return visualControl.awaitsUserDecision() }
             return self.pendingControlStep != nil || self.controlRun?.isAwaitingClarification == true
         },
         clarificationHotKey: { [weak self] in
@@ -352,6 +353,9 @@ final class SaysoAppModel: ObservableObject {
         onSignal: { [weak self] in self?.handleControlInput($0) }
     )
     private var controlRun: ControlRunEngine?
+    private var visualControl: (
+        id: UUID, awaitsUserDecision: @MainActor () -> Bool, cancel: @MainActor () -> Void
+    )?
     private let controlGuide = ControlGuidePanel()
     private var controlExecutionTask: Task<Void, Never>?
     private var controlPreparationTask: Task<Void, Never>?
@@ -2356,6 +2360,48 @@ final class SaysoAppModel: ObservableObject {
         }
     }
 
+    func beginVisualControl(
+        selection: ControlPlannerModel, awaitsUserDecision: @escaping @MainActor () -> Bool,
+        onCancel: @escaping @MainActor () -> Void
+    ) throws -> UUID {
+        try validateVisualPlanner(selection: selection)
+        guard visualControl == nil, controlInputMonitor.start() else { throw ControlVisionError.unavailable }
+        let id = UUID()
+        visualControl = (id, awaitsUserDecision, onCancel)
+        return id
+    }
+
+    func validateVisualControl(_ id: UUID, selection: ControlPlannerModel) throws {
+        guard visualControl?.id == id else { throw ControlVisionError.staleReview }
+        try validateVisualPlanner(selection: selection)
+        try controlInputMonitor.requireActivePointerInput()
+    }
+
+    func endVisualControl(_ id: UUID) {
+        guard visualControl?.id == id else { return }
+        visualControl = nil
+        controlInputMonitor.stop()
+    }
+
+    func makeVisualPlanner(selection: ControlPlannerModel) throws -> ControlVisionPlanner {
+        try validateVisualPlanner(selection: selection)
+        return try ControlVisionPlanner(
+            model: selection,
+            apiKey: selection.requiresAPIKey ? controlPlannerKey(for: selection) : nil,
+            cloudConsent: Self.permitsControlPlannerAXUpload(selection, settings: settings)
+        )
+    }
+
+    func validateVisualPlanner(selection: ControlPlannerModel) throws {
+        guard settings.desktopControlEnabled, settings.controlExecutionMode == .drive,
+              controlRun == nil, controlPreparationTask == nil, !isControlPaused,
+              selection.vendor != .jev,
+              try ControlPlannerModel(setting: settings.controlPlannerModel) == selection,
+              !selection.requiresAPIKey || Self.permitsControlPlannerAXUpload(selection, settings: settings) else {
+            throw ControlVisionError.unavailable
+        }
+    }
+
     func controlPlannerKey(for planner: ControlPlannerModel) -> String? {
         guard let service = planner.apiKeyServiceIdentifier,
               let key = secrets.secret(named: service)?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -2542,6 +2588,7 @@ final class SaysoAppModel: ObservableObject {
             startAutomation()
         } else {
             automation.stop()
+            if visualControl != nil { cancelControl() }
             controlGuide.hide()
             clearPendingControlStep()
             controlPreparationTask?.cancel()
@@ -2556,7 +2603,7 @@ final class SaysoAppModel: ObservableObject {
     func setControlExecutionMode(_ mode: ControlExecutionMode) {
         guard mode != settings.controlExecutionMode else { return }
         controlGuide.hide()
-        if controlRun != nil || controlPreparationTask != nil { cancelControl() }
+        if controlRun != nil || controlPreparationTask != nil || visualControl != nil { cancelControl() }
         settings.controlExecutionMode = mode
         save()
     }
@@ -3033,7 +3080,7 @@ final class SaysoAppModel: ObservableObject {
             endControl(.cancelled, message: controlStatus)
             controlRun = nil
         }
-        guard controlRun == nil, controlPreparationTask == nil else {
+        guard controlRun == nil, controlPreparationTask == nil, visualControl == nil else {
             controlStatus = "Control command already active."
             return
         }
@@ -3152,6 +3199,11 @@ final class SaysoAppModel: ObservableObject {
     }
 
     private func handleControlInput(_ signal: ControlInputMonitor.Signal) {
+        if let visualControl {
+            endVisualControl(visualControl.id)
+            visualControl.cancel()
+            return
+        }
         switch signal {
         case .takeover:
             guard !isControlPaused, controlRun != nil || controlPreparationTask != nil else { return }
@@ -3177,6 +3229,11 @@ final class SaysoAppModel: ObservableObject {
     }
 
     func cancelControl(status: String? = nil) {
+        if let visualControl {
+            endVisualControl(visualControl.id)
+            visualControl.cancel()
+            return
+        }
         controlGuide.hide()
         clearPendingControlStep()
         if controlPreparationTask != nil {
@@ -5104,6 +5161,7 @@ private struct ControlWorkspace: View {
                 }
 
                 ControlPerceptionSection(model: model)
+                ControlVisionEntry(model: model)
 
                 if let pending = model.pendingControlStep {
                     SaysoCard {
