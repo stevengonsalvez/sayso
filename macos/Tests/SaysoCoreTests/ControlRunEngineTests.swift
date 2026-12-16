@@ -125,13 +125,41 @@ struct ControlRunEngineTests {
         }
         let run = try desktop.engine(goal: "open calculator and calculate 2 times 3")
 
-        #expect(await run.run() == .finished(.completed, message: "Control completed: 6"))
+        guard case let .review(clear) = await run.run() else {
+            Issue.record("Expected review before clearing Calculator")
+            return
+        }
+        #expect(clear.candidateTitle == "Clear")
+        #expect(desktop.executed.count == 1)
+        #expect(await run.run(approving: clear.id) == .finished(.completed, message: "Control completed: 6"))
         #expect(desktop.requests.count == 1)
         #expect(desktop.pauses == Array(repeating: .milliseconds(400), count: 3))
         #expect(desktop.executed.first?.step == launch)
         let clicks = Array(desktop.executed.dropFirst())
         #expect(clicks.map { $0.step.candidateTitle } == titles.map(Optional.some))
-        #expect(clicks.allSatisfy { $0.approved })
+        #expect(clicks.filter(\.approved).map { $0.step.candidateTitle } == ["Clear"])
+    }
+
+    @Test func repeatedPlannerStepRequiresTwoDifferentApprovals() async throws {
+        let desktop = Desktop()
+        let step = click()
+        desktop.decide = { [unowned desktop] _ in
+            (.execute(step, finishes: !desktop.executed.isEmpty), [])
+        }
+        let run = try desktop.engine(goal: "Select a fixture twice")
+
+        guard case let .review(first) = await run.run(),
+              case let .review(second) = await run.run(approving: first.id) else {
+            Issue.record("Expected two reviews")
+            return
+        }
+
+        #expect(first.id != second.id)
+        #expect(first.action == second.action)
+        #expect(await run.run(approving: first.id) == .unchanged)
+        #expect(desktop.executed.count == 1)
+        #expect(await run.run(approving: second.id) == .finished(.completed, message: "Control completed"))
+        #expect(desktop.executed.map { $0.step.id } == [first.id, second.id])
     }
 
     @Test func pointerClickRequiresExactApprovalAndExecutesOnce() async throws {
@@ -140,14 +168,15 @@ struct ControlRunEngineTests {
         desktop.decide = { _ in (.execute(step, finishes: true), []) }
         let run = try desktop.engine(goal: "Select a fixture")
 
-        #expect(await run.run() == .review(step))
+        let offered = try #require(await offerReview(run))
+        #expect(offered.action == step.action)
         #expect(await run.run() == .unchanged)
         #expect(await run.run(approving: UUID()) == .unchanged)
         #expect(desktop.executed.isEmpty)
-        #expect(await run.run(approving: step.id) == .finished(.completed, message: "Control completed"))
-        #expect(await run.run(approving: step.id) == .finished(.completed, message: "Control completed"))
+        #expect(await run.run(approving: offered.id) == .finished(.completed, message: "Control completed"))
+        #expect(await run.run(approving: offered.id) == .finished(.completed, message: "Control completed"))
         #expect(desktop.executed.count == 1)
-        #expect(desktop.executed.first?.step == step)
+        #expect(desktop.executed.first?.step == offered)
         #expect(desktop.executed.first?.approved == true)
     }
 
@@ -157,10 +186,11 @@ struct ControlRunEngineTests {
         desktop.decide = { _ in (.execute(step, finishes: true), []) }
         let run = try desktop.engine(goal: "Select a fixture")
 
-        #expect(await run.run() == .review(step))
+        let offered = try #require(await offerReview(run))
+        #expect(offered.action == step.action)
         let cancelled = await run.cancel(message: "Action discarded")
         #expect(cancelled == .finished(.cancelled, message: "Action discarded"))
-        #expect(await run.run(approving: step.id) == cancelled)
+        #expect(await run.run(approving: offered.id) == cancelled)
         #expect(await run.sessionState().result == .cancelled)
         #expect(desktop.executed.isEmpty)
     }
@@ -176,6 +206,22 @@ struct ControlRunEngineTests {
 
         #expect(await run.run() == .finished(.cancelled, message: "Control command cancelled."))
         #expect(desktop.executed.isEmpty)
+        #expect(await run.sessionState().result == .cancelled)
+    }
+
+    @Test func cancellationDuringExecutionCannotReportCompletionOrReplan() async throws {
+        let desktop = Desktop()
+        let step = click()
+        desktop.decide = { _ in (.execute(step, finishes: true), []) }
+        let run = try desktop.engine(goal: "Select a fixture")
+        desktop.afterExecute = { [weak run] in _ = await run?.cancel() }
+
+        let offered = try #require(await offerReview(run))
+        #expect(offered.action == step.action)
+        #expect(await run.run(approving: offered.id) == .finished(.cancelled, message: "Control command cancelled."))
+        #expect(desktop.executed.count == 1)
+        #expect(desktop.audit.count == 1)
+        #expect(desktop.requests.count == 1)
         #expect(await run.sessionState().result == .cancelled)
     }
 
@@ -228,7 +274,8 @@ struct ControlRunEngineTests {
             return
         }
         #expect(reviewed.action == fresh.action)
-        #expect(captures == 2)
+        #expect(desktop.requests.map { $0.snapshot.observations } == [["Capture 1"], ["Capture 2"]])
+        #expect(captures == 3) // The safety gate recaptures before offering approval.
         #expect(planner.wasCancelled)
         #expect(desktop.executed.isEmpty)
         #expect(await run.run() == .unchanged)
@@ -239,18 +286,19 @@ struct ControlRunEngineTests {
         let repeatedClick = click()
         desktop.decide = { _ in (.execute(repeatedClick, finishes: true), []) }
         let run = try desktop.engine(goal: "Click the fixture")
-        #expect(await run.run() == .review(repeatedClick))
+        let offered = try #require(await offerReview(run))
+        #expect(offered.action == repeatedClick.action)
 
         #expect(run.pauseForUserTakeover())
-        #expect(await run.run(approving: repeatedClick.id) == .paused)
+        #expect(await run.run(approving: offered.id) == .paused)
         #expect(run.resumeAfterUserTakeover())
-        #expect(await run.run(approving: repeatedClick.id) == .unchanged)
+        #expect(await run.run(approving: offered.id) == .unchanged)
         guard case let .review(fresh) = await run.run() else {
             Issue.record("Expected another click review")
             return
         }
-        #expect(fresh.id != repeatedClick.id)
-        #expect(await run.run(approving: repeatedClick.id) == .unchanged)
+        #expect(fresh.id != offered.id)
+        #expect(await run.run(approving: offered.id) == .unchanged)
         #expect(desktop.executed.isEmpty)
         #expect(await run.run(approving: fresh.id) == .finished(.completed, message: "Control completed"))
         #expect(desktop.executed.map { $0.step } == [fresh])
@@ -261,29 +309,89 @@ struct ControlRunEngineTests {
         let desktop = Desktop()
         let step = click()
         desktop.decide = { _ in (.execute(step, finishes: true), []) }
-        let run = try desktop.engine(goal: "Click the fixture")
-        #expect(await run.run() == .review(step))
+        let auditURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let store = ControlAuditStore(fileURL: auditURL)
+        let run = try desktop.engine(goal: "Click the fixture", audit: store)
+        let offered = try #require(await offerReview(run))
+        #expect(offered.action == step.action)
 
         #expect(run.pauseForUserTakeover())
+        #expect(await run.run() == .paused)
+        #expect(await store.entries().compactMap { $0.decision?.verdict } == [.confirm])
         let cancelled = await run.cancel()
         #expect(!run.resumeAfterUserTakeover())
-        #expect(await run.run(approving: step.id) == cancelled)
+        #expect(await run.run(approving: offered.id) == cancelled)
         #expect(desktop.executed.isEmpty)
     }
 
-    @Test func cancellationDuringExecutionCannotReportCompletionOrReplan() async throws {
+    @Test func takeoverDuringExecutorPreparationStopsDispatchAndRequiresNewApproval() async throws {
         let desktop = Desktop()
-        let step = click()
-        desktop.decide = { _ in (.execute(step, finishes: true), []) }
-        let run = try desktop.engine(goal: "Select a fixture")
-        desktop.afterExecute = { [weak run] in _ = await run?.cancel() }
+        let click = self.click()
+        desktop.decide = { _ in (.execute(click, finishes: true), []) }
+        let run = try desktop.engine(goal: "Click the fixture")
+        guard case let .review(first) = await run.run() else {
+            Issue.record("Expected a click review")
+            return
+        }
 
-        #expect(await run.run() == .review(step))
-        #expect(await run.run(approving: step.id) == .finished(.cancelled, message: "Control command cancelled."))
+        let started = AsyncStream<Void>.makeStream()
+        let release = AsyncStream<Void>.makeStream()
+        desktop.beforeDispatch = {
+            started.continuation.yield(())
+            for await _ in release.stream { break }
+        }
+        let running = Task { await run.run(approving: first.id) }
+        for await _ in started.stream { break }
+        #expect(run.pauseForUserTakeover())
+        #expect(run.resumeAfterUserTakeover())
+        release.continuation.finish()
+
+        guard case let .review(fresh) = await running.value else {
+            Issue.record("Expected fresh review after preparation was interrupted")
+            return
+        }
+        #expect(fresh.id != first.id)
+        #expect(desktop.executed.isEmpty)
+        #expect(await run.sessionState().actionCount == 0)
+        #expect(await run.run(approving: first.id) == .unchanged)
+        desktop.beforeDispatch = {}
+        #expect(await run.run(approving: fresh.id) == .finished(.completed, message: "Control completed"))
         #expect(desktop.executed.count == 1)
-        #expect(desktop.audit.count == 1)
-        #expect(desktop.requests.count == 1)
-        #expect(await run.sessionState().result == .cancelled)
+    }
+
+    @Test func takeoverBeforeCalculatorClearDispatchKeepsClearFirstOnResume() async throws {
+        let desktop = Desktop()
+        let titles = ["Clear", "2", "Multiply", "3", "Equals"]
+        let elements = titles.map { DesktopElement(id: $0, role: "AXButton", title: $0) }
+        desktop.read = { [unowned desktop] in
+            (Desktop.snapshot(elements: elements, observations: desktop.executed.count == 5 ? ["6"] : []),
+             ControlTryNowPolicy.calculatorBundleIdentifier)
+        }
+        let run = try desktop.engine(goal: "open calculator and calculate 2 times 3")
+        guard case let .review(originalClear) = await run.run() else {
+            Issue.record("Expected an offer for Calculator Clear")
+            return
+        }
+        #expect(originalClear.candidateTitle == "Clear")
+        desktop.beforeDispatch = { [weak run] in
+            await Task.yield()
+            #expect(run?.pauseForUserTakeover() == true)
+        }
+
+        #expect(await run.run(approving: originalClear.id) == .paused)
+        #expect(desktop.executed.isEmpty)
+        #expect(await run.sessionState().actionCount == 0)
+        desktop.beforeDispatch = {}
+        #expect(run.resumeAfterUserTakeover())
+        guard case let .review(freshClear) = await run.run() else {
+            Issue.record("Expected a fresh Clear offer")
+            return
+        }
+        #expect(freshClear.candidateTitle == "Clear")
+        #expect(freshClear.id != originalClear.id)
+        #expect(await run.run(approving: originalClear.id) == .unchanged)
+        #expect(await run.run(approving: freshClear.id) == .finished(.completed, message: "Control completed: 6"))
+        #expect(desktop.executed.map { $0.step.candidateTitle } == titles.map(Optional.some))
     }
 
     @Test func duplicateOpenSkipsDispatchAndChargesBothBudgets() async throws {
@@ -303,6 +411,32 @@ struct ControlRunEngineTests {
         let state = await run.sessionState()
         #expect(state.actionCount == 3)
         #expect(state.consecutiveNoEffectCount == 2)
+    }
+
+    @Test func ambiguousAXWriteStopsWithoutRetryOrReplan() async throws {
+        let desktop = Desktop()
+        let snapshot = Desktop.snapshot(elements: [.init(id: "fixture", role: "AXButton", title: "Send")])
+        desktop.read = { (snapshot, nil) }
+        let press = ControlPlanStep(action: .press(elementID: "fixture", expectedFingerprint: snapshot.fingerprint),
+                                    confidence: 0.9, reason: "Press fixture", candidateTitle: "Continue")
+        desktop.decide = { _ in (.execute(press, finishes: false), []) }
+        var writes = 0
+        desktop.afterExecute = {
+            try ControlAXMessaging.write(settingTimeout: true, rejection: "Visible control rejected click") {
+                writes += 1
+                return .cannotComplete
+            }
+        }
+        let run = try desktop.engine(goal: "Press the fixture")
+
+        let review = try #require(await offerReview(run))
+        #expect(writes == 0)
+        let message = ControlAXMessaging.WriteError.unconfirmed.localizedDescription
+        #expect(await run.run(approving: review.id) == .finished(.failed, message: message))
+        #expect(await run.run() == .finished(.failed, message: message))
+        #expect(desktop.requests.count == 1)
+        #expect(writes == 1)
+        #expect(await run.sessionState().actionCount == 1)
     }
 
     @Test func captureAndExecutionErrorsStopTheRun() async throws {
@@ -329,6 +463,75 @@ struct ControlRunEngineTests {
         #expect(await executeFailure.sessionState().actionCount == 1)
     }
 
+    @Test func riskyActualNameRequiresReviewDespitePlannerLabel() async throws {
+        let desktop = Desktop()
+        let snapshot = Desktop.snapshot(elements: [.init(id: "row", role: "AXButton", title: "Send")])
+        desktop.read = { (snapshot, nil) }
+        let step = ControlPlanStep(action: .press(elementID: "row", expectedFingerprint: snapshot.fingerprint),
+                                   confidence: 1, reason: "Fixture", candidateTitle: "Next")
+        desktop.decide = { _ in (.execute(step, finishes: true), []) }
+        let run = try desktop.engine(goal: "Use fixture")
+
+        let offered = try #require(await offerReview(run))
+        #expect(offered.action == step.action)
+        #expect(desktop.executed.isEmpty)
+        #expect(await run.run(approving: offered.id) == .finished(.completed, message: "Control completed"))
+        #expect(desktop.executed.count == 1)
+    }
+
+    @Test func dispatchDenialOverridesExactReviewApproval() async throws {
+        let desktop = Desktop()
+        let step = ControlPlanStep(action: .key(.return, expectedFingerprint: "fixture"),
+                                   confidence: 0.9, reason: "Fixture")
+        desktop.decide = { _ in (.execute(step, finishes: true), []) }
+        let store = ControlAuditStore(fileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
+        let run = try desktop.engine(goal: "Use fixture", audit: store)
+        let offered = try #require(await offerReview(run))
+        #expect(offered.action == step.action)
+
+        #expect(await store.entries().compactMap { $0.decision?.verdict } == [.confirm])
+        desktop.read = { (Desktop.snapshot(), "com.apple.Terminal") }
+        #expect(await run.run(approving: offered.id) == .finished(
+            .failed, message: SaysoError.invalidAction("Control safety policy denied this action").localizedDescription
+        ))
+        #expect(desktop.executed.isEmpty)
+        #expect(await store.entries().compactMap { $0.decision?.verdict } == [.deny, .confirm])
+    }
+
+    @Test func changedTargetInvalidatesReviewBeforeDispatch() async throws {
+        let desktop = Desktop()
+        let original = Desktop.snapshot(elements: [.init(id: "row", role: "AXButton", title: "Send")])
+        desktop.read = { (original, nil) }
+        let step = ControlPlanStep(action: .press(elementID: "row", expectedFingerprint: original.fingerprint),
+                                   confidence: 0.9, reason: "Fixture", candidateTitle: "Send")
+        desktop.decide = { _ in (.execute(step, finishes: true), []) }
+        let run = try desktop.engine(goal: "Use fixture")
+        let offered = try #require(await offerReview(run))
+        #expect(offered.action == step.action)
+
+        desktop.read = { (Desktop.snapshot(elements: [.init(id: "row", role: "AXButton", title: "Pay")]), nil) }
+        #expect(await run.run(approving: offered.id) == .finished(.failed, message: SaysoError.staleTarget.localizedDescription))
+        #expect(desktop.executed.isEmpty)
+    }
+
+    @Test func invalidConfidenceNeverPromptsOrDispatches() async throws {
+        for confidence in [Double.nan, .infinity, -0.1, 1.01] {
+            let desktop = Desktop()
+            desktop.decide = { _ in (.execute(self.click(confidence: confidence), finishes: true), self.choices) }
+            let run = try desktop.engine(goal: "Use fixture")
+            guard case .finished(.failed, _) = await run.run() else {
+                Issue.record("Invalid confidence should terminate the run")
+                continue
+            }
+            #expect(desktop.executed.isEmpty)
+        }
+    }
+
+    private func offerReview(_ run: ControlRunEngine) async -> ControlPlanStep? {
+        guard case let .review(step) = await run.run() else { return nil }
+        return step
+    }
+
     private func click(confidence: Double = 0.9) -> ControlPlanStep {
         .init(action: .clickAt(elementID: "fixture-row", expectedFingerprint: "fixture"),
               confidence: confidence, reason: "Click fixture row", planningSource: .jev)
@@ -344,6 +547,7 @@ private final class Desktop {
     var effect: ControlEffect = .observed
     var decide: ControlRunEngine.Planner = { _ in (.done, []) }
     var read: ControlRunEngine.Capture = { (Desktop.snapshot(), nil) }
+    var beforeDispatch: () async -> Void = {}
     var afterExecute: () async throws -> Void = {}
 
     static func snapshot(elements: [DesktopElement] = [], observations: [String] = []) -> DesktopSnapshot {
@@ -351,7 +555,7 @@ private final class Desktop {
               focusedRole: "", focusedValue: "", isProtected: false, observations: observations, elements: elements)
     }
 
-    func engine(goal: String, isTryNow: Bool = false) throws -> ControlRunEngine {
+    func engine(goal: String, isTryNow: Bool = false, audit store: ControlAuditStore? = nil) throws -> ControlRunEngine {
         try .init(
             cycle: .init(goal: goal), isTryNow: isTryNow,
             plan: { request in
@@ -359,17 +563,20 @@ private final class Desktop {
                 return try await self.decide(request)
             },
             capture: { try self.read() },
-            execute: { step, approved in
+            execute: { step, approved, checkDispatch in
+                await self.beforeDispatch()
+                try checkDispatch()
                 self.executed.append((step, approved))
                 try await self.afterExecute()
                 let entry = ControlAuditEntry(
-                    step: step, beforeFingerprint: "fixture", afterFingerprint: nil,
+                    step: step,
                     effect: self.effect, result: "Fixture action"
                 )
                 self.audit.append(entry)
                 return entry
             },
-            pause: { self.pauses.append($0) }
+            pause: { self.pauses.append($0) },
+            audit: store
         )
     }
 }
