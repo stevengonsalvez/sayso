@@ -34,11 +34,13 @@ public final class ControlRunEngine {
         let processIdentifier: Int32
         let bundleIdentifier: String?
         let applicationName: String
+        let fingerprint: String
 
         init(_ snapshot: DesktopSnapshot, bundleIdentifier: String?) {
             processIdentifier = snapshot.processIdentifier
             self.bundleIdentifier = bundleIdentifier
             applicationName = snapshot.applicationName
+            fingerprint = snapshot.fingerprint
         }
     }
 
@@ -330,7 +332,11 @@ public final class ControlRunEngine {
                 goal: request.goal, snapshot: fresh, recentActions: cycle.recentActions,
                 installedApplications: request.installedApplications, previous: request.previous
             )
-            return (try await nextStreamStep(updated, bundleIdentifier: freshBundleIdentifier, streamPlan), [], fresh.fingerprint)
+            do {
+                return (try await nextStreamStep(updated, bundleIdentifier: freshBundleIdentifier, streamPlan), [], fresh.fingerprint)
+            } catch is ControlPlanStream.EndOfTurn {
+                throw SaysoError.staleTarget
+            }
         }
     }
 
@@ -353,6 +359,7 @@ public final class ControlRunEngine {
         ) {
             let (current, currentBundleIdentifier) = try capture()
             try checkCancellation()
+            guard !current.isProtected else { throw SaysoError.protectedTarget }
             guard StreamTarget(current, bundleIdentifier: currentBundleIdentifier) == target else {
                 throw ControlPlanStream.EndOfTurn.targetChanged
             }

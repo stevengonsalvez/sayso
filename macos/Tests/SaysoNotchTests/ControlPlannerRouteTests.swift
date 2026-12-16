@@ -7,11 +7,14 @@ import SaysoCore
 struct ControlPlannerRouteTests {
     @Test func staleCaptureAtAppRouteCannotDispatch() async throws {
         let desktop = Desktop()
+        var starts = 0
         let engine = try desktop.engine { _ in
-            desktop.elementID = "fixture-2"
+            starts += 1
+            desktop.elementID = "new-fixture-\(starts)"
             return Self.lines(Self.scroll, Self.done)
         }
         #expect(await engine.run() == .finished(.failed, message: "Target changed. Sayso did not act."))
+        #expect(starts == 2)
         #expect(desktop.executed.isEmpty)
     }
 

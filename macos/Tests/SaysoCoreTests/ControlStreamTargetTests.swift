@@ -73,6 +73,42 @@ struct ControlStreamTargetTests {
         #expect(desktop.actions == [.scroll(lines: 6, expectedFingerprint: desktop.snapshot.fingerprint)])
     }
 
+    @Test(arguments: [true, false])
+    func sameAppChangeDiscardsBufferedAutoAction(changesWindow: Bool) async throws {
+        let desktop = Desktop()
+        let old = desktop.snapshot
+        desktop.onExecute = { [unowned desktop] _ in
+            if changesWindow { desktop.windowTitle = "New Window" }
+            else { desktop.focusedRole = "AXTextField" }
+        }
+        var requests: [ControlRunEngine.PlanRequest] = []
+        let run = try desktop.engine { request in
+            requests.append(request)
+            return requests.count == 1 ? Self.lines(Self.scrollDown, Self.scrollDown, Self.done) : Self.lines(Self.scrollUp, Self.done)
+        }
+        #expect(await run.run() == .finished(.completed, message: "Control completed"))
+        #expect(requests.map(\.snapshot) == [old, desktop.snapshot])
+        #expect(requests.last?.recentActions.count == 1)
+        #expect(desktop.actions == [
+            .scroll(lines: -6, expectedFingerprint: old.fingerprint),
+            .scroll(lines: 6, expectedFingerprint: desktop.snapshot.fingerprint)
+        ])
+    }
+
+    @Test func secondRetargetFailsWithReadableStaleTarget() async throws {
+        let desktop = Desktop()
+        var requests: [Int32] = []
+        let run = try desktop.engine { request in
+            requests.append(request.snapshot.processIdentifier)
+            desktop.pid += 1
+            return Self.lines(Self.scrollUp, Self.done)
+        }
+        #expect(await run.run() == .finished(.failed, message: "Target changed. Sayso did not act."))
+        #expect(requests == [501, 502])
+        #expect(desktop.actions.isEmpty)
+    }
+
+    private static let scrollDown = #"{"command":"scroll down","confidence":0.95}"#
     private static let scrollUp = #"{"command":"scroll up","confidence":0.95}"#
     private static let done = #"{"done":true}"#
 
@@ -87,13 +123,15 @@ struct ControlStreamTargetTests {
     private final class Desktop {
         var pid: Int32 = 501
         var bundleIdentifier = "ai.sayso.fixture.a"
+        var windowTitle = "Same Title"
+        var focusedRole = "AXWindow"
         var onExecute: ((ControlPlanStep) -> Void)?
         var actions: [DesktopAction] = []
 
         var snapshot: DesktopSnapshot {
             .init(
-                processIdentifier: pid, applicationName: "Same Fixture Name", windowTitle: "Same Title",
-                focusedRole: "AXWindow", focusedValue: "", isProtected: false,
+                processIdentifier: pid, applicationName: "Same Fixture Name", windowTitle: windowTitle,
+                focusedRole: focusedRole, focusedValue: "", isProtected: false,
                 elements: [.init(id: "continue", role: "AXButton", title: "Continue")]
             )
         }

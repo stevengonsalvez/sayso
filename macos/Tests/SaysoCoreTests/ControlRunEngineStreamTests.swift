@@ -20,14 +20,18 @@ struct ControlRunEngineStreamTests {
             watchdog.cancel()
             producer.finish()
         }
-        let engine = try desktop.engine { _ in lines }
+        var starts = 0
+        let engine = try desktop.engine { _ in
+            starts += 1
+            return lines
+        }
         #expect(await engine.run() == .finished(.completed, message: "Control completed"))
+        #expect(starts == 1)
         #expect(desktop.steps.map(\.approved) == [false])
     }
 
     @Test func reobservesWithRecentActionsAfterCleanProviderTurn() async throws {
         let desktop = Desktop()
-        desktop.onExecute = { [unowned desktop] in desktop.elementID = "fixture-2" }
         var requests: [ControlRunEngine.PlanRequest] = []
         let engine = try desktop.engine { request in
             requests.append(request)
@@ -37,7 +41,7 @@ struct ControlRunEngineStreamTests {
         #expect(await engine.run() == .finished(.completed, message: "Control completed"))
         #expect(requests.count == 2)
         #expect(requests.first?.snapshot.elements.first?.id == "fixture-1")
-        #expect(requests.last?.snapshot.elements.first?.id == "fixture-2")
+        #expect(requests.last?.snapshot == requests.first?.snapshot)
         #expect(requests.last?.recentActions.last?.result == "Fixture action")
         #expect(desktop.steps.count == 1)
     }
@@ -62,8 +66,10 @@ struct ControlRunEngineStreamTests {
         let desktop = Desktop()
         let old = desktop.snapshot
         desktop.onExecute = { [unowned desktop] in desktop.elementID = "fixture-2" }
-        let engine = try desktop.engine { _ in
-            Self.lines(Self.click, Self.click, Self.done)
+        var requests: [DesktopSnapshot] = []
+        let engine = try desktop.engine { request in
+            requests.append(request.snapshot)
+            return requests.count == 1 ? Self.lines(Self.click, Self.scroll, Self.done) : Self.lines(Self.click, Self.done)
         }
         let first = try #require(await Self.review(engine))
         #expect(desktop.steps.isEmpty)
@@ -73,16 +79,34 @@ struct ControlRunEngineStreamTests {
         #expect(second.action == .press(elementID: "fixture-2", expectedFingerprint: desktop.snapshot.fingerprint))
         #expect(await engine.run(approving: second.id) == .finished(.completed, message: "Control completed"))
         #expect(desktop.steps.map(\.approved) == [true, true])
+        #expect(requests == [old, desktop.snapshot])
     }
 
-    @Test func targetChangedWhileWaitingForLineCannotDispatch() async throws {
+    @Test func targetChangedWhileWaitingDiscardsTheStaleLine() async throws {
         let desktop = Desktop()
-        let engine = try desktop.engine { _ in
+        var requests: [DesktopSnapshot] = []
+        let old = desktop.snapshot
+        let engine = try desktop.engine { request in
+            requests.append(request.snapshot)
+            guard requests.count == 1 else { return Self.lines(Self.done) }
             desktop.elementID = "fixture-2"
             return Self.lines(Self.scroll, Self.done)
         }
-        #expect(await engine.run() == .finished(.failed, message: "Target changed. Sayso did not act."))
+        #expect(await engine.run() == .finished(.completed, message: "Control completed"))
+        #expect(requests == [old, desktop.snapshot])
         #expect(desktop.steps.isEmpty)
+    }
+
+    @Test func modelTypingRequiresReview() async throws {
+        let desktop = Desktop()
+        let engine = try desktop.engine { _ in
+            Self.lines(#"{"command":"type fixture text","confidence":0.95}"#, Self.done)
+        }
+        let step = try #require(await Self.review(engine))
+        #expect(step.action == .type(text: "fixture text", expectedFingerprint: desktop.snapshot.fingerprint))
+        #expect(desktop.steps.isEmpty)
+        #expect(await engine.run(approving: step.id) == .finished(.completed, message: "Control completed"))
+        #expect(desktop.steps.map(\.approved) == [true])
     }
 
     @Test func staleReviewCannotDispatchOrConsumeBufferedAction() async throws {
