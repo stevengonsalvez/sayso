@@ -5,8 +5,8 @@ import Foundation
 public final class ControlRunCoordinator: @unchecked Sendable {
     public enum Decision: Equatable, Sendable { case approved, denied }
 
-    /// Called on the publishing thread with the decision and the reason of the reviewed step.
-    public var onDecision: (@Sendable (Decision, String) -> Void)?
+    /// Called on the publishing thread with the decision, reason and exact ID of the reviewed step.
+    public var onDecision: (@Sendable (Decision, String, UUID) -> Void)?
 
     private let bus: SaysoEventBus
     private let lock = NSLock()
@@ -37,11 +37,10 @@ public final class ControlRunCoordinator: @unchecked Sendable {
 
     /// Shows a review for `reason`; any earlier review is replaced and can no longer be answered.
     @discardableResult
-    public func requestReview(reason: String) -> UUID {
-        let step = UUID()
-        lock.withLock { pending = (step, reason) }
-        bus.publish(ControlConfirmationRequired(reason: reason, stepID: step))
-        return step
+    public func requestReview(reason: String, stepID: UUID = UUID()) -> UUID {
+        lock.withLock { pending = (stepID, reason) }
+        bus.publish(ControlConfirmationRequired(reason: reason, stepID: stepID))
+        return stepID
     }
 
     /// The pending review was approved or discarded through another path (for example the Studio window).
@@ -74,6 +73,6 @@ public final class ControlRunCoordinator: @unchecked Sendable {
             return current.reason
         }
         guard let reviewed else { return }
-        onDecision?(answer.approved ? .approved : .denied, reviewed)
+        onDecision?(answer.approved ? .approved : .denied, reviewed, answer.stepID)
     }
 }

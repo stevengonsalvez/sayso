@@ -414,6 +414,7 @@ public enum ControlPlanningSource: String, Codable, Equatable, Sendable {
     case unknown
     case deterministic
     case jev
+    case model
 }
 
 public enum ControlTryNowPolicy {
