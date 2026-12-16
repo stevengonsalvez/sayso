@@ -32,9 +32,15 @@ import Testing
             Issue.record("Expected a review before any pointer action")
             return
         }
-        #expect(step.reason.hasPrefix("Moves the pointer. "))
-        #expect(step.reason.contains("Sample A to Sample B (interruption may select the source)"))
+        let disclosure = "Moves the pointer. "
+        let previousReason = try #require(step.reason.hasPrefix(disclosure)
+            ? String(step.reason.dropFirst(disclosure.count)) : nil)
+        #expect(previousReason.contains("Sample A to Sample B (interruption may select the source)"))
+        let previous = try render(reason: previousReason, goal: goal)
         let after = try render(reason: step.reason, goal: goal)
+        #expect(previous.width == after.width)
+        #expect(previous.height == after.height)
+        #expect(previous.png != after.png)
         #expect(await run.sessionState().actionCount == 0)
 
         if let directory = ProcessInfo.processInfo.environment["SAYSO_CONTROL_RENDER_DIR"], !directory.isEmpty {
@@ -45,13 +51,12 @@ import Testing
                 .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
                 .appendingPathComponent("UITests/Screenshots/control-drag-review-before.png")
             let before = try Data(contentsOf: baseline)
-            #expect(before != after)
             try before.write(to: output.appendingPathComponent("control-drag-review-before.png"), options: .atomic)
-            try after.write(to: output.appendingPathComponent("control-drag-review-after.png"), options: .atomic)
+            try after.png.write(to: output.appendingPathComponent("control-drag-review-after.png"), options: .atomic)
         }
     }
 
-    private func render(reason: String, goal: String) throws -> Data {
+    private func render(reason: String, goal: String) throws -> (png: Data, width: Int, height: Int) {
         let bus = SaysoEventBus()
         let host = SaysoModuleHost(modules: [ControlModule()], events: bus)
         host.enable("control")
@@ -86,6 +91,6 @@ import Testing
         view.cacheDisplay(in: view.bounds, to: bitmap)
         let png = try #require(bitmap.representation(using: .png, properties: [:]))
         #expect(png.count > 3_000)
-        return png
+        return (png, bitmap.pixelsWide, bitmap.pixelsHigh)
     }
 }
