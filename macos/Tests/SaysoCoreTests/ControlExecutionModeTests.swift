@@ -74,16 +74,40 @@ struct ControlExecutionModeTests {
         let step = Self.step(.clickAt(elementID: "row", expectedFingerprint: "fixture"))
         let run = try fixture.engine(mode, step: step)
 
-        let expected = ControlRunEngine.Outcome.finished(.completed, message: "\(mode.title): \(step.reason)")
+        let instruction = "Click “Fixture Row”."
+        let expected = ControlRunEngine.Outcome.finished(.completed, message: "\(mode.title): \(instruction)")
         #expect(await run.run() == expected)
         #expect(await run.run(approving: step.id) == expected)
         #expect(fixture.planned == 1)
         #expect(fixture.dispatched.isEmpty)
         #expect(await run.sessionState().actionCount == 0)
-        #expect(fixture.hints == (mode == .guide ? [step.reason] : []))
+        #expect(fixture.hints == (mode == .guide ? [instruction] : []))
         await #expect(throws: SaysoError.invalidAction("Action unavailable in \(mode.title) mode.")) {
             try await AXDesktopController().execute(step, approved: true, mode: mode)
         }
+    }
+
+    @Test(arguments: [ControlExecutionMode.dryRun, .guide])
+    func groundedPreviewsShowActionsAndRedactPayloads(mode: ControlExecutionMode) async throws {
+        let fixture = Fixture()
+        let click = try fixture.engine(mode, command: "click Fixture Row")
+        let privateLabel = try fixture.engine(mode, command: "click /Users/fixture/private.txt")
+        let scroll = try fixture.engine(mode, modelLine: #"{"command":"scroll down","confidence":0.95}"#)
+        let typing = try fixture.engine(mode, modelLine: #"{"command":"type fixture private text","confidence":0.95}"#)
+        let key = try fixture.engine(mode, command: "press tab")
+        let website = try fixture.engine(mode, command: "open https://example.invalid/?q=fixture-private")
+        let previews = [
+            (click, "Click “Fixture Row”."), (privateLabel, "Click the visible control."),
+            (scroll, "Scroll down."), (typing, "Enter the requested text."),
+            (key, "Press Tab."), (website, "Open the requested website."),
+        ]
+        for (run, instruction) in previews {
+            #expect(await run.run() == .finished(.completed, message: "\(mode.title): \(instruction)"))
+            #expect(await run.sessionState().actionCount == 0)
+        }
+        #expect(fixture.dispatched.isEmpty)
+        #expect(fixture.plans == previews.map(\.1))
+        #expect(fixture.hints == (mode == .guide ? previews.map(\.1) : []))
     }
 
     @Test(arguments: [ControlExecutionMode.dryRun, .guide, .background])
@@ -160,10 +184,11 @@ struct ControlExecutionModeTests {
         #expect(fixture.dispatched.isEmpty)
     }
 
-    @Test func guideRejectsStaleGroundingAfterSafetyRecapture() async throws {
+    @Test(arguments: [ControlExecutionMode.dryRun, .guide])
+    func previewRejectsStaleGroundingAfterSafetyRecapture(mode: ControlExecutionMode) async throws {
         let fixture = Fixture()
         let run = try fixture.engine(
-            .guide, step: Self.step(.clickAt(elementID: "row", expectedFingerprint: "fixture")),
+            mode, step: Self.step(.clickAt(elementID: "row", expectedFingerprint: "fixture")),
             changesAfterPlanning: true
         )
         #expect(await run.run() == .finished(.failed, message: SaysoError.staleTarget.localizedDescription))
@@ -202,6 +227,7 @@ struct ControlExecutionModeTests {
         var planned = 0
         var dispatched: [(ControlPlanStep, Bool)] = []
         var hints: [String] = []
+        var plans: [String] = []
 
         func engine(
             _ mode: ControlExecutionMode,
@@ -209,18 +235,35 @@ struct ControlExecutionModeTests {
                 .activate(bundleIdentifier: ControlTryNowPolicy.calculatorBundleIdentifier)
             ),
             goal: String = "Select fixture",
+            command: String? = nil,
+            modelLine: String? = nil,
             calculator: Bool = false,
             protected: Bool = false,
             changesAfterPlanning: Bool = false
         ) throws -> ControlRunEngine {
-            try .init(
+            let stream: ControlRunEngine.StreamPlanner? = modelLine.map { line in
+                { _ in
+                    AsyncThrowingStream { continuation in
+                        continuation.yield(line)
+                        continuation.finish()
+                    }
+                }
+            }
+            return try .init(
                 cycle: .init(goal: goal), mode: mode,
-                plan: { _ in
+                plan: { request in
                     self.planned += 1
-                    return (.execute(step, finishes: true), [])
+                    let next = try command.map { try ControlPlanner.plan(command: $0, snapshot: request.snapshot) } ?? step
+                    return (.execute(next, finishes: true), [])
                 },
+                streamPlan: stream,
                 capture: {
-                    let elements = calculator ? [DesktopElement(id: "clear", role: "AXButton", title: "Clear")] : []
+                    let elements: [DesktopElement] = calculator ? [
+                        .init(id: "clear", role: "AXButton", title: "Clear"),
+                    ] : [
+                        .init(id: "row", role: "AXButton", title: "Fixture Row"),
+                        .init(id: "path", role: "AXButton", title: "/Users/fixture/private.txt"),
+                    ]
                     let snapshot = DesktopSnapshot(
                         processIdentifier: 42, applicationName: "Fixture",
                         windowTitle: changesAfterPlanning && self.planned > 0 ? "Changed window" : "Fixture window",
@@ -233,6 +276,7 @@ struct ControlExecutionModeTests {
                     self.dispatched.append((step, approved))
                     return .init(step: step, effect: .observed, result: "Fixture action")
                 },
+                onPlanned: { self.plans.append($0) },
                 onGuideHint: { self.hints.append($0) }
             )
         }

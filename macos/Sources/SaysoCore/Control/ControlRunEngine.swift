@@ -33,6 +33,7 @@ public final class ControlRunEngine {
     private let installedApplications: [InstalledDesktopApplication]
     private let isTryNow: Bool
     private let mode: ControlExecutionMode
+    private var previewsOnly: Bool { mode == .dryRun || mode == .guide }
     private let calculatorTask: CalculatorControlTask?
     private let session: ControlSession
     private let plan: Planner
@@ -196,7 +197,7 @@ public final class ControlRunEngine {
                 var calculatorFingerprint: String?
                 var reviewedFingerprint: String?
                 var plannedFingerprint: String?
-                var guideFingerprint: String?
+                var previewFingerprint: String?
                 var isExplicitFolder = false
                 if let carried = approved {
                     step = carried.step
@@ -326,7 +327,7 @@ public final class ControlRunEngine {
                             throw SaysoError.invalidAction("Try now refused an unexpected Jev action.")
                         }
                     }
-                    if mode == .guide { guideFingerprint = plannedFingerprint ?? snapshot.fingerprint }
+                    if previewsOnly { previewFingerprint = plannedFingerprint ?? snapshot.fingerprint }
                 }
                 try checkCancellation()
                 guard generation == takeoverGeneration else { continue nextStep }
@@ -357,12 +358,14 @@ public final class ControlRunEngine {
                 }
                 if !mode.allowsDispatch(for: step.action) {
                     switch mode {
-                    case .dryRun:
-                        return await complete("Dry-run: \(step.reason)")
-                    case .guide:
-                        guard current.fingerprint == guideFingerprint else { throw SaysoError.staleTarget }
-                        try onGuideHint(step.reason)
-                        return await complete("Guide: \(step.reason)")
+                    case .dryRun, .guide:
+                        guard current.fingerprint == previewFingerprint else { throw SaysoError.staleTarget }
+                        let instruction = ControlActionPreview.instruction(
+                            for: step.action, snapshot: current, applications: installedApplications
+                        )
+                        if mode == .guide { try onGuideHint(instruction) }
+                        onPlanned(instruction)
+                        return await complete("\(mode.title): \(instruction)")
                     case .background, .drive:
                         throw SaysoError.invalidAction("Action unavailable in \(mode.title) mode.")
                     }
@@ -522,6 +525,7 @@ public final class ControlRunEngine {
     }
 
     private func planned(_ reason: String) {
+        guard !previewsOnly else { return }
         onStatus("Planned: \(reason)")
         onPlanned(reason)
     }
