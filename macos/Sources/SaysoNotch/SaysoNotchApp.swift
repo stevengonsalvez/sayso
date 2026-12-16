@@ -2267,6 +2267,60 @@ final class SaysoAppModel: ObservableObject {
         objectWillChange.send()
     }
 
+    func selectControlPlanner(_ value: String) throws {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        let selected = try ControlPlannerModel(parsing: trimmed)
+        let previous = try? ControlPlannerModel(setting: settings.controlPlannerModel)
+        if selected.apiKeyServiceIdentifier != previous?.apiKeyServiceIdentifier {
+            settings.controlPlannerCloudConsentProvider = nil
+        }
+        settings.controlPlannerModel = trimmed
+        settingsStore.save(settings)
+        if selected != previous, let run = controlRun, run.usesModelStream {
+            requestControlCancellation(run, status: "Control planner changed.")
+        }
+    }
+
+    static func permitsControlPlannerAXUpload(_ planner: ControlPlannerModel, settings: SaysoSettings) -> Bool {
+        guard let provider = planner.apiKeyServiceIdentifier,
+              settings.controlPlannerCloudConsentProvider == provider,
+              let active = try? ControlPlannerModel(setting: settings.controlPlannerModel) else { return false }
+        return active.apiKeyServiceIdentifier == provider
+    }
+
+    static func controlStreamPlanner(
+        for planner: ControlPlannerModel,
+        settings: @escaping () throws -> SaysoSettings,
+        open: @escaping (ControlRunEngine.PlanRequest, Bool) throws -> AsyncThrowingStream<String, Error>
+    ) -> ControlRunEngine.StreamPlanner? {
+        guard planner.vendor != .jev else { return nil }
+        return { request in
+            let cloudConsent = Self.permitsControlPlannerAXUpload(planner, settings: try settings())
+            guard !planner.requiresAPIKey || cloudConsent else {
+                throw SaysoError.unavailable("Allow AX text sharing for the selected Control provider.")
+            }
+            return try open(request, cloudConsent)
+        }
+    }
+
+    func setControlPlannerAXConsent(_ allowed: Bool, for planner: ControlPlannerModel) {
+        guard let provider = planner.apiKeyServiceIdentifier,
+              let active = try? ControlPlannerModel(setting: settings.controlPlannerModel),
+              active.apiKeyServiceIdentifier == provider else { return }
+        settings.controlPlannerCloudConsentProvider = allowed ? provider : nil
+        settingsStore.save(settings)
+        if !allowed, let run = controlRun, run.usesModelStream {
+            requestControlCancellation(run, status: "Control planner AX sharing turned off.")
+        }
+    }
+
+    func controlPlannerKey(for planner: ControlPlannerModel) -> String? {
+        guard let service = planner.apiKeyServiceIdentifier,
+              let key = secrets.secret(named: service)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !key.isEmpty else { return nil }
+        return key
+    }
+
     func addPronunciation(_ entry: SaysoPronunciationEntry) {
         settings.pronunciations.append(entry)
         save()
@@ -3049,12 +3103,28 @@ final class SaysoAppModel: ObservableObject {
         isTryNow: Bool
     ) throws -> ControlRunEngine {
         let desktop = ControlDesktopContext(target: target)
+        let planner = try ControlPlannerModel(setting: isTryNow ? nil : settings.controlPlannerModel)
+        let streamPlan = Self.controlStreamPlanner(for: planner, settings: { [weak self] in
+            guard let self else { throw CancellationError() }
+            return self.settings
+        }) { [weak self] request, cloudConsent in
+            guard let self else { throw CancellationError() }
+            let key = planner.requiresAPIKey ? self.controlPlannerKey(for: planner) : nil
+            guard !planner.requiresAPIKey || key != nil else {
+                throw SaysoError.unavailable("Save an API key for the selected Control planner.")
+            }
+            self.controlStatus = "Consulting Control planner..."
+            return ControlModelPlanner(model: planner, apiKey: key, cloudConsent: cloudConsent).lines(
+                goal: request.goal, snapshot: request.snapshot, recentActions: request.recentActions
+            )
+        }
         return try ControlRunEngine(
             cycle: cycle, installedApplications: applications, isTryNow: isTryNow,
             plan: { [weak self] request in
                 guard let self else { throw CancellationError() }
                 return try await self.planWithJevCycle(request, desktop: desktop)
             },
+            streamPlan: streamPlan,
             capture: { [weak self] in
                 guard let self else { throw CancellationError() }
                 let snapshot = try self.controller.capture(application: desktop.target)
@@ -3063,6 +3133,10 @@ final class SaysoAppModel: ObservableObject {
             },
             execute: { [weak self] step, approved in
                 guard let self else { throw CancellationError() }
+                if step.planningSource == .model, planner.requiresAPIKey,
+                   !Self.permitsControlPlannerAXUpload(planner, settings: self.settings) {
+                    throw SaysoError.unavailable("Control planner AX sharing turned off.")
+                }
                 let entry = try await self.controller.execute(step, approved: approved, targetApplication: desktop.target)
                 await self.controlAudit.append(entry)
                 self.controlEntries = await self.controlAudit.entries()
@@ -4634,7 +4708,13 @@ private struct VoiceOutputWorkspace: View {
 private struct ControlWorkspace: View {
     @ObservedObject var model: SaysoAppModel
     @State private var command = ""
-    @State private var jevKeyInput = ""
+    @State private var plannerText = ""
+    @State private var plannerError: String?
+    @State private var plannerKeyInput = ""
+
+    private var selectedPlanner: ControlPlannerModel? {
+        try? ControlPlannerModel(setting: model.settings.controlPlannerModel)
+    }
 
     var body: some View {
         ScrollView {
@@ -4655,21 +4735,70 @@ private struct ControlWorkspace: View {
                     ModePicker(model: model)
                 }
 
-                // TypeSafe / Jev API Key Card
-                SaysoSectionHeader(text: "AI Control Model (Jev-Use)")
-                SaysoApiKeyCard(
-                    providerName: "TypeSafe / Jev",
-                    hasKey: model.hasTypeSafeKey,
-                    apiKeyURL: URL(string: "https://typesafe.ai"),
-                    apiKeyInput: $jevKeyInput,
-                    onSave: {
-                        model.saveTypeSafeKey(jevKeyInput)
-                        jevKeyInput = ""
-                    },
-                    onClear: {
-                        model.removeTypeSafeKey()
+                SaysoSectionHeader(text: "Control planner")
+                SaysoCard {
+                    HStack {
+                        TextField("Planner model", text: $plannerText, prompt: Text("jev or vendor:model"))
+                            .accessibilityLabel("Control planner model")
+                            .onSubmit(savePlanner)
+                        Button("Save Model", action: savePlanner)
                     }
-                )
+                    Text("Use jev or vendor:model with Anthropic, OpenAI, OpenRouter, Gemini, Ollama or LM Studio.")
+                        .font(.caption)
+                        .foregroundStyle(SaysoPalette.muted)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Text("Cloud planners send AX text context to the selected provider. This includes your goal, active app, window title, UI labels, observations, and recent actions.")
+                        .font(.caption)
+                        .foregroundStyle(SaysoPalette.muted)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if let plannerError {
+                        Text(plannerError)
+                            .font(.caption)
+                            .foregroundStyle(SaysoPalette.amber)
+                    }
+                }
+
+                if let selectedPlanner {
+                    if selectedPlanner.vendor == .jev {
+                        SaysoApiKeyCard(
+                            providerName: "TypeSafe / Jev",
+                            hasKey: model.hasTypeSafeKey,
+                            apiKeyURL: URL(string: "https://typesafe.ai"),
+                            apiKeyInput: $plannerKeyInput,
+                            onSave: {
+                                if model.saveTypeSafeKey(plannerKeyInput) { plannerKeyInput = "" }
+                            },
+                            onClear: { model.removeTypeSafeKey() }
+                        )
+                        Text("TypeSafe / Jev receives your Control goal and visible AX context when it plans an action.")
+                            .font(.caption)
+                            .foregroundStyle(SaysoPalette.muted)
+                    } else if let provider = CloudProviderCatalog.all.first(where: {
+                        $0.keychainServiceIdentifier == selectedPlanner.apiKeyServiceIdentifier
+                    }) {
+                        SaysoCard {
+                            Toggle("Allow \(provider.displayName) to receive AX text", isOn: Binding(
+                                get: { SaysoAppModel.permitsControlPlannerAXUpload(selectedPlanner, settings: model.settings) },
+                                set: { model.setControlPlannerAXConsent($0, for: selectedPlanner) }
+                            ))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        SaysoApiKeyCard(
+                            providerName: provider.displayName,
+                            hasKey: model.controlPlannerKey(for: selectedPlanner) != nil,
+                            apiKeyURL: provider.apiKeyURL,
+                            apiKeyInput: $plannerKeyInput,
+                            onSave: {
+                                if model.saveProviderKey(plannerKeyInput, for: provider) { plannerKeyInput = "" }
+                            },
+                            onClear: { model.removeProviderKey(for: provider) }
+                        )
+                        .id(provider.id)
+                        Text("Keys are shared with provider settings.")
+                            .font(.caption)
+                            .foregroundStyle(SaysoPalette.muted)
+                    }
+                }
 
                 SaysoSectionHeader(text: "Command & Actions")
                 SaysoCard {
@@ -4868,6 +4997,21 @@ private struct ControlWorkspace: View {
         }
         .background(SaysoPalette.brandNavyDark)
         .navigationTitle("Desktop Control")
+        .onAppear {
+            plannerText = model.settings.controlPlannerModel ?? "jev"
+            plannerError = selectedPlanner == nil ? "Choose a valid Control planner model." : nil
+        }
+    }
+
+    private func savePlanner() {
+        do {
+            try model.selectControlPlanner(plannerText)
+            plannerText = model.settings.controlPlannerModel ?? "jev"
+            plannerKeyInput = ""
+            plannerError = nil
+        } catch {
+            plannerError = error.localizedDescription
+        }
     }
 
     private var statusTint: Color {
@@ -5998,6 +6142,7 @@ private struct SaysoApiKeyCard: View {
                         SecureField("Enter API key...", text: $apiKeyInput)
                     }
                 }
+                .accessibilityLabel("API key")
                 .textFieldStyle(.plain)
                 .padding(8)
                 .background(SaysoPalette.brandNavyWell, in: RoundedRectangle(cornerRadius: 8))
@@ -6019,6 +6164,7 @@ private struct SaysoApiKeyCard: View {
                                 .strokeBorder(SaysoPalette.brandNavyContainer, lineWidth: 0.5)
                         )
                 }
+                .accessibilityLabel(isVisible ? "Hide API key" : "Show API key")
                 .buttonStyle(.plain)
             }
 
