@@ -2,6 +2,12 @@ import Foundation
 import Testing
 @testable import SaysoCore
 
+enum ControlStreamTestTiming {
+    // Event handshakes prove ordering. Parallel renderer tests can delay the main actor,
+    // so this deadline only releases a deadlocked stream.
+    static let deadlockBackstop: Duration = .seconds(90)
+}
+
 @MainActor
 struct ControlPlanStreamTests {
     @Test func decodesOnlyCompleteStrictLines() throws {
@@ -42,7 +48,7 @@ struct ControlPlanStreamTests {
 
         // Release an incorrectly waiting reader, so a regression fails instead of hanging the suite.
         let watchdog = Task {
-            try await Task.sleep(for: .seconds(2))
+            try await Task.sleep(for: ControlStreamTestTiming.deadlockBackstop)
             producer.finish()
         }
         defer {

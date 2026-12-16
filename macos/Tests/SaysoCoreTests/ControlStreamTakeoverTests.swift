@@ -9,12 +9,12 @@ struct ControlStreamTakeoverTests {
         let opened = AsyncStream<Bool>.makeStream()
         let old = AsyncThrowingStream<String, Error>(unfolding: {
             opened.continuation.yield(true)
-            try await Task.sleep(for: .seconds(2))
+            try await Task.sleep(for: ControlStreamTestTiming.deadlockBackstop)
             Issue.record("The pending stream read did not cancel.")
             return nil
         })
         let watchdog = Task {
-            try await Task.sleep(for: .seconds(2))
+            try await Task.sleep(for: ControlStreamTestTiming.deadlockBackstop)
             opened.continuation.yield(false)
         }
         defer {
@@ -108,7 +108,7 @@ struct ControlStreamTakeoverTests {
         let started = AsyncStream<Bool>.makeStream()
         let release = AsyncStream<Void>.makeStream()
         let watchdog = Task {
-            try await Task.sleep(for: .seconds(2))
+            try await Task.sleep(for: ControlStreamTestTiming.deadlockBackstop)
             started.continuation.yield(false)
             release.continuation.finish()
         }
@@ -216,7 +216,7 @@ struct ControlStreamTakeoverTests {
         producer: AsyncThrowingStream<String, Error>.Continuation
     ) -> Task<Void, Error> {
         Task {
-            try await Task.sleep(for: .seconds(2))
+            try await Task.sleep(for: ControlStreamTestTiming.deadlockBackstop)
             start.yield(false)
             producer.finish()
         }
