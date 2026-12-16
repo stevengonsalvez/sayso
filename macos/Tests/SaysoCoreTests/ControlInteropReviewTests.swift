@@ -10,7 +10,7 @@ struct ControlInteropReviewTests {
         let snapshot = DesktopSnapshot(processIdentifier: 12, applicationName: "Fixture", windowTitle: "Fixture", focusedRole: "AXWindow", focusedValue: "", isProtected: false, elements: [.init(id: "button", role: "AXButton", title: "Button")])
         var run: ControlRunEngine?
         var executions = 0
-        let adapter = ControlInteropAdapter(isAllowed: { true }, authorizationContext: { "Fixture" }, requestAuthorization: { _, respond in respond(true) }, capture: { snapshot }, act: { element, _, captured in
+        let adapter = ControlInteropAdapter(isAllowed: { true }, authorizationContext: { "Fixture" }, requestAuthorization: { _, respond in respond(true) }, capture: { snapshot }, act: { element, _, captured, _ in
             let step = ControlPlanStep(action: .press(elementID: element.id, expectedFingerprint: captured.fingerprint), confidence: 1, reason: "Press Button", candidateTitle: element.title, requiresConfirmation: false)
             run = try ControlRunEngine(cycle: .init(goal: "Local selected control"), mode: .drive, requiresLocalReview: true, plan: { _ in (.execute(step, finishes: true), []) }, capture: { (snapshot, nil) }, execute: { step, approved, checkDispatch in
                 try checkDispatch()
@@ -18,7 +18,7 @@ struct ControlInteropReviewTests {
                 executions += 1
                 return ControlAuditEntry(step: step, effect: .observed, result: "Fixture completed")
             })
-        }, runTask: { _ in })
+        }, runTask: { _, _ in })
         let path = "/tmp/sayso-interop-\(UUID().uuidString.prefix(8))/control.sock"
         let server = SaysoModuleSocketServer(path: path) { data in await adapter.handle(data) }
         try server.start()

@@ -25,7 +25,7 @@ struct ControlInteropAdapterTests {
         var allowed = false
         var current = snapshot()
         var runs = 0
-        let adapter = ControlInteropAdapter(isAllowed: { allowed }, authorizationContext: { "Fixture" }, requestAuthorization: { _, respond in respond(true) }, capture: { current }, act: { _, _, _ in }, runTask: { _ in runs += 1 })
+        let adapter = ControlInteropAdapter(isAllowed: { allowed }, authorizationContext: { "Fixture" }, requestAuthorization: { _, respond in respond(true) }, capture: { current }, act: { _, _, _, _ in }, runTask: { _, _ in runs += 1 })
         let request = Data(#"{"v":1,"op":"observe"}"#.utf8)
         #expect(try json(adapter.handle(Data("not json".utf8)))["error"] as? String == "invalid")
         #expect(try json(adapter.handle(request))["error"] as? String == "unavailable")
@@ -43,7 +43,7 @@ struct ControlInteropAdapterTests {
     @Test func onlyFreshObservedTargetsReachTheApp() throws {
         var current = snapshot()
         var calls = 0
-        let adapter = ControlInteropAdapter(isAllowed: { true }, authorizationContext: { "Fixture" }, requestAuthorization: { _, respond in respond(true) }, capture: { current }, act: { _, _, _ in calls += 1 }, runTask: { _ in })
+        let adapter = ControlInteropAdapter(isAllowed: { true }, authorizationContext: { "Fixture" }, requestAuthorization: { _, respond in respond(true) }, capture: { current }, act: { _, _, _, _ in calls += 1 }, runTask: { _, _ in })
         let observed = try json(approved(adapter, Data(#"{"v":1,"op":"observe"}"#.utf8)))
         let id = try #require(observed["snapshot"] as? String)
         let elements = try #require(observed["elements"] as? [[String: Any]])
@@ -60,7 +60,7 @@ struct ControlInteropAdapterTests {
         var now = Date(timeIntervalSince1970: 100)
         var decision: (@MainActor (Bool) -> Void)?
         var captures = 0
-        let adapter = ControlInteropAdapter(isAllowed: { true }, authorizationContext: { "Fixture" }, requestAuthorization: { _, respond in decision = respond }, capture: { captures += 1; return snapshot() }, act: { _, _, _ in }, runTask: { _ in }, now: { now })
+        let adapter = ControlInteropAdapter(isAllowed: { true }, authorizationContext: { "Fixture" }, requestAuthorization: { _, respond in decision = respond }, capture: { captures += 1; return snapshot() }, act: { _, _, _, _ in }, runTask: { _, _ in }, now: { now })
         let request = Data(#"{"v":1,"op":"observe"}"#.utf8)
         let pending = try json(adapter.handle(request))
         let token = try #require(pending["approval"] as? String)
@@ -87,7 +87,7 @@ struct ControlInteropAdapterTests {
         var captures = 0
         let adapter = ControlInteropAdapter(isAllowed: { true }, authorizationContext: { context },
             requestAuthorization: { _, callback in respond = callback }, capture: { captures += 1; return snapshot() },
-            act: { _, _, _ in }, runTask: { _ in })
+            act: { _, _, _, _ in }, runTask: { _, _ in })
         let request = Data(#"{"v":1,"op":"observe"}"#.utf8)
         let pending = try json(adapter.handle(request))
         let token = try #require(pending["approval"] as? String)
@@ -111,7 +111,7 @@ struct ControlInteropAdapterTests {
         var captures = 0
         let adapter = ControlInteropAdapter(isAllowed: { true }, authorizationContext: { "Fixture" },
             requestAuthorization: { _, respond in callbacks.append(respond) },
-            capture: { captures += 1; return snapshot() }, act: { _, _, _ in }, runTask: { _ in }, now: { now })
+            capture: { captures += 1; return snapshot() }, act: { _, _, _, _ in }, runTask: { _, _ in }, now: { now })
         let request = Data(#"{"v":1,"op":"observe"}"#.utf8)
         let first = try json(adapter.handle(request))
         let old = try #require(first["approval"] as? String)
@@ -128,6 +128,20 @@ struct ControlInteropAdapterTests {
         callbacks[1](true)
         #expect(try json(adapter.handle(retry))["snapshot"] != nil)
         #expect(captures == 1)
+    }
+
+    @Test func unavailableApprovalHostDoesNotRequestConsent() throws {
+        var hostAvailable = false
+        var prompts = 0
+        let adapter = ControlInteropAdapter(isAllowed: { hostAvailable }, authorizationContext: { "Fixture" },
+            requestAuthorization: { _, respond in prompts += 1; respond(true) }, capture: { snapshot() },
+            act: { _, _, _, _ in }, runTask: { _, _ in })
+        let request = Data(#"{"v":1,"op":"observe"}"#.utf8)
+        #expect(try json(adapter.handle(request))["error"] as? String == "unavailable")
+        #expect(prompts == 0)
+        hostAvailable = true
+        #expect(try json(adapter.handle(request))["status"] as? String == "approval_pending")
+        #expect(prompts == 1)
     }
 
 }

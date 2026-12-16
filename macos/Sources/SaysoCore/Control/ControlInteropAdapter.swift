@@ -4,8 +4,8 @@ import Foundation
 @MainActor
 public final class ControlInteropAdapter {
     public typealias Capture = () throws -> DesktopSnapshot
-    public typealias Act = (DesktopElement, ControlInteropRequest.Action, DesktopSnapshot) throws -> Void
-    public typealias RunTask = (String) throws -> Void
+    public typealias Act = (DesktopElement, ControlInteropRequest.Action, DesktopSnapshot, String) throws -> Void
+    public typealias RunTask = (String, String) throws -> Void
     public typealias RequestAuthorization = (ControlInteropRequest, @escaping @MainActor (Bool) -> Void) -> Void
 
     private enum AuthorizationState { case pending, approved, denied }
@@ -129,11 +129,11 @@ public final class ControlInteropAdapter {
                       (action == .press && element.supportsPress) || (action == .focus && element.supportsFocus) else {
                     return reply(["error": "stale_target"])
                 }
-                try act(element, action, current)
+                try act(element, action, current, context)
                 return reply(["v": 1, "status": "accepted"])
             case let .runTask(goal):
                 snapshot = nil
-                try runTask(goal)
+                try runTask(goal, context)
                 return reply(["v": 1, "status": "accepted"])
             }
         } catch {

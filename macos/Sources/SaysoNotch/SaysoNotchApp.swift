@@ -195,13 +195,8 @@ final class SaysoAppModel: ObservableObject {
     private var controlInteropSocket: SaysoModuleSocketServer?
     private var controlInteropActive = false
     private lazy var controlInterop = ControlInteropBinding.make(
-        isAllowed: { [weak self] in self?.controlInteropAllowed() == true },
-        authorizationContext: { [weak self] in
-            guard let self, self.controlInteropAllowed(), let target = try? self.controlTarget(),
-                  let launch = target.launchDate, let snapshot = try? self.controller.capture(application: target),
-                  !snapshot.isProtected else { return nil }
-            return "\(target.processIdentifier)|\(launch.timeIntervalSince1970)|\(self.settings.controlExecutionMode.rawValue)|\(self.settings.controlPlannerModel ?? "jev")|\(self.settings.controlPlannerCloudConsentProvider ?? "")|\(snapshot.fingerprint)"
-        },
+        isAllowed: { [weak self] in self?.controlInteropAllowed() == true && self?.controlInteropApprovalHost() != nil },
+        authorizationContext: { [weak self] in self?.controlInteropContext() },
         requestAuthorization: { [weak self] request, respond in
             guard let self else { respond(false); return }
             self.requestControlInteropAuthorization(request, respond: respond)
@@ -210,16 +205,16 @@ final class SaysoAppModel: ObservableObject {
             guard let self, self.controlInteropAllowed() else { throw SaysoError.protectedTarget }
             return try self.controller.capture(application: self.controlTarget())
         },
-        startAction: { [weak self] step, fingerprint in
+        startAction: { [weak self] step, fingerprint, context in
             guard let self else { throw CancellationError() }
-            try self.startInteropAction(step, fingerprint: fingerprint)
+            try self.startInteropAction(step, fingerprint: fingerprint, context: context)
         },
-        startTask: { [weak self] cycle in
+        startTask: { [weak self] cycle, context in
             guard let self, self.controlInteropAllowed(), !self.isControlPaused, self.controlRun == nil,
                   self.controlPreparationTask == nil, self.visualControl == nil else { throw SaysoError.unavailable("Control unavailable") }
             guard self.controlInteropPlannerAllowed() else { throw SaysoError.unavailable("Control planner consent required") }
             guard self.controlInputMonitor.start() else { throw SaysoError.unavailable("Input monitoring required") }
-            self.runControl(cycle.goal, isInterop: true)
+            self.runControl(cycle.goal, isInterop: true, interopContext: context)
         }
     )
 
@@ -2650,8 +2645,25 @@ final class SaysoAppModel: ObservableObject {
         return !settings.controlPrivateApplications.contains(bundle)
     }
 
+    private func controlInteropApprovalHost() -> NSWindow? {
+        NSApp.windows.first(where: { $0.isVisible && $0.canBecomeKey })
+    }
+
+    private func controlInteropIdentity() -> String? {
+        guard controlInteropAllowed(), let target = try? controlTarget(), let launch = target.launchDate else { return nil }
+        return "\(target.processIdentifier)|\(launch.timeIntervalSince1970)|\(settings.controlExecutionMode.rawValue)|\(settings.controlPlannerModel ?? "jev")|\(settings.controlPlannerCloudConsentProvider ?? "")"
+    }
+
+    private func controlInteropContext() -> String? {
+        guard let identity = controlInteropIdentity(), let target = try? controlTarget(),
+              let snapshot = try? controller.capture(application: target), !snapshot.isProtected,
+              identity == controlInteropIdentity() else { return nil }
+        return identity + "|" + snapshot.fingerprint
+    }
+
     private func requestControlInteropAuthorization(_ request: ControlInteropRequest, respond: @escaping @MainActor (Bool) -> Void) {
-        guard controlInteropAllowed(), let window = NSApp.windows.first(where: { $0.isVisible && $0.canBecomeKey }),
+        if case .runTask = request, !controlInteropPlannerAllowed() { respond(false); return }
+        guard controlInteropAllowed(), let window = controlInteropApprovalHost(),
               let target = try? controlTarget(), let snapshot = try? controller.capture(application: target),
               !snapshot.isProtected else {
             respond(false)
@@ -2700,12 +2712,12 @@ final class SaysoAppModel: ObservableObject {
         return !planner.requiresAPIKey || Self.permitsControlPlannerAXUpload(planner, settings: settings)
     }
 
-    private func startInteropAction(_ step: ControlPlanStep, fingerprint: String) throws {
+    private func startInteropAction(_ step: ControlPlanStep, fingerprint: String, context: String) throws {
         guard controlInteropAllowed(), !isControlPaused, controlRun == nil, controlPreparationTask == nil, visualControl == nil else {
             throw SaysoError.unavailable("Control unavailable")
         }
         guard controlInputMonitor.start() else { throw SaysoError.unavailable("Input monitoring required") }
-        runControl("Local selected control", isInterop: true, forcedStep: (step, fingerprint))
+        runControl("Local selected control", isInterop: true, forcedStep: (step, fingerprint), interopContext: context)
     }
 
     private func startControlInterop() throws {
@@ -3174,7 +3186,7 @@ final class SaysoAppModel: ObservableObject {
     }
 
     func runControl(_ command: String, isTryNow: Bool = false, isInterop: Bool = false,
-                    forcedStep: (step: ControlPlanStep, fingerprint: String)? = nil) {
+                    forcedStep: (step: ControlPlanStep, fingerprint: String)? = nil, interopContext: String? = nil) {
         guard desktopControlEnabled() else { return }
         guard !isTryNow || ControlTryNowPolicy.acceptsTranscript(command) else {
             controlStatus = "Try now expected Open Calculator."
@@ -3203,6 +3215,11 @@ final class SaysoAppModel: ObservableObject {
         controlGuide.hide()
         do {
             let target = try controlTarget()
+            let interopIdentity = isInterop ? controlInteropIdentity() : nil
+            if isInterop {
+                guard let interopContext, interopIdentity != nil else { throw SaysoError.staleTarget }
+                try ControlInteropBinding.validateAdmission(approved: interopContext, current: controlInteropContext())
+            }
             let mode = settings.controlExecutionMode
             let cycle = try JevControlRunState(goal: command)
             _ = try ControlRunEngine.validatedCalculatorTask(for: cycle)
@@ -3237,9 +3254,13 @@ final class SaysoAppModel: ObservableObject {
                 self.controlPreparationID = nil
                 guard self.controlRun == nil else { return }
                 do {
+                    if let interopContext {
+                        try ControlInteropBinding.validateAdmission(approved: interopContext, current: self.controlInteropContext())
+                    }
                     let run = try self.makeControlRun(
                         cycle: cycle, target: target, applications: applications, isTryNow: isTryNow, mode: mode,
-                        isInterop: isInterop, forcedStep: forcedStep
+                        isInterop: isInterop, forcedStep: forcedStep,
+                        interopContext: interopContext, interopIdentity: interopIdentity
                     )
                     self.controlRun = run
                     if self.isControlPaused {
@@ -3377,17 +3398,20 @@ final class SaysoAppModel: ObservableObject {
         isTryNow: Bool,
         mode: ControlExecutionMode,
         isInterop: Bool = false,
-        forcedStep: (step: ControlPlanStep, fingerprint: String)? = nil
+        forcedStep: (step: ControlPlanStep, fingerprint: String)? = nil,
+        interopContext: String? = nil, interopIdentity: String? = nil
     ) throws -> ControlRunEngine {
         let desktop = ControlDesktopContext(target: target)
         let interopLaunchDate = target.launchDate
         var capturedSnapshot: DesktopSnapshot?
+        var firstInteropCapture = true
         let planner = try ControlPlannerModel(setting: isTryNow ? nil : settings.controlPlannerModel)
         let streamPlan = Self.controlStreamPlanner(for: planner, settings: { [weak self] in
             guard let self else { throw CancellationError() }
             return self.settings
         }) { [weak self] request, cloudConsent in
             guard let self else { throw CancellationError() }
+            guard !isInterop || (self.controlInteropIdentity() == interopIdentity && self.controlInteropPlannerAllowed()) else { throw SaysoError.staleTarget }
             let key = planner.requiresAPIKey ? self.controlPlannerKey(for: planner) : nil
             guard !planner.requiresAPIKey || key != nil else {
                 throw SaysoError.unavailable("Save an API key for the selected Control planner.")
@@ -3402,6 +3426,7 @@ final class SaysoAppModel: ObservableObject {
             requiresLocalReview: isInterop,
             plan: { [weak self] request in
                 guard let self else { throw CancellationError() }
+                guard !isInterop || (self.controlInteropIdentity() == interopIdentity && (forcedStep != nil || self.controlInteropPlannerAllowed())) else { throw SaysoError.staleTarget }
                 if let forcedStep {
                     guard request.snapshot.fingerprint == forcedStep.fingerprint else { throw SaysoError.staleTarget }
                     return (.execute(forcedStep.step, finishes: true), [])
@@ -3411,12 +3436,18 @@ final class SaysoAppModel: ObservableObject {
             streamPlan: forcedStep == nil ? streamPlan : nil,
             capture: { [weak self] in
                 guard let self else { throw CancellationError() }
-                guard !isInterop || (self.controlInteropAllowed() && self.settings.controlExecutionMode == mode
+                guard !isInterop || (self.controlInteropIdentity() == interopIdentity && self.settings.controlExecutionMode == mode
                     && (try? self.controlTarget().processIdentifier) == desktop.target.processIdentifier
                     && desktop.target.processIdentifier == target.processIdentifier
                     && interopLaunchDate != nil && desktop.target.launchDate == interopLaunchDate
                     && (forcedStep != nil || self.controlInteropPlannerAllowed())) else { throw SaysoError.protectedTarget }
                 let snapshot = try self.controller.capture(application: desktop.target)
+                guard !isInterop || self.controlInteropIdentity() == interopIdentity else { throw SaysoError.staleTarget }
+                if isInterop, firstInteropCapture {
+                    guard let interopContext, let interopIdentity, !snapshot.isProtected else { throw SaysoError.staleTarget }
+                    try ControlInteropBinding.validateAdmission(approved: interopContext, current: interopIdentity + "|" + snapshot.fingerprint)
+                    firstInteropCapture = false
+                }
                 if mode == .guide { capturedSnapshot = snapshot }
                 self.currentSnapshot = snapshot
                 return (snapshot, desktop.target.bundleIdentifier)
@@ -3431,7 +3462,7 @@ final class SaysoAppModel: ObservableObject {
                     step, approved: approved, targetApplication: desktop.target, audit: self.controlAudit,
                     checkDispatch: {
                         try checkDispatch()
-                        guard !isInterop || (self.controlInteropAllowed() && self.settings.controlExecutionMode == mode
+                        guard !isInterop || (self.controlInteropIdentity() == interopIdentity && self.settings.controlExecutionMode == mode
                             && (try? self.controlTarget().processIdentifier) == desktop.target.processIdentifier
                             && desktop.target.processIdentifier == target.processIdentifier
                             && interopLaunchDate != nil && desktop.target.launchDate == interopLaunchDate

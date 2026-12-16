@@ -60,6 +60,38 @@ struct ControlInteropBindingTests {
         #expect(fixture.executions == 0)
     }
 
+    @Test(arguments: [true, false])
+    func preparationRejectsChangedWindowOrPlannerBeforeEngine(windowChanges: Bool) throws {
+        var window = "Fixture"
+        var planner = "local-a"
+        var admitted: (JevControlRunState, String)?
+        var plannerCalls = 0
+        var actions = 0
+        func context() -> String { "\(planner)|\(window)" }
+        let snapshot = DesktopSnapshot(processIdentifier: 42, applicationName: "Fixture", windowTitle: "Fixture",
+                                       focusedRole: "AXWindow", focusedValue: "", isProtected: false)
+        let adapter = ControlInteropBinding.make(isAllowed: { true }, authorizationContext: { context() },
+            requestAuthorization: { _, respond in respond(true) }, capture: { snapshot },
+            startAction: { _, _, _ in }, startTask: { cycle, context in admitted = (cycle, context) })
+        let request = Data(#"{"v":1,"op":"run_task","goal":"Use fixture"}"#.utf8)
+        let pending = try #require(JSONSerialization.jsonObject(with: adapter.handle(request)) as? [String: Any])
+        let token = try #require(pending["approval"] as? String)
+        let retry = try JSONSerialization.data(withJSONObject: ["v": 1, "op": "run_task", "goal": "Use fixture", "approval": token])
+        let accepted = try #require(JSONSerialization.jsonObject(with: adapter.handle(retry)) as? [String: Any])
+        #expect(accepted["status"] as? String == "accepted")
+        let admission = try #require(admitted)
+        if windowChanges { window = "Other fixture" } else { planner = "local-b" }
+        func prepare() throws -> ControlRunEngine {
+            try ControlInteropBinding.validateAdmission(approved: admission.1, current: context())
+            return try ControlRunEngine(cycle: admission.0, mode: .drive, requiresLocalReview: true,
+                plan: { _ in plannerCalls += 1; return (.done, []) }, capture: { (snapshot, nil) },
+                execute: { step, _, _ in actions += 1; return .init(step: step, effect: .observed, result: "Fixture") })
+        }
+        #expect(throws: SaysoError.self) { try prepare() }
+        #expect(plannerCalls == 0)
+        #expect(actions == 0)
+    }
+
     @MainActor private final class Fixture {
         var window = "Fixture"
         var protected = false
@@ -76,8 +108,8 @@ struct ControlInteropBindingTests {
         lazy var adapter = ControlInteropBinding.make(
             isAllowed: { true }, authorizationContext: { self.snapshot.fingerprint },
             requestAuthorization: { _, respond in self.respond = respond }, capture: { self.snapshot },
-            startAction: { step, _ in try self.start(cycle: .init(goal: "Use fixture"), step: step) },
-            startTask: { cycle in try self.start(cycle: cycle, step: nil) }
+            startAction: { step, _, _ in try self.start(cycle: .init(goal: "Use fixture"), step: step) },
+            startTask: { cycle, _ in try self.start(cycle: cycle, step: nil) }
         )
         func start(cycle: JevControlRunState, step: ControlPlanStep?) throws {
             engine = try ControlRunEngine(cycle: cycle, mode: .drive, requiresLocalReview: true,
