@@ -1,48 +1,5 @@
 import Foundation
 
-enum ControlPlanLine: Equatable {
-    case command(String, confidence: Double)
-    case done
-    case blocked
-
-    private static let invalidLine = SaysoError.invalidAction("The Control planner returned an invalid command line.")
-    // Validate the keys before decoding. JSON decoders can silently accept duplicate object members.
-    private static let objectPattern: String = {
-        let string = #""(?:[^"\\\x00-\x1F]|\\.)*""#
-        let command = #""command"[ \t]*:[ \t]*"# + string
-        let confidence = #""confidence"[ \t]*:[ \t]*-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?"#
-        let terminal = #""(?:done|blocked)"[ \t]*:[ \t]*true"#
-        let separator = #"[ \t]*,[ \t]*"#
-        return #"\A[ \t]*\{[ \t]*(?:"# + command + separator + confidence + "|"
-            + confidence + separator + command + "|" + terminal + #")[ \t]*\}[ \t]*\z"#
-    }()
-
-    init(parsing line: String) throws {
-        struct Fields: Decodable {
-            let command: String?
-            let confidence: Double?
-            let done: Bool?
-        }
-
-        guard line.utf8.count <= 4096, !line.contains(where: \.isNewline),
-              line.range(of: Self.objectPattern, options: .regularExpression) != nil,
-              let fields = try? JSONDecoder().decode(Fields.self, from: Data(line.utf8)) else {
-            throw Self.invalidLine
-        }
-        if let command = fields.command, let confidence = fields.confidence {
-            guard !command.trimmingCharacters(in: .whitespaces).isEmpty,
-                  !command.contains(where: \.isNewline),
-                  !command.utf8.contains(where: { $0 < 32 || $0 == 127 }),
-                  (0 ... 1).contains(confidence) else {
-                throw Self.invalidLine
-            }
-            self = .command(command, confidence: confidence)
-        } else {
-            self = fields.done == true ? .done : .blocked
-        }
-    }
-}
-
 /// Pulls one model line for each engine planning request. The engine owns review and dispatch.
 /// Streaming approach inspired by Freefall 0.2.0 (MIT), https://github.com/walidboulanouar/freefall.
 @MainActor

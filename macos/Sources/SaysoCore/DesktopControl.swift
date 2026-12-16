@@ -524,6 +524,16 @@ public struct ControlAuditEntry: Codable, Equatable, Identifiable, Sendable {
         self.result = result
     }
 
+    init(
+        step: ControlPlanStep, beforeFingerprint: String, afterFingerprint: String?, effect: ControlEffect,
+        executionMethod: ControlExecutionMethod = .unspecified, result: String
+    ) {
+        self.init(
+            action: step.action, beforeFingerprint: beforeFingerprint, afterFingerprint: afterFingerprint,
+            effect: effect, planningSource: step.planningSource, executionMethod: executionMethod, result: result
+        )
+    }
+
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = try container.decode(UUID.self, forKey: .id)
@@ -1195,7 +1205,10 @@ public enum ControlPlanner {
         guard let resourceValues = try? folderURL.resourceValues(forKeys: [.isPackageKey]), resourceValues.isPackage != true else {
             throw SaysoError.invalidAction("Open folder does not launch app or package bundles.")
         }
-        return .init(action: .openFolder(url: folderURL), confidence: 0.85, reason: "Explicit folder path")
+        return .init(
+            action: .openFolder(url: folderURL), confidence: 0.85,
+            reason: "Explicit folder path", planningSource: .deterministic
+        )
     }
 
     private static func namedApplicationQuitPlan(
@@ -1498,11 +1511,10 @@ public final class AXDesktopController: @unchecked Sendable {
             )
         }
         return ControlAuditEntry(
-            action: step.action,
+            step: step,
             beforeFingerprint: before.fingerprint,
             afterFingerprint: observation.snapshot?.fingerprint,
             effect: observation.effect,
-            planningSource: step.planningSource,
             executionMethod: executionMethod,
             result: observation.result
         )
@@ -1519,11 +1531,14 @@ public final class AXDesktopController: @unchecked Sendable {
     }
 
     private func setFocusedText(_ text: String, in processIdentifier: Int32) async throws {
-        let result = await MainActor.run { () -> TextOutput.DeliveryResult? in
-            // Refuse unsafe targets before insertOrCopy, whose fallback would overwrite the clipboard.
-            guard let destination = TextOutput.captureDestination(targetProcessIdentifier: processIdentifier),
-                  TextOutput.canPaste(into: destination) else { return nil }
-            return TextOutput.insertOrCopy(text, destination: destination)
+        let result = try await MainActor.run { () -> TextOutput.DeliveryResult? in
+            try Task.checkCancellation()
+            return try ControlAXMessaging.withTimeout(using: AXUIElementCreateSystemWide()) {
+                // Refuse unsafe targets before insertOrCopy, whose fallback would overwrite the clipboard.
+                guard let destination = TextOutput.captureDestination(targetProcessIdentifier: processIdentifier),
+                      TextOutput.canPaste(into: destination) else { return nil }
+                return TextOutput.insertOrCopy(text, destination: destination)
+            }
         }
         guard case let .delivered(method)? = result, method != TextDeliveryMethod.clipboard else {
             throw SaysoError.invalidAction("Text field rejected insertion")
@@ -1744,7 +1759,8 @@ public final class AXDesktopController: @unchecked Sendable {
 
     private func copyAttribute(_ attribute: CFString, from element: AXUIElement) -> CFTypeRef? {
         var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, attribute, &value) == .success else { return nil }
+        guard ControlAXMessaging.applyTimeout(to: element),
+              AXUIElementCopyAttributeValue(element, attribute, &value) == .success else { return nil }
         return value
     }
 

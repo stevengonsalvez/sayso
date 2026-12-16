@@ -1,5 +1,11 @@
 # Third-party source notices
 
+## Freefall
+
+The Control planner's provider selection and streamed-command design were
+inspired by [Freefall 0.2.0](https://github.com/walidboulanouar/freefall), an
+MIT-licensed project by Walid Boulanouar. The adapters are implemented in Swift.
+
 ## JustSpeakToIt
 
 Sayso Notch imports pinned SwiftPM products from JustSpeakToIt revision

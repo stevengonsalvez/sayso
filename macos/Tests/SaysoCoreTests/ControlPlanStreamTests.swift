@@ -28,7 +28,7 @@ struct ControlPlanStreamTests {
             #"{"command":"type one\u0000two","confidence":0.95}"#, "{\"done\":true}\r\n",
         ]
         for line in invalid {
-            #expect(throws: SaysoError.self, "Accepted invalid line: \(line.debugDescription)") {
+            #expect(throws: ControlModelPlannerError.invalidLine, "Accepted invalid line: \(line.debugDescription)") {
                 try ControlPlanLine(parsing: line)
             }
         }
@@ -119,8 +119,11 @@ struct ControlPlanStreamTests {
             producer.yield(line)
             producer.yield(#"{"command":"scroll down","confidence":0.95}"#)
             producer.finish()
-            await #expect(throws: SaysoError.self) {
-                try await stream.next(snapshot: original, installedApplications: []) { current }
+            do {
+                _ = try await stream.next(snapshot: original, installedApplications: []) { current }
+                Issue.record("Unsafe, malformed or stale command unexpectedly produced a step.")
+            } catch {
+                #expect(error is SaysoError || (error as? ControlModelPlannerError) == .invalidLine)
             }
             await #expect(throws: CancellationError.self) {
                 try await stream.next(snapshot: original, installedApplications: []) { original }
@@ -172,7 +175,7 @@ struct ControlPlanStreamTests {
         await #expect(throws: CancellationError.self) { try await task.value }
     }
 
-    @Test func endingWithoutTerminalLineFailsClosed() async {
+    @Test func emptyStreamFailsClosed() async {
         let (lines, producer) = AsyncThrowingStream<String, Error>.makeStream()
         let snapshot = snapshot(id: "fixture-1")
         let stream = ControlPlanStream(lines: lines)
