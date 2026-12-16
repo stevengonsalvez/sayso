@@ -87,26 +87,28 @@ struct ControlPlannerRouteTests {
         #expect(desktop.executed.count == 1)
     }
 
-    @Test func backgroundAppRouteDispatchesOnlyAllowedSelection() async throws {
+    @Test func backgroundAppRouteDispatchesSelectionAndScrollBeforeRefusingPointerClick() async throws {
         let desktop = Desktop()
         let engine = try desktop.engine(mode: .background) { _ in
-            Self.lines(#"{"command":"select Continue","confidence":0.95}"#, Self.scroll, Self.click, Self.done)
+            Self.lines(#"{"command":"select Continue","confidence":0.95}"#, Self.scroll, Self.pointerClick, Self.done)
         }
         #expect(await engine.run() == .finished(.failed, message: SaysoError.invalidAction("The Control planner proposed an unsupported action.").localizedDescription))
         #expect(desktop.executed.map(\.action) == [
-            .select(elementID: desktop.elementID, expectedFingerprint: desktop.snapshot.fingerprint)
+            .select(elementID: desktop.elementID, expectedFingerprint: desktop.snapshot.fingerprint),
+            .scroll(lines: -6, expectedFingerprint: desktop.snapshot.fingerprint)
         ])
     }
 
-    @Test func backgroundAppRouteNeverOffersReviewForClick() async throws {
+    @Test func backgroundAppRouteNeverOffersReviewForPointerClick() async throws {
         let desktop = Desktop()
-        let engine = try desktop.engine(mode: .background) { _ in Self.lines(Self.click, Self.done) }
+        let engine = try desktop.engine(mode: .background) { _ in Self.lines(Self.pointerClick, Self.done) }
         #expect(await engine.run() == .finished(.failed, message: SaysoError.invalidAction("The Control planner proposed an unsupported action.").localizedDescription))
         #expect(desktop.executed.isEmpty)
     }
 
     private static let scroll = #"{"command":"scroll down","confidence":0.95}"#
     private static let click = #"{"command":"click Continue","confidence":0.95}"#
+    private static let pointerClick = #"{"command":"click Drop Row","confidence":0.95}"#
     private static let done = #"{"done":true}"#
 
     private static func lines(_ values: String...) -> AsyncThrowingStream<String, Error> {
@@ -126,7 +128,10 @@ struct ControlPlannerRouteTests {
             .init(
                 processIdentifier: 157, applicationName: "Stream Fixture", windowTitle: "Demo",
                 focusedRole: "AXWindow", focusedValue: "", isProtected: false,
-                elements: [.init(id: elementID, role: "AXRow", title: "Continue", supportsSelection: true)]
+                elements: [
+                    .init(id: elementID, role: "AXRow", title: "Continue", supportsSelection: true),
+                    .init(id: "drop", role: "AXRow", title: "Drop Row", supportsPress: false, supportsPointerClick: true)
+                ]
             )
         }
 

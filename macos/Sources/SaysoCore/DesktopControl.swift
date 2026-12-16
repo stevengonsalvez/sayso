@@ -74,6 +74,13 @@ public struct DesktopSnapshot: Codable, Equatable, Sendable {
         return [String(processIdentifier), applicationName, windowTitle, focusedRole, focusedTitle ?? "", focusedValue, isProtected.description, visibleControls]
             .joined(separator: "|")
     }
+    func verifySameInteractionSurface(as other: DesktopSnapshot) throws {
+        guard !isProtected else { throw SaysoError.protectedTarget }
+        guard processIdentifier == other.processIdentifier, applicationName == other.applicationName,
+              windowTitle == other.windowTitle, elements == other.elements else {
+            throw SaysoError.staleTarget
+        }
+    }
 }
 
 public enum DesktopKey: String, Codable, CaseIterable, Sendable {
@@ -275,6 +282,15 @@ public struct InstalledDesktopApplication: Equatable, Sendable {
         }
     }
 
+    static func activationBundleURL(bundleURL: URL?, bundleIdentifier: String?) -> URL? {
+        guard let bundleURL, bundleURL.isFileURL, let bundleIdentifier else { return nil }
+        let applicationURL = bundleURL.standardizedFileURL.resolvingSymlinksInPath()
+        guard validatesLaunchTarget(bundleIdentifier: bundleIdentifier, applicationURL: applicationURL) else {
+            return nil
+        }
+        return applicationURL
+    }
+
     public static func matchesRunningApplication(
         bundleURL: URL?,
         plannedApplicationURL: URL,
@@ -365,7 +381,13 @@ public enum DesktopAction: Codable, Equatable, Sendable {
     case focus(elementID: String, expectedFingerprint: String)
     case select(elementID: String, expectedFingerprint: String)
     case clickAt(elementID: String, expectedFingerprint: String)
+    case drag(sourceElementID: String, destinationElementID: String, expectedFingerprint: String)
     case key(DesktopKey, expectedFingerprint: String)
+
+    func activationFingerprint(in mode: ControlExecutionMode) -> String? {
+        guard mode == .drive, case let .key(_, fingerprint) = self else { return nil }
+        return fingerprint
+    }
 
     /// A syntactically valid, explicit app activation target. Observe the action
     /// before transferring a multi-step command to this target.
@@ -373,7 +395,7 @@ public enum DesktopAction: Codable, Equatable, Sendable {
         switch self {
         case let .activate(bundleIdentifier), let .activateApplication(bundleIdentifier, _):
             Self.validatedBundleIdentifier(bundleIdentifier)
-        case .type, .typeInto, .open, .openFolder, .quit, .scroll, .press, .focus, .select, .clickAt, .key:
+        case .type, .typeInto, .open, .openFolder, .quit, .scroll, .press, .focus, .select, .clickAt, .drag, .key:
             nil
         }
     }
@@ -382,7 +404,7 @@ public enum DesktopAction: Codable, Equatable, Sendable {
         switch self {
         case .open, .openFolder, .activate, .activateApplication:
             true
-        case .type, .typeInto, .quit, .scroll, .press, .focus, .select, .clickAt, .key:
+        case .type, .typeInto, .quit, .scroll, .press, .focus, .select, .clickAt, .drag, .key:
             false
         }
     }
@@ -401,7 +423,7 @@ public enum DesktopAction: Codable, Equatable, Sendable {
         switch self {
         case .quit:
             return true
-        case .press, .clickAt, .key:
+        case .press, .clickAt, .drag, .key:
             // AX locators are opaque, and keyboard events may commit or dismiss state. Review both.
             return true
         default:
@@ -459,7 +481,7 @@ public enum ControlTryNowPolicy {
         switch step.action {
         case let .activate(bundleIdentifier), let .activateApplication(bundleIdentifier, _):
             return bundleIdentifier == calculatorBundleIdentifier
-        case .type, .typeInto, .open, .openFolder, .quit, .scroll, .press, .focus, .select, .clickAt, .key:
+        case .type, .typeInto, .open, .openFolder, .quit, .scroll, .press, .focus, .select, .clickAt, .drag, .key:
             return false
         }
     }
@@ -512,7 +534,18 @@ public enum ControlEffect: String, Codable, Equatable, Sendable {
 public enum ControlExecutionMethod: String, Codable, Equatable, Sendable {
     case unspecified
     case pointerClick
+    case pointerDrag
+    case pointerDragUnconfirmed
     case accessibilitySelection
+    case accessibility
+    case accessibilityUnconfirmed
+    case pidEvent
+    case pidEventUnconfirmed
+    case workspace
+
+    var deliveryIsUncertain: Bool {
+        self == .accessibilityUnconfirmed || self == .pidEventUnconfirmed || self == .pointerDragUnconfirmed
+    }
 }
 
 public enum ControlSubmissionPolicy {
@@ -560,15 +593,15 @@ public enum ControlOutcome {
         case .focus:
             guard let after else { return .unknown }
             return changed(after) ? .observed : .alreadySatisfied
-        case .scroll, .clickAt:
+        case .scroll, .clickAt, .drag:
             guard let after else { return .unknown }
             return changed(after) ? .observed : .notObserved
         case .select:
             // The executor reads AXSelected after the action. Selection is intentionally absent from this fingerprint.
             return .unknown
         case .key:
-            // Caret moves are not represented in DesktopSnapshot. Do not mistake them for failed actions.
-            return .unknown
+            // Caret moves are absent from DesktopSnapshot.
+            return after.map(changed) == true ? .observed : .unknown
         case .open, .openFolder, .activate, .activateApplication, .quit:
             return externalEffect
         }
@@ -600,8 +633,10 @@ public enum ControlOutcome {
             return observed ? "observed row selection" : "no observed row selection"
         case .clickAt:
             return observed ? "observed pointer row action" : "no observed pointer row action"
+        case .drag:
+            return observed ? "observed drag effect" : "no observed drag effect"
         case .key:
-            return "keyboard event sent, effect not attributable"
+            return observed ? "observed keyboard action" : "no observed keyboard effect"
         case .open:
             return observed ? "observed navigation" : "no observed navigation"
         case .openFolder:
@@ -748,6 +783,34 @@ public struct CalculatorControlTask: Equatable, Sendable {
 }
 
 public enum ControlPlanner {
+    private static func planDrag(_ operands: String, in snapshot: DesktopSnapshot) throws -> ControlPlanStep {
+        let titles = operands.lowercased().components(separatedBy: " to ")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+        guard titles.count == 2, titles.allSatisfy({ !$0.isEmpty }) else {
+            throw SaysoError.invalidAction("Use 'drag source title to destination title'.")
+        }
+        func resolve(_ title: String) throws -> DesktopElement {
+            let matches = snapshot.elements.filter {
+                $0.supportsPointerClick && $0.title.compare(title, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame
+            }
+            guard matches.count == 1, let element = matches.first else {
+                throw SaysoError.invalidAction("Drag endpoints need unique visible row titles.")
+            }
+            return element
+        }
+        let source = try resolve(titles[0])
+        let destination = try resolve(titles[1])
+        guard source.id != destination.id else {
+            throw SaysoError.invalidAction("Drag endpoints must be different rows.")
+        }
+        return .init(
+            action: .drag(sourceElementID: source.id, destinationElementID: destination.id, expectedFingerprint: snapshot.fingerprint),
+            confidence: 0.85,
+            reason: "Drag \(source.title) to \(destination.title) (interruption may select the source)",
+            requiresConfirmation: true
+        )
+    }
+
     public static func commands(
         from command: String,
         maximumSteps: Int = ControlSessionLimits().maxActions
@@ -911,6 +974,9 @@ public enum ControlPlanner {
                 reason: "Close window",
                 requiresConfirmation: true
             )
+        }
+        if normalized.hasPrefix("drag ") {
+            return try planDrag(String(trimmed.dropFirst(5)), in: snapshot)
         }
         if normalized.hasPrefix("type ") {
             let text = String(trimmed.dropFirst(5)).trimmingCharacters(in: .whitespaces)
@@ -1234,6 +1300,7 @@ public final class AXDesktopController: @unchecked Sendable {
         targetApplication: NSRunningApplication? = nil,
         audit: ControlAuditStore? = nil,
         checkDispatch: ControlRunEngine.DispatchCheck = { try Task.checkCancellation() },
+        checkPointerInput: ControlRunEngine.DispatchCheck? = nil,
         mode: ControlExecutionMode
     ) async throws -> ControlAuditEntry {
         try checkDispatch()
@@ -1244,7 +1311,7 @@ public final class AXDesktopController: @unchecked Sendable {
             throw SaysoError.staleTarget
         }
         func assess(_ snapshot: DesktopSnapshot?, bundleIdentifier: String?, checkReview: Bool) async throws -> ControlSafetyDecision {
-            let decision = ControlPolicy.evaluate(step, snapshot: snapshot, bundleIdentifier: bundleIdentifier)
+            let decision = ControlPolicy.evaluate(step, snapshot: snapshot, bundleIdentifier: bundleIdentifier, mode: mode)
             if let error = decision.refusal(approved: approved || !checkReview) {
                 await audit?.append(.init(step: step, decision: decision))
                 try checkDispatch()
@@ -1263,32 +1330,44 @@ public final class AXDesktopController: @unchecked Sendable {
             virtualKey = nil
         }
         let bundleIdentifier = target.bundleIdentifier
-        var before = try await Self.prepareForDispatch(checkDispatch: checkDispatch) {
+        let before = try await Self.prepareForDispatch(checkDispatch: checkDispatch) {
             try await captureForDispatch(application: target)
         }
-        var decision = try await assess(before, bundleIdentifier: bundleIdentifier, checkReview: true)
+        let decision = try await assess(before, bundleIdentifier: bundleIdentifier, checkReview: true)
         try checkDispatch()
-        if mode == .drive, ControlPolicy.requiresActiveTarget(for: step.action) {
+        @MainActor func revalidate(_ fingerprint: String) throws {
+            try checkDispatch()
+            guard !target.isTerminated, before.fingerprint == fingerprint else { throw SaysoError.staleTarget }
+            _ = try verify(before, targetApplication: target)
+            try checkDispatch()
+        }
+
+        @MainActor func revalidateAfterFocusChange() throws {
+            try checkDispatch()
+            guard !target.isTerminated else { throw SaysoError.staleTarget }
+            let current = try capture(application: target)
+            try current.verifySameInteractionSurface(as: before)
+            try checkDispatch()
+        }
+
+        if let fingerprint = step.action.activationFingerprint(in: mode) {
+            try revalidate(fingerprint)
             try await Self.prepareForDispatch(checkDispatch: checkDispatch) {
                 try await activateInteractionTarget(
-                    processIdentifier: before.processIdentifier,
-                    applicationName: before.applicationName,
+                    processIdentifier: before.processIdentifier, applicationName: before.applicationName,
                     checkDispatch: checkDispatch
                 )
             }
-            let current = try await Self.prepareForDispatch(checkDispatch: checkDispatch) {
-                try await captureForDispatch(application: target)
-            }
-            guard current.processIdentifier == before.processIdentifier else { throw SaysoError.staleTarget }
-            decision = try await assess(current, bundleIdentifier: bundleIdentifier, checkReview: true)
-            before = current
+            try revalidate(fingerprint)
         }
         try checkDispatch()
         guard !target.isTerminated else { throw SaysoError.staleTarget }
         do {
-            return try await dispatch(step, before: before, decision: decision,
-                                      virtualKey: virtualKey, targetApplication: targetApplication,
-                                      checkDispatch: checkDispatch)
+            return try await dispatch(
+                step, approved: approved, target: target, mode: mode, before: before, decision: decision, virtualKey: virtualKey,
+                revalidate: revalidate, revalidateAfterFocusChange: revalidateAfterFocusChange,
+                checkDispatch: checkDispatch, checkPointerInput: checkPointerInput
+            )
         } catch let interruption as ControlRunEngine.DispatchInterrupted {
             throw interruption
         } catch is CancellationError {
@@ -1318,9 +1397,11 @@ public final class AXDesktopController: @unchecked Sendable {
 
     @MainActor
     private func dispatch(
-        _ step: ControlPlanStep, before: DesktopSnapshot, decision: ControlSafetyDecision,
-        virtualKey: CGKeyCode?, targetApplication: NSRunningApplication?,
-        checkDispatch: ControlRunEngine.DispatchCheck
+        _ step: ControlPlanStep, approved: Bool, target: NSRunningApplication, mode: ControlExecutionMode,
+        before: DesktopSnapshot, decision: ControlSafetyDecision, virtualKey: CGKeyCode?,
+        revalidate: @MainActor (String) throws -> Void,
+        revalidateAfterFocusChange: @MainActor () throws -> Void,
+        checkDispatch: ControlRunEngine.DispatchCheck, checkPointerInput: ControlRunEngine.DispatchCheck?
     ) async throws -> ControlAuditEntry {
         var targetProcessIdentifier: Int32?
         var openTargetBundleIdentifier: String?
@@ -1329,31 +1410,35 @@ public final class AXDesktopController: @unchecked Sendable {
         var directObservation: ActionObservation?
         var executionMethod: ControlExecutionMethod = .unspecified
 
-        func expectedElement(_ id: String) throws -> DesktopElement {
-            guard let element = before.elements.first(where: { $0.id == id }) else { throw SaysoError.staleTarget }
-            return element
+        @MainActor func type(_ text: String, into element: DesktopElement?, fingerprint: String) async throws {
+            let (method, effect) = try await candidateCapture.routeText(
+                text, element: element, application: target,
+                expectedRole: element?.role ?? before.focusedRole,
+                expectedTitle: element?.title ?? before.focusedTitle, mode: mode,
+                revalidate: { try revalidate(fingerprint) }, checkDispatch: checkDispatch,
+                prepareDriveFocus: {
+                    try revalidate(fingerprint)
+                    try await Self.prepareForDispatch(checkDispatch: checkDispatch) {
+                        try await activateInteractionTarget(
+                            processIdentifier: before.processIdentifier, applicationName: before.applicationName,
+                            checkDispatch: checkDispatch
+                        )
+                    }
+                },
+                revalidateAfterFocus: revalidateAfterFocusChange
+            )
+            executionMethod = method
+            let after = Task.isCancelled ? nil : try? capture(application: target)
+            directObservation = .init(snapshot: after, action: step.action, effect: effect)
         }
 
-        // Authorization and synchronous OS dispatch share the input monitor's actor.
         try checkDispatch()
         switch step.action {
-        case let .type(text, expectedFingerprint):
-            guard before.fingerprint == expectedFingerprint else { throw SaysoError.staleTarget }
-            try await setFocusedText(
-                text, in: before.processIdentifier, role: before.focusedRole, title: before.focusedTitle,
-                checkDispatch: checkDispatch
-            )
-        case let .typeInto(elementID, text, expectedFingerprint):
-            guard before.fingerprint == expectedFingerprint else { throw SaysoError.staleTarget }
-            guard let target = NSRunningApplication(processIdentifier: before.processIdentifier) else {
-                throw SaysoError.staleTarget
-            }
-            let element = try expectedElement(elementID)
-            try candidateCapture.focus(candidateID: .init(rawValue: elementID), application: target, expectedTitle: element.title)
-            try await setFocusedText(
-                text, in: before.processIdentifier, role: element.role, title: element.title,
-                checkDispatch: checkDispatch
-            )
+        case let .type(text, fingerprint):
+            try await type(text, into: nil, fingerprint: fingerprint)
+        case let .typeInto(id, text, fingerprint):
+            guard let element = before.elements.first(where: { $0.id == id }) else { throw SaysoError.staleTarget }
+            try await type(text, into: element, fingerprint: fingerprint)
         case let .open(url):
             guard let targetApplicationURL = NSWorkspace.shared.urlForApplication(toOpen: url),
                   let targetBundleIdentifier = Bundle(url: targetApplicationURL)?.bundleIdentifier else {
@@ -1367,6 +1452,7 @@ public final class AXDesktopController: @unchecked Sendable {
             guard NSWorkspace.shared.open(url) else {
                 throw SaysoError.unavailable("Open \(url.host ?? url.absoluteString)")
             }
+            executionMethod = .workspace
             openTargetBundleIdentifier = targetBundleIdentifier
         case let .openFolder(url):
             let folderURL = url.standardizedFileURL.resolvingSymlinksInPath()
@@ -1385,7 +1471,8 @@ public final class AXDesktopController: @unchecked Sendable {
                 throw SaysoError.unavailable(bundleIdentifier)
             }
             targetProcessIdentifier = app.processIdentifier
-            _ = await activate(app)
+            guard await activate(app) else { throw SaysoError.unavailable("Activate application") }
+            executionMethod = .workspace
         case let .activateApplication(bundleIdentifier, applicationURL):
             let standardizedURL = applicationURL.standardizedFileURL.resolvingSymlinksInPath()
             guard InstalledDesktopApplication.validatesLaunchTarget(
@@ -1403,112 +1490,126 @@ public final class AXDesktopController: @unchecked Sendable {
                     )
                 }) {
                 app = running
-                _ = await activate(running)
+                guard await activate(running) else { throw SaysoError.unavailable("Activate application") }
             } else {
                 app = try await launchApplication(at: standardizedURL)
             }
             targetProcessIdentifier = app.processIdentifier
+            executionMethod = .workspace
         case let .quit(bundleIdentifier):
             guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleIdentifier).first else {
                 throw SaysoError.unavailable(bundleIdentifier)
             }
             targetProcessIdentifier = app.processIdentifier
             app.terminate()
-        case let .scroll(lines, expectedFingerprint):
-            guard before.fingerprint == expectedFingerprint else { throw SaysoError.staleTarget }
-            guard NSRunningApplication(processIdentifier: before.processIdentifier) != nil else {
-                throw SaysoError.unavailable(before.applicationName)
+        case let .scroll(lines, fingerprint):
+            try revalidate(fingerprint)
+            guard (-100...100).contains(lines), lines != 0 else {
+                throw SaysoError.invalidAction("Scroll counts must be 1 to 100 lines.")
             }
-            guard let event = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1, wheel1: Int32(lines), wheel2: 0, wheel3: 0) else {
-                throw SaysoError.unavailable("Scroll event")
+            let axDelivery = try await candidateCapture.scrollWithAX(
+                lines: lines, application: target, revalidate: { try revalidate(fingerprint) }, checkDispatch: checkDispatch
+            )
+            if axDelivery != .unsupported {
+                executionMethod = axDelivery == .uncertain ? .accessibilityUnconfirmed : .accessibility
+                if axDelivery == .uncertain {
+                    directObservation = .init(snapshot: nil, action: step.action, effect: .unknown)
+                }
+                break
             }
-            ControlEventOrigin.markAsSayso(event)
-            event.post(tap: .cghidEventTap)
-        case let .press(elementID, expectedFingerprint):
-            guard before.fingerprint == expectedFingerprint else { throw SaysoError.staleTarget }
-            guard let target = NSRunningApplication(processIdentifier: before.processIdentifier) else {
+            let point = try candidateCapture.scrollPoint(application: target)
+            guard let count = Int32(exactly: lines), count != 0,
+                  let window = ControlActionEvents.window(ownedBy: target.processIdentifier, containing: [point]),
+                  let event = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1, wheel1: count, wheel2: 0, wheel3: 0) else {
+                throw SaysoError.unavailable("Targeted scroll")
+            }
+            event.location = point
+            event.flags = []
+            try ControlActionEvents.verifyCanPost()
+            try revalidate(fingerprint)
+            guard try candidateCapture.scrollPoint(application: target) == point,
+                  ControlActionEvents.window(ownedBy: target.processIdentifier, containing: [point]) == window else {
                 throw SaysoError.staleTarget
             }
-            try candidateCapture.press(
-                candidateID: .init(rawValue: elementID), application: target, expectedTitle: expectedElement(elementID).title
-            )
-        case let .focus(elementID, expectedFingerprint):
-            guard before.fingerprint == expectedFingerprint else { throw SaysoError.staleTarget }
-            guard let target = NSRunningApplication(processIdentifier: before.processIdentifier) else {
-                throw SaysoError.staleTarget
+            try checkDispatch()
+            ControlActionEvents.post(event, to: .process(target.processIdentifier, window: window))
+            executionMethod = .pidEvent
+        case let .press(elementID, fingerprint):
+            try revalidate(fingerprint)
+            guard let element = before.elements.first(where: { $0.id == elementID }) else { throw SaysoError.staleTarget }
+            if try candidateCapture.performPress(candidateID: .init(rawValue: elementID), application: target, expectedTitle: element.title) {
+                executionMethod = .accessibility
+            } else {
+                executionMethod = .accessibilityUnconfirmed
+                directObservation = .init(snapshot: nil, action: step.action, effect: .unknown)
             }
-            try candidateCapture.focus(
-                candidateID: .init(rawValue: elementID), application: target, expectedTitle: expectedElement(elementID).title
-            )
-        case let .select(elementID, expectedFingerprint):
-            guard before.fingerprint == expectedFingerprint else { throw SaysoError.staleTarget }
-            guard let target = NSRunningApplication(processIdentifier: before.processIdentifier) else {
-                throw SaysoError.staleTarget
-            }
-            let selectionChanged = try candidateCapture.select(
-                candidateID: .init(rawValue: elementID), application: target, expectedTitle: expectedElement(elementID).title
-            )
+        case let .focus(elementID, fingerprint):
+            try revalidate(fingerprint)
+            guard let element = before.elements.first(where: { $0.id == elementID }) else { throw SaysoError.staleTarget }
+            try candidateCapture.focus(candidateID: .init(rawValue: elementID), application: target, expectedTitle: element.title)
+            executionMethod = .accessibility
+        case let .select(elementID, fingerprint):
+            try revalidate(fingerprint)
+            guard let element = before.elements.first(where: { $0.id == elementID }) else { throw SaysoError.staleTarget }
+            let changed = try candidateCapture.select(candidateID: .init(rawValue: elementID), application: target, expectedTitle: element.title)
             executionMethod = .accessibilitySelection
             directObservation = .init(
-                snapshot: try? capture(application: targetApplication),
+                snapshot: try? capture(application: target),
                 action: step.action,
-                effect: selectionChanged ? .observed : .alreadySatisfied
+                effect: changed ? .observed : .alreadySatisfied
             )
-        case let .clickAt(elementID, expectedFingerprint):
-            guard before.fingerprint == expectedFingerprint else { throw SaysoError.staleTarget }
-            guard let target = NSRunningApplication(processIdentifier: before.processIdentifier) else {
+        case let .clickAt(elementID, fingerprint):
+            guard let element = before.elements.first(where: { $0.id == elementID }) else { throw SaysoError.staleTarget }
+            let (method, effect) = try await candidateCapture.routeClick(
+                .init(rawValue: elementID), application: target, expectedTitle: element.title,
+                mode: mode, approved: approved, checkPointerInput: checkPointerInput
+            ) {
+                try revalidate(fingerprint)
+            }
+            executionMethod = method
+            if effect != .unknown {
+                directObservation = .init(snapshot: try? capture(application: target), action: step.action, effect: effect)
+            }
+        case let .drag(source, destination, fingerprint):
+            let completed = try await candidateCapture.routeDrag(
+                source: .init(rawValue: source), destination: .init(rawValue: destination), application: target,
+                mode: mode, approved: approved, checkPointerInput: checkPointerInput,
+                beforeDown: { try revalidate(fingerprint) }, afterDown: revalidateAfterFocusChange
+            )
+            executionMethod = completed ? .pointerDrag : .pointerDragUnconfirmed
+            if !completed { directObservation = .init(snapshot: nil, action: step.action, effect: .unknown) }
+        case let .key(key, fingerprint):
+            guard let virtualKey else { throw SaysoError.staleTarget }
+            let (down, up) = try ControlActionEvents.key(virtualKey, flags: key.modifierFlags)
+            try ControlActionEvents.verifyCanPost()
+            try revalidate(fingerprint)
+            if mode == .drive, NSWorkspace.shared.frontmostApplication?.processIdentifier != target.processIdentifier {
                 throw SaysoError.staleTarget
             }
-            let activation = try await candidateCapture.click(
-                candidateID: .init(rawValue: elementID), application: target,
-                expectedTitle: expectedElement(elementID).title, checkDispatch: checkDispatch
-            )
-            executionMethod = .pointerClick
-            let snapshot = try? capture(application: targetApplication)
-            switch activation {
-            case .pointerSelectionChanged:
-                directObservation = .init(
-                    snapshot: snapshot,
-                    action: step.action,
-                    effect: .observed
-                )
-            case .pointerWithoutSelectionEvidence:
-                break
-            case .accessibilitySelection:
-                executionMethod = .accessibilitySelection
-            }
-        case let .key(key, expectedFingerprint):
-            guard let virtualKey else { throw SaysoError.invalidAction("Keyboard event has no key") }
-            guard before.fingerprint == expectedFingerprint else { throw SaysoError.staleTarget }
-            guard let target = NSRunningApplication(processIdentifier: before.processIdentifier) else {
-                throw SaysoError.staleTarget
-            }
-            guard
-                  let source = CGEventSource(stateID: .combinedSessionState),
-                  let keyDown = CGEvent(keyboardEventSource: source, virtualKey: virtualKey, keyDown: true),
-                  let keyUp = CGEvent(keyboardEventSource: source, virtualKey: virtualKey, keyDown: false) else {
-                throw SaysoError.unavailable("Keyboard event")
-            }
-            keyDown.flags = key.modifierFlags
-            keyUp.flags = key.modifierFlags
-            try checkDispatch()
-            keyDown.postToPid(target.processIdentifier)
-            keyUp.postToPid(target.processIdentifier)
+            let destination = ControlActionEvents.Destination.process(target.processIdentifier, window: nil)
+            ControlActionEvents.post(down, to: destination)
+            ControlActionEvents.post(up, to: destination)
+            executionMethod = .pidEvent
         }
 
+        // Dispatch already happened. Cancellation during observation still leaves an audit entry.
         let observation: ActionObservation
         if let directObservation {
             observation = directObservation
         } else {
-            observation = try await observeEffect(
-                for: step.action,
-                before: before,
-                targetApplication: targetApplication,
-                targetProcessIdentifier: targetProcessIdentifier,
-                openTargetBundleIdentifier: openTargetBundleIdentifier,
-                openTargetWasFrontmost: openTargetWasFrontmost,
-                openBeforeURL: openBeforeURL
-            )
+            do {
+                observation = try await observeEffect(
+                    for: step.action,
+                    before: before,
+                    targetApplication: target,
+                    targetProcessIdentifier: targetProcessIdentifier,
+                    openTargetBundleIdentifier: openTargetBundleIdentifier,
+                    openTargetWasFrontmost: openTargetWasFrontmost,
+                    openBeforeURL: openBeforeURL
+                )
+            } catch is CancellationError {
+                observation = .init(snapshot: nil, action: step.action, effect: .unknown)
+            }
         }
         return ControlAuditEntry(
             step: step,
@@ -1532,33 +1633,6 @@ public final class AXDesktopController: @unchecked Sendable {
         guard !current.isProtected else { throw SaysoError.protectedTarget }
         guard current.fingerprint == snapshot.fingerprint else { throw SaysoError.staleTarget }
         return current
-    }
-
-    private func setFocusedText(
-        _ text: String, in processIdentifier: Int32, role expectedRole: String, title expectedTitle: String?,
-        checkDispatch: ControlRunEngine.DispatchCheck
-    ) async throws {
-        let result = try await MainActor.run { () -> TextOutput.DeliveryResult? in
-            try checkDispatch()
-            return try ControlAXMessaging.withTimeout(using: AXUIElementCreateSystemWide()) {
-                let app = AXUIElementCreateApplication(processIdentifier)
-                let field = copyElement(kAXFocusedUIElementAttribute as CFString, from: app)
-                let role = field.flatMap { copyAttribute(kAXRoleAttribute as CFString, from: $0) as? String } ?? ""
-                let title = field.map { candidateCapture.title(for: $0) } ?? ""
-                return try Self.deliverToVerifiedFocus(
-                    role: role, title: title, expectedRole: expectedRole, expectedTitle: expectedTitle
-                ) {
-                    // Refuse unsafe targets before insertOrCopy, whose fallback would overwrite the clipboard.
-                    guard let destination = TextOutput.captureDestination(targetProcessIdentifier: processIdentifier),
-                          TextOutput.canPaste(into: destination) else { return nil }
-                    try checkDispatch()
-                    return TextOutput.insertOrCopy(text, destination: destination)
-                }
-            }
-        }
-        guard case let .delivered(method)? = result, method != TextDeliveryMethod.clipboard else {
-            throw SaysoError.invalidAction("Text field rejected insertion")
-        }
     }
 
     static func deliverToVerifiedFocus<Result>(
@@ -1603,8 +1677,12 @@ public final class AXDesktopController: @unchecked Sendable {
     /// Launch Services activation is honoured, and it reopens a window for a running app that has none.
     @MainActor
     private func activate(_ app: NSRunningApplication) async -> Bool {
-        guard let bundleURL = app.bundleURL else { return app.activate() }
-        return (try? await launchApplication(at: bundleURL)) != nil
+        guard !app.isTerminated else { return false }
+        guard let bundleURL = InstalledDesktopApplication.activationBundleURL(
+            bundleURL: app.bundleURL,
+            bundleIdentifier: app.bundleIdentifier
+        ) else { return app.activate() }
+        return (try? await launchApplication(at: bundleURL))?.processIdentifier == app.processIdentifier
     }
 
     @MainActor
@@ -1663,7 +1741,7 @@ public final class AXDesktopController: @unchecked Sendable {
         openBeforeURL: URL?
     ) async throws -> ActionObservation {
         switch action {
-        case .type, .typeInto, .press, .focus, .scroll, .clickAt:
+        case .type, .typeInto, .press, .focus, .scroll, .clickAt, .drag, .key:
             let observation = try await ControlObservation.observe(
                 maximumAttempts: Self.observationAttempts,
                 interval: Self.observationInterval,
@@ -1682,7 +1760,7 @@ public final class AXDesktopController: @unchecked Sendable {
                 effect: ControlOutcome.effect(for: action, before: before, after: observation.snapshot)
             )
 
-        case .select, .key, .openFolder:
+        case .select, .openFolder:
             return .init(snapshot: nil, action: action, effect: .unknown)
 
         case let .open(url):

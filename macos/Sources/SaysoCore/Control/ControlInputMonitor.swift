@@ -54,6 +54,14 @@ public final class ControlInputMonitor {
         return true
     }
 
+    public func requireActivePointerInput() throws {
+        guard let tap, CFMachPortIsValid(tap), CGEvent.tapIsEnabled(tap: tap),
+              CGPreflightListenEventAccess() else {
+            onSignal(.unavailable)
+            throw SaysoError.unavailable("Control cancelled because input monitoring stopped.")
+        }
+    }
+
     public func stop() {
         if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
         if let tap { CFMachPortInvalidate(tap) }

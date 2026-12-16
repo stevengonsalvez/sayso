@@ -6,6 +6,19 @@ import Testing
 
 @Suite
 struct ControlInputMonitorTests {
+    @MainActor
+    @Test func pointerDispatchWithoutAnActiveTapReportsUnavailable() {
+        var signals: [ControlInputMonitor.Signal] = []
+        let monitor = ControlInputMonitor(
+            awaitingUserDecision: { false }, clarificationHotKey: { nil }, onSignal: { signals.append($0) }
+        )
+
+        #expect(throws: SaysoError.unavailable("Control cancelled because input monitoring stopped.")) {
+            try monitor.requireActivePointerInput()
+        }
+        #expect(signals == [.unavailable])
+    }
+
     @Test func distinctEscapesCancelEvenWhenLocalInputIsAllowed() throws {
         var input = ControlInputClassifier()
         #expect(input.observe(ControlInputSample(.keyDown, event: try event(escape: true, at: 1)), awaitingDecision: true, allowLocal: true) == .takeover)

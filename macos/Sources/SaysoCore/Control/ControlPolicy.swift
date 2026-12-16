@@ -83,7 +83,8 @@ public enum ControlPolicy {
     }
 
     public static func evaluate(
-        _ step: ControlPlanStep, snapshot: DesktopSnapshot? = nil, bundleIdentifier: String? = nil
+        _ step: ControlPlanStep, snapshot: DesktopSnapshot? = nil, bundleIdentifier: String? = nil,
+        mode: ControlExecutionMode? = nil
     ) -> ControlSafetyDecision {
         // Hard denials precede every review rule and apply even to an approved step.
         guard hasValidConfidence(step.confidence) else { return .init(.deny, .invalidConfidence) }
@@ -113,7 +114,8 @@ public enum ControlPolicy {
 
         guard step.confidence >= minimumConfidence else { return .init(.deny, .lowConfidence) }
         switch step.action {
-        case .clickAt: return .init(.confirm, .pointerReview)
+        case .clickAt, .drag: return .init(.confirm, .pointerReview)
+        case .press where mode == .background: return .init(.confirm, .alwaysConfirm)
         case .quit, .key(.closeWindow, _), .key(.undo, _), .key(.redo, _):
             return .init(.confirm, .alwaysConfirm)
         default: break
@@ -167,7 +169,7 @@ public enum ControlPolicy {
     /// Text and UI interactions require the target app to be active.
     public static func requiresActiveTarget(for action: DesktopAction) -> Bool {
         switch action {
-        case .type, .typeInto, .scroll, .press, .focus, .select, .clickAt, .key:
+        case .type, .typeInto, .scroll, .press, .focus, .select, .clickAt, .drag, .key:
             true
         case .open, .openFolder, .activate, .activateApplication, .quit:
             false

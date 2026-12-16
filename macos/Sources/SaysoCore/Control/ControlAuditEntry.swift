@@ -3,7 +3,7 @@ import Foundation
 public struct ControlAuditEntry: Codable, Equatable, Identifiable, Sendable {
     public enum ActionKind: String, Codable, Sendable {
         case type, typeInto, open, openFolder, activate, activateApplication, quit
-        case scroll, press, focus, select, clickAt, key
+        case scroll, press, focus, select, clickAt, drag, key
 
         init(_ action: DesktopAction) {
             switch action {
@@ -19,6 +19,7 @@ public struct ControlAuditEntry: Codable, Equatable, Identifiable, Sendable {
             case .focus: self = .focus
             case .select: self = .select
             case .clickAt: self = .clickAt
+            case .drag: self = .drag
             case .key: self = .key
             }
         }

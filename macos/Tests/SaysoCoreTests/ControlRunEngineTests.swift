@@ -82,10 +82,10 @@ struct ControlRunEngineTests {
         let desktop = Desktop()
         let run = try desktop.engine(goal: "scroll down", mode: mode)
         guard case let .finished(outcome, _) = await run.run() else { Issue.record("Expected terminal result"); return }
-        #expect(outcome == (mode == .background ? .failed : .completed))
+        #expect(outcome == .completed)
         #expect(desktop.requests.isEmpty)
-        #expect(desktop.executed.isEmpty)
-        #expect(await run.sessionState().actionCount == 0)
+        #expect(desktop.executed.count == (mode == .background ? 1 : 0))
+        #expect(await run.sessionState().actionCount == (mode == .background ? 1 : 0))
         #expect(desktop.hints == (mode == .guide ? ["Scroll down."] : []))
     }
 

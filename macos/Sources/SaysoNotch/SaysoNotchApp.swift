@@ -3241,7 +3241,9 @@ final class SaysoAppModel: ObservableObject {
                 }
                 let entry = try await self.controller.execute(
                     step, approved: approved, targetApplication: desktop.target, audit: self.controlAudit,
-                    checkDispatch: checkDispatch, mode: mode
+                    checkDispatch: checkDispatch,
+                    checkPointerInput: { try self.controlInputMonitor.requireActivePointerInput() },
+                    mode: mode
                 )
                 await self.controlAudit.append(entry)
                 self.controlEntries = await self.controlAudit.entries()

@@ -94,7 +94,7 @@ final class ControlPlanStream {
         switch step.action {
         case .open, .openFolder, .activate, .quit, .typeInto:
             throw unsafe
-        case .press, .clickAt, .type:
+        case .press, .clickAt, .drag, .type:
             requiresConfirmation = true
         case .activateApplication, .scroll, .focus, .select, .key:
             requiresConfirmation = step.requiresConfirmation

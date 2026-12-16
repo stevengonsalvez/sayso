@@ -12,6 +12,8 @@ private final class NotchPresentationState: ObservableObject {
 
 @MainActor
 final class NotchPanelController {
+    static let floatingExpandedSize = NSSize(width: 300, height: 226)
+
     private let panel: NSPanel
     private var hideTask: Task<Void, Never>?
     private var localClickMonitor: Any?
@@ -156,12 +158,12 @@ final class NotchPanelController {
         if abs(state.compactWidth - compactWidth) > 0.5 {
             state.compactWidth = compactWidth
         }
-        let expandedWidth: CGFloat = isFloating ? 300 : max(compactWidth, minimumExpandedWidth)
+        let expandedWidth: CGFloat = isFloating ? Self.floatingExpandedSize.width : max(compactWidth, minimumExpandedWidth)
         if abs(state.expandedWidth - expandedWidth) > 0.5 {
             state.expandedWidth = expandedWidth
         }
         let size = isFloating
-            ? (state.isCollapsed ? NSSize(width: 200, height: 38) : NSSize(width: 300, height: 226))
+            ? (state.isCollapsed ? NSSize(width: 200, height: 38) : Self.floatingExpandedSize)
             : (state.isCollapsed
                 ? NSSize(width: state.compactWidth, height: collapsedHeight)
                 : NSSize(width: state.expandedWidth, height: expandedHeight))
@@ -343,7 +345,10 @@ private struct FloatingHUD: View {
                 )
                 .padding(14)
             }
-            .frame(width: 300, height: 226)
+            .frame(
+                width: NotchPanelController.floatingExpandedSize.width,
+                height: NotchPanelController.floatingExpandedSize.height
+            )
             .preferredColorScheme(.dark)
         }
     }
@@ -387,8 +392,6 @@ private struct VoiceWorkspaceContent: View {
     private var activeText: String {
         !model.livePreviewText.isEmpty ? model.livePreviewText : model.transcriber.partialText
     }
-
-    private var status: String { statusModel.text }
 
     private var actionTitle: String {
         if model.settings.mode == .control {
@@ -446,113 +449,90 @@ private struct VoiceWorkspaceContent: View {
                 .help("More Sayso controls")
             }
 
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 6) {
-                    if isLive {
-                        Circle()
-                            .fill(SaysoPalette.crimson)
-                            .frame(width: 7, height: 7)
-                        Text(model.settings.mode == .dictation ? "Listening..." : "Listening for command...")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(SaysoPalette.crimson)
-                    } else if isProcessing {
-                        ProgressView()
-                            .controlSize(.mini)
-                        Text("Finishing...")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(SaysoPalette.amber)
-                    } else if let notice = model.notice {
-                        Image(systemName: "info.circle.fill")
-                            .font(.system(size: 11))
-                            .foregroundStyle(SaysoPalette.amber)
-                        Text(notice)
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(SaysoPalette.amber)
-                            .lineLimit(1)
-                    } else {
-                        Image(systemName: model.settings.mode == .dictation ? "waveform" : "cursorarrow.click")
-                            .font(.system(size: 11))
-                            .foregroundStyle(SaysoPalette.muted)
-                        Text(model.settings.mode == .control ? model.controlStatus : "Ready to dictate")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(SaysoPalette.muted)
-                    }
-                    Spacer()
-                }
-
-                Button(action: collapse) {
-                    ZStack(alignment: .topLeading) {
-                        RoundedRectangle(cornerRadius: 10)
-                            .fill(Color.white.opacity(0.06))
-                            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.white.opacity(0.1), lineWidth: 1))
-
-                        if !activeText.isEmpty {
-                            Text(activeText)
-                                .font(.system(size: 13, weight: isLive ? .regular : .medium))
-                                .italic(isLive)
-                                .foregroundStyle(isLive ? .white : Color(white: 0.95))
-                                .lineLimit(2)
-                                .truncationMode(.head)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 7)
-                        } else if isLive {
-                            Text("Speak now...")
-                                .font(.system(size: 13).italic())
-                                .foregroundStyle(SaysoPalette.muted)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 7)
+            if !statusModel.isControlReview {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        if isLive {
+                            Circle()
+                                .fill(SaysoPalette.crimson)
+                                .frame(width: 7, height: 7)
+                            Text(model.settings.mode == .dictation ? "Listening..." : "Listening for command...")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(SaysoPalette.crimson)
+                        } else if isProcessing {
+                            ProgressView()
+                                .controlSize(.mini)
+                            Text("Finishing...")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(SaysoPalette.amber)
+                        } else if let notice = model.notice {
+                            Image(systemName: "info.circle.fill")
+                                .font(.system(size: 11))
+                                .foregroundStyle(SaysoPalette.amber)
+                            Text(notice)
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(SaysoPalette.amber)
+                                .lineLimit(1)
                         } else {
-                            Text("Ready to dictate into the focused app")
-                                .font(.system(size: 13))
-                                .foregroundStyle(SaysoPalette.muted.opacity(0.8))
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 7)
+                            Image(systemName: model.settings.mode == .dictation ? "waveform" : "cursorarrow.click")
+                                .font(.system(size: 11))
+                                .foregroundStyle(SaysoPalette.muted)
+                            Text(model.settings.mode == .control ? model.controlStatus : "Ready to dictate")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(SaysoPalette.muted)
                         }
+                        Spacer()
                     }
-                    .frame(maxWidth: .infinity, minHeight: 44, maxHeight: 48)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(model.settings.mode == .dictation ? "Dictation transcript, collapse workspace" : "Control transcript, collapse workspace")
-                .accessibilityValue(activeText.isEmpty ? "Ready to dictate" : activeText)
-            }
 
-            // Module activity (download progress, retry, Control review) keeps its own explicit line under main's live view.
-            if !isLive, model.primaryModuleActivity != nil {
-                HStack(spacing: 4) {
-                    Button(action: { if let tap = statusModel.tapAction { model.performModuleAction(tap) } else { collapse() } }) {
-                        Text(status)
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(statusModel.criticalActions.isEmpty ? SaysoPalette.amber : SaysoPalette.crimson)
-                            .lineLimit(2)
-                            .multilineTextAlignment(.center)
-                            .frame(maxWidth: .infinity, minHeight: 24)
+                    Button(action: collapse) {
+                        ZStack(alignment: .topLeading) {
+                            RoundedRectangle(cornerRadius: 10)
+                                .fill(Color.white.opacity(0.06))
+                                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.white.opacity(0.1), lineWidth: 1))
+
+                            if !activeText.isEmpty {
+                                Text(activeText)
+                                    .font(.system(size: 13, weight: isLive ? .regular : .medium))
+                                    .italic(isLive)
+                                    .foregroundStyle(isLive ? .white : Color(white: 0.95))
+                                    .lineLimit(2)
+                                    .truncationMode(.head)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 7)
+                            } else if isLive {
+                                Text("Speak now...")
+                                    .font(.system(size: 13).italic())
+                                    .foregroundStyle(SaysoPalette.muted)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 7)
+                            } else {
+                                Text("Ready to dictate into the focused app")
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(SaysoPalette.muted.opacity(0.8))
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 7)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 44, maxHeight: 48)
                     }
                     .buttonStyle(.plain)
-                    .accessibilityValue(status)
-                    .help(statusModel.tapAction.map { "\(status). Click to \($0.title)." } ?? "\(status). Click to collapse.")
-                    // Media lines carry transport controls, only while the text is that line; they share the status row
-                    // so the fixed panel height holds.
-                    if let shown = statusModel.activity, shown.kind == .media {
-                        MediaTransportButtons(actions: shown.actions) { model.performModuleAction($0) }
-                    }
+                    .accessibilityLabel(model.settings.mode == .dictation ? "Dictation transcript, collapse workspace" : "Control transcript, collapse workspace")
+                    .accessibilityValue(activeText.isEmpty ? "Ready to dictate" : activeText)
                 }
             }
 
-            if !statusModel.criticalActions.isEmpty {
-                HStack(spacing: 8) {
-                    ForEach(statusModel.criticalActions, id: \.id) { action in
-                        Button(action.title) { model.performModuleAction(action.id) }
-                            .buttonStyle(.borderedProminent)
-                            .tint(action.id == "approve" || action.id.hasPrefix("approve-") || action.id.hasPrefix("choice-") ? SaysoPalette.cobalt : SaysoPalette.crimson)
-                            .accessibilityLabel("\(action.title): \(status)")
-                    }
-                }
-            }
+            NotchModuleActivityRows(
+                status: statusModel,
+                showsActivity: statusModel.isControlReview || (!isLive && model.primaryModuleActivity != nil),
+                collapse: collapse,
+                perform: { model.performModuleAction($0) },
+                tap: { model.performModuleAction($0) }
+            )
 
-            if model.settings.mode == .control, !isLive, model.transcriber.canStart {
+            if model.settings.mode == .control, !statusModel.isControlReview, !isLive, model.transcriber.canStart {
                 Button(model.controlTryNowTitle) {
                     model.startControlTryNow()
                 }
@@ -624,6 +604,75 @@ private struct VoiceWorkspaceContent: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel("\(model.activeShortcutAccessibilityHint) for \(model.settings.mode == .dictation ? "Dictation" : "Control"), collapse workspace")
+        }
+    }
+}
+
+private extension NotchStatus {
+    var isControlReview: Bool {
+        activity?.moduleID == "control" && activity?.stackID == "confirmation"
+    }
+}
+
+struct NotchModuleActivityRows: View {
+    @State private var showsFullReview = false
+    let status: NotchStatus
+    let showsActivity: Bool
+    let collapse: () -> Void
+    let perform: (String) -> Void
+    let tap: (NotchTapAction) -> Void
+
+    var body: some View {
+        if showsActivity {
+            HStack(spacing: 4) {
+                Button {
+                    if status.isControlReview {
+                        showsFullReview = true
+                    } else if let action = status.tapAction {
+                        tap(action)
+                    } else {
+                        collapse()
+                    }
+                } label: {
+                    Text(status.text)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(status.criticalActions.isEmpty ? SaysoPalette.amber : SaysoPalette.crimson)
+                        .lineLimit(status.isControlReview ? 4 : 2)
+                        .fixedSize(horizontal: false, vertical: status.isControlReview)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: .infinity, minHeight: 24)
+                }
+                .buttonStyle(.plain)
+                .accessibilityValue(status.text)
+                .accessibilityHint(status.isControlReview ? "Show the complete review" : "")
+                .help(status.isControlReview ? status.text : status.tapAction.map {
+                    "\(status.text). Click to \($0.title)."
+                } ?? "\(status.text). Click to collapse.")
+                .popover(isPresented: $showsFullReview, arrowEdge: .bottom) {
+                    ScrollView {
+                        Text(status.text)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(12)
+                    }
+                    .frame(width: 320, height: 144)
+                }
+                .onChange(of: status.criticalActions.first?.id) { _, _ in showsFullReview = false }
+                if let shown = status.activity, shown.kind == .media {
+                    MediaTransportButtons(actions: shown.actions, perform: perform)
+                }
+            }
+        }
+
+        if !status.criticalActions.isEmpty {
+            HStack(spacing: 8) {
+                ForEach(status.criticalActions, id: \.id) { action in
+                    Button(action.title) { perform(action.id) }
+                        .buttonStyle(.borderedProminent)
+                        .tint(action.id == "approve" || action.id.hasPrefix("approve-") || action.id.hasPrefix("choice-") ? SaysoPalette.cobalt : SaysoPalette.crimson)
+                        .accessibilityLabel("\(action.title): \(status.text)")
+                }
+            }
         }
     }
 }

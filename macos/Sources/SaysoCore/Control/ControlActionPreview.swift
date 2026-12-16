@@ -6,8 +6,8 @@ enum ControlActionPreview {
         for action: DesktopAction, snapshot: DesktopSnapshot,
         applications: [InstalledDesktopApplication]
     ) -> String {
-        func control(_ id: String) -> String {
-            label(snapshot.elements.first { $0.id == id }?.title) ?? "the visible control"
+        func control(_ id: String, fallback: String = "the visible control") -> String {
+            label(snapshot.elements.first { $0.id == id }?.title) ?? fallback
         }
 
         func app(_ bundleIdentifier: String) -> String {
@@ -20,6 +20,10 @@ enum ControlActionPreview {
         case let .press(id, _), let .clickAt(id, _): return "Click \(control(id))."
         case let .focus(id, _): return "Focus \(control(id))."
         case let .select(id, _): return "Select \(control(id))."
+        case let .drag(source, destination, _):
+            let sourceLabel = control(source, fallback: "the source control")
+            let destinationLabel = control(destination, fallback: "the destination control")
+            return "Drag \(sourceLabel) to \(destinationLabel)."
         case .type, .typeInto: return "Enter the requested text."
         case .open: return "Open the requested website."
         case .openFolder: return "Open the requested folder."

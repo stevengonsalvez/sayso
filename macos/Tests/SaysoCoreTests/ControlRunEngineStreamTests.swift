@@ -6,9 +6,13 @@ import Testing
 struct ControlRunEngineStreamTests {
     @Test func backgroundRejectsDisallowedStreamStepBeforeReviewOrDispatch() async throws {
         let desktop = Desktop()
+        desktop.extraElements = [
+            .init(id: "source", role: "AXRow", title: "Sample A", supportsPointerClick: true),
+            .init(id: "destination", role: "AXRow", title: "Sample B", supportsPointerClick: true)
+        ]
         let engine = try desktop.engine(mode: .background) { request in
             #expect(request.mode == .background)
-            return Self.lines(Self.scroll, Self.done)
+            return Self.lines(#"{"command":"drag Sample A to Sample B","confidence":0.95}"#, Self.done)
         }
         let error = SaysoError.invalidAction("The Control planner proposed an unsupported action.")
         #expect(await engine.run() == .finished(.failed, message: error.localizedDescription))
@@ -234,6 +238,7 @@ struct ControlRunEngineStreamTests {
     @MainActor
     private final class Desktop {
         var elementID = "fixture-1"
+        var extraElements: [DesktopElement] = []
         var onExecute: (() -> Void)?
         var steps: [(step: ControlPlanStep, approved: Bool)] = []
         var typedPlans = 0
@@ -242,7 +247,7 @@ struct ControlRunEngineStreamTests {
             .init(
                 processIdentifier: 157, applicationName: "Stream Fixture", windowTitle: "Demo",
                 focusedRole: "AXWindow", focusedValue: "", isProtected: false,
-                elements: [.init(id: elementID, role: "AXButton", title: "Continue")]
+                elements: [.init(id: elementID, role: "AXButton", title: "Continue")] + extraElements
             )
         }
 

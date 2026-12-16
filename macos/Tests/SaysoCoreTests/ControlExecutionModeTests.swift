@@ -33,7 +33,7 @@ struct ControlExecutionModeTests {
         #expect(ControlTryNowPolicy.supportsExecutionMode(mode) == (mode != .background))
     }
 
-    @Test func backgroundOffersOnlyGroundedSelection() throws {
+    @Test func backgroundOffersOnlyScopedInput() throws {
         let snapshot = DesktopSnapshot(
             processIdentifier: 42, applicationName: "Fixture", windowTitle: "Fixture window",
             focusedRole: "", focusedValue: "", isProtected: false,
@@ -50,18 +50,25 @@ struct ControlExecutionModeTests {
         let jev = JevControlBridge.makeCycleOffer(
             goal: goal, snapshot: snapshot, recentActions: [], installedApplications: apps, mode: .background
         )
-        #expect(Set(jev.operations.keys) == ["CLICK", "DONE", "BLOCKED", "WAIT"])
-        #expect(jev.heads == ["click_target": ["select:row": "Select Fixture Row row (AXRow)"]])
+        #expect(jev.operations.keys.contains("CLICK"))
+        #expect(jev.operations.keys.contains("SCROLL_DOWN"))
+        #expect(jev.heads["click_target"]?["select:row"] != nil)
+        #expect(jev.heads["click_target"]?["press:row"] != nil)
         #expect(jev.state.available.apps.isEmpty && jev.state.available.sites.isEmpty)
-        #expect(jev.state.elements.map(\.operations) == [["CLICK"], []])
-        let unoffered = Data(#"{"answers":{"operation":{"type":"choice","choice":"CLICK","confidence":0.99},"click_target":{"type":"choice","choice":"press:row","confidence":0.99}}}"#.utf8)
-        let decision = try JSONDecoder().decode(JevDecision.self, from: unoffered)
-        #expect(throws: JevDecisionError.self) {
-            try JevControlBridge.planCycleStep(from: decision, offer: jev)
+        let command = Data(#"{"answers":{"operation":{"type":"choice","choice":"CLICK","confidence":0.99},"click_target":{"type":"choice","choice":"press:row","confidence":0.99}}}"#.utf8)
+        let decision = try JSONDecoder().decode(JevDecision.self, from: command)
+        guard case let .execute(step, _) = try JevControlBridge.planCycleStep(from: decision, offer: jev) else {
+            Issue.record("Expected the offered fixture press")
+            return
         }
+        #expect(ControlPolicy.evaluate(step, snapshot: snapshot, mode: .background).verdict == .confirm)
 
         let model = ControlModelOffer(goal: goal, snapshot: snapshot, applications: apps, mode: .background)
-        #expect(model.commands == ["select Fixture Row"])
+        #expect(model.commands.contains("select Fixture Row"))
+        #expect(model.commands.contains("scroll down"))
+        #expect(model.commands.contains("press tab"))
+        #expect(!model.commands.contains("focus Fixture Field"))
+        #expect(!model.commands.contains("open Fixture App"))
         for mode in [ControlExecutionMode.dryRun, .guide, .drive] {
             let preview = ControlModelOffer(goal: goal, snapshot: snapshot, applications: apps, mode: mode)
             #expect(preview.commands.contains("scroll down"))
@@ -128,6 +135,26 @@ struct ControlExecutionModeTests {
         }
     }
 
+    @Test(arguments: [ControlExecutionMode.dryRun, .guide])
+    func dragPreviewRedactsBothEndpointsIndependentlyAndNeverDispatches(mode: ControlExecutionMode) async throws {
+        let fixture = Fixture()
+        let cases = [
+            ("drag Fixture Row to /Users/fixture/private.txt", "Drag “Fixture Row” to the destination control."),
+            ("drag /Users/fixture/private.txt to Fixture Row", "Drag the source control to “Fixture Row”."),
+        ]
+        for (goal, instruction) in cases {
+            let run = try fixture.engine(mode, goal: goal)
+            let expected = ControlRunEngine.Outcome.finished(.completed, message: "\(mode.title): \(instruction)")
+            #expect(await run.run() == expected)
+            #expect(await run.run(approving: UUID()) == expected)
+            #expect(await run.sessionState().actionCount == 0)
+        }
+        #expect(fixture.planned == 0)
+        #expect(fixture.dispatched.isEmpty)
+        #expect(fixture.plans == cases.map(\.1))
+        #expect(fixture.hints == (mode == .guide ? cases.map(\.1) : []))
+    }
+
     @Test(arguments: [ControlExecutionMode.dryRun, .guide, .background])
     func deterministicCalculatorAndFolderCannotBypassMode(mode: ControlExecutionMode) async throws {
         let fixture = Fixture()
@@ -137,10 +164,20 @@ struct ControlExecutionModeTests {
         let folder = try fixture.engine(mode, goal: "open folder /tmp")
         let outcome = mode == .background ? ControlRunFinished.Outcome.failed : .completed
 
-        guard case let .finished(calculatorOutcome, _) = await calculator.run(),
-              case let .finished(folderOutcome, _) = await folder.run(),
-              calculatorOutcome == outcome, folderOutcome == outcome else {
-            Issue.record("Unexpected result for a deterministic step in \(mode.title)")
+        let calculatorOutcome = await calculator.run()
+        if mode == .background {
+            guard case let .review(step) = calculatorOutcome, case .press = step.action else {
+                Issue.record("Expected review before Background Calculator press")
+                return
+            }
+        } else {
+            guard case .finished(.completed, _) = calculatorOutcome else {
+                Issue.record("Expected a Calculator preview in \(mode.title)")
+                return
+            }
+        }
+        guard case let .finished(folderOutcome, _) = await folder.run(), folderOutcome == outcome else {
+            Issue.record("Unexpected deterministic folder outcome in \(mode.title)")
             return
         }
         #expect(fixture.planned == 0)
@@ -160,19 +197,14 @@ struct ControlExecutionModeTests {
         #expect(fixture.hints.isEmpty)
     }
 
-    @Test func backgroundRefusesInputAndActivationBeforeDispatch() async throws {
+    @Test func backgroundRefusesPointerAndActivationBeforeDispatch() async throws {
         let fixture = Fixture()
         let url = URL(fileURLWithPath: "/Applications/Fixture.app")
-        let webURL = try #require(URL(string: "https://example.invalid"))
         let unsupported: [DesktopAction] = [
-            .press(elementID: "row", expectedFingerprint: "fixture"),
             .clickAt(elementID: "row", expectedFingerprint: "fixture"),
+            .drag(sourceElementID: "row", destinationElementID: "other", expectedFingerprint: "fixture"),
             .focus(elementID: "row", expectedFingerprint: "fixture"),
-            .type(text: "fixture", expectedFingerprint: "fixture"),
-            .typeInto(elementID: "row", text: "fixture", expectedFingerprint: "fixture"),
-            .scroll(lines: 1, expectedFingerprint: "fixture"),
-            .key(.tab, expectedFingerprint: "fixture"),
-            .open(url: webURL),
+            .open(url: try #require(URL(string: "https://example.test"))),
             .openFolder(url: url),
             .activate(bundleIdentifier: "test.fixture"),
             .activateApplication(bundleIdentifier: "test.fixture", applicationURL: url),
@@ -188,6 +220,22 @@ struct ControlExecutionModeTests {
             }
         }
         #expect(fixture.dispatched.isEmpty)
+    }
+
+    @Test func backgroundAllowsTargetedInputOnlyWithPinnedApp() async throws {
+        let actions: [DesktopAction] = [
+            .press(elementID: "row", expectedFingerprint: "fixture"),
+            .type(text: "fixture", expectedFingerprint: "fixture"),
+            .typeInto(elementID: "row", text: "fixture", expectedFingerprint: "fixture"),
+            .scroll(lines: 1, expectedFingerprint: "fixture"),
+            .key(.tab, expectedFingerprint: "fixture")
+        ]
+        for action in actions {
+            #expect(ControlExecutionMode.background.allowsDispatch(for: action))
+            await #expect(throws: SaysoError.staleTarget) {
+                try await AXDesktopController().execute(Self.step(action), approved: true, mode: .background)
+            }
+        }
     }
 
     @Test func guideRejectsSafetyDenialBeforeOfferingHint() async throws {
@@ -236,6 +284,24 @@ struct ControlExecutionModeTests {
         }
     }
 
+    @Test func backgroundRequiresReviewBeforeOtherwiseBenignAXPress() async throws {
+        let fixture = Fixture()
+        let step = ControlPlanStep(
+            action: .press(elementID: "row", expectedFingerprint: "fixture"),
+            confidence: 0.9, reason: "Press Details", candidateTitle: "Details"
+        )
+        #expect(!ControlPolicy.requiresConfirmation(step))
+        let run = try fixture.engine(.background, step: step)
+        guard case let .review(offered) = await run.run() else {
+            Issue.record("Expected Background press review")
+            return
+        }
+        #expect(offered.action == step.action)
+        #expect(fixture.dispatched.isEmpty)
+        #expect(await run.run(approving: offered.id) == .finished(.completed, message: "Control completed"))
+        #expect(fixture.dispatched.map(\.1) == [true])
+    }
+
     private static func step(_ action: DesktopAction) -> ControlPlanStep {
         .init(action: action, confidence: 0.9, reason: "Fixture action")
     }
@@ -279,8 +345,8 @@ struct ControlExecutionModeTests {
                     let elements: [DesktopElement] = calculator ? [
                         .init(id: "clear", role: "AXButton", title: "Clear"),
                     ] : [
-                        .init(id: "row", role: "AXButton", title: "Fixture Row"),
-                        .init(id: "path", role: "AXButton", title: "/Users/fixture/private.txt"),
+                        .init(id: "row", role: "AXButton", title: "Fixture Row", supportsPointerClick: true),
+                        .init(id: "path", role: "AXButton", title: "/Users/fixture/private.txt", supportsPointerClick: true),
                     ]
                     let snapshot = DesktopSnapshot(
                         processIdentifier: 42, applicationName: "Fixture",

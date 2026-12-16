@@ -272,6 +272,11 @@ public final class ControlRunEngine {
                         finishes = false
                         isInstant = true
                         planned(step.reason)
+                    } else if cycle.goal.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("drag "),
+                              let drag = try? ControlPlanner.plan(command: cycle.goal, snapshot: snapshot) {
+                        step = drag
+                        finishes = true
+                        planned(step.reason)
                     } else {
                         let result = try await planFresh(.init(
                             goal: cycle.goal, snapshot: snapshot, recentActions: cycle.recentActions,
@@ -304,7 +309,7 @@ public final class ControlRunEngine {
                         planned(step.reason)
                         try checkCancellation()
                         guard generation == takeoverGeneration else { continue nextStep }
-                        let assessment = ControlPolicy.evaluate(step, snapshot: snapshot, bundleIdentifier: bundleIdentifier)
+                        let assessment = ControlPolicy.evaluate(step, snapshot: snapshot, bundleIdentifier: bundleIdentifier, mode: mode)
                         if assessment.verdict == .deny, assessment.rule != .lowConfidence,
                            let error = assessment.refusal(approved: false) {
                             await audit?.append(.init(step: step, decision: assessment))
@@ -345,7 +350,7 @@ public final class ControlRunEngine {
                 try checkCancellation()
                 guard generation == takeoverGeneration else { continue nextStep }
                 try checkCancellation()
-                let assessment = ControlPolicy.evaluate(step, snapshot: current, bundleIdentifier: bundleIdentifier)
+                let assessment = ControlPolicy.evaluate(step, snapshot: current, bundleIdentifier: bundleIdentifier, mode: mode)
                 if assessment.verdict == .deny, let error = assessment.refusal(approved: isApproved) {
                     await audit?.append(.init(step: step, decision: assessment))
                     try checkCancellation()
@@ -386,8 +391,17 @@ public final class ControlRunEngine {
                     guard generation == takeoverGeneration else { continue nextStep }
                     let fingerprint = plannedFingerprint ?? (ControlPolicy.requiresActiveTarget(for: step.action)
                         ? current.fingerprint : nil)
+                    let reason: String
+                    switch step.action {
+                    case .drag:
+                        reason = "Moves the pointer. " + step.reason
+                    case .clickAt:
+                        reason = "May move the pointer. " + step.reason
+                    default:
+                        reason = step.reason
+                    }
                     let offered = ControlPlanStep(
-                        action: step.action, confidence: step.confidence, reason: step.reason,
+                        action: step.action, confidence: step.confidence, reason: reason,
                         planningSource: step.planningSource, candidateTitle: step.candidateTitle,
                         requiresConfirmation: step.requiresConfirmation
                     )
@@ -432,6 +446,14 @@ public final class ControlRunEngine {
                 try checkCancellation()
                 guard updated.canRunAction else { return stopped(entry.result, state: updated) }
                 if generation == takeoverGeneration { onStatus(entry.result) }
+                if entry.executionMethod.deliveryIsUncertain {
+                    await session.fail()
+                    return finish(.failed, "Action delivery unconfirmed.")
+                }
+                if case .drag = step.action, entry.effect == .unknown || entry.effect == .notObserved {
+                    await session.fail()
+                    return finish(.failed, "Drag sent. Effect unconfirmed.")
+                }
                 if isInstant, entry.effect == .unknown || entry.effect == .notObserved {
                     if case .activateApplication = step.action {
                         await session.fail()
