@@ -3137,7 +3137,9 @@ final class SaysoAppModel: ObservableObject {
                    !Self.permitsControlPlannerAXUpload(planner, settings: self.settings) {
                     throw SaysoError.unavailable("Control planner AX sharing turned off.")
                 }
-                let entry = try await self.controller.execute(step, approved: approved, targetApplication: desktop.target)
+                let entry = try await self.controller.execute(
+                    step, approved: approved, targetApplication: desktop.target, audit: self.controlAudit
+                )
                 await self.controlAudit.append(entry)
                 self.controlEntries = await self.controlAudit.entries()
                 if !Task.isCancelled {
@@ -3146,7 +3148,8 @@ final class SaysoAppModel: ObservableObject {
                 return entry
             },
             onStatus: { [weak self] status in self?.controlStatus = status },
-            onPlanned: { [weak self] reason in self?.controlCoordinator.plan(reason: reason) }
+            onPlanned: { [weak self] reason in self?.controlCoordinator.plan(reason: reason) },
+            audit: controlAudit
         )
     }
 

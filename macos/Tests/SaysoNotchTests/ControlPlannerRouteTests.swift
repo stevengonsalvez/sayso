@@ -133,11 +133,7 @@ struct ControlPlannerRouteTests {
                 execute: { step, _ in
                     self.executed.append(step)
                     self.onExecute?()
-                    return .init(
-                        action: step.action, beforeFingerprint: self.snapshot.fingerprint,
-                        afterFingerprint: self.snapshot.fingerprint, effect: .observed,
-                        planningSource: step.planningSource, result: "Fixture action"
-                    )
+                    return .init(step: step, effect: .observed, result: "Fixture action")
                 }
             )
         }

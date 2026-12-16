@@ -247,13 +247,10 @@ struct ControlRunEngineStreamTests {
                 streamPlan: streamPlan,
                 capture: { (self.snapshot, nil) },
                 execute: { step, approved in
-                    let before = self.snapshot.fingerprint
                     self.steps.append((step, approved))
                     self.onExecute?()
                     return ControlAuditEntry(
-                        action: step.action, beforeFingerprint: before,
-                        afterFingerprint: self.snapshot.fingerprint, effect: .observed,
-                        planningSource: step.planningSource, result: "Fixture action"
+                        step: step, effect: .observed, result: "Fixture action"
                     )
                 }
             )

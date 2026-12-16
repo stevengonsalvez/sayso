@@ -152,11 +152,7 @@ struct ControlStreamTargetTests {
                 execute: { step, _ in
                     self.actions.append(step.action)
                     self.onExecute?(step)
-                    return .init(
-                        action: step.action, beforeFingerprint: self.snapshot.fingerprint,
-                        afterFingerprint: self.snapshot.fingerprint, effect: .observed,
-                        planningSource: step.planningSource, result: "Fixture action"
-                    )
+                    return .init(step: step, effect: .observed, result: "Fixture action")
                 }
             )
         }
