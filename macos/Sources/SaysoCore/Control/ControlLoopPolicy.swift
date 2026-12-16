@@ -38,8 +38,8 @@ public enum ControlLoopPolicy {
     private static let sentencePunctuation: Set<Character> = [".", ",", ";", "!", "?"]
 
     /// 'open folder <path>' with an absolute or ~/ path, normalised for `ControlPlanner`: surrounding quotes and at
-    /// most one trailing sentence-punctuation character are not part of a spoken path, and a '.' or '..' path
-    /// component is never touched. Planning it locally keeps the path off the network. A spoken folder name
+    /// most one trailing sentence-punctuation character are not part of a spoken path. Dot-only path
+    /// components are left intact. Planning it locally keeps the path off the network. A spoken folder name
     /// ('open folder downloads') returns nil and still goes to the model.
     public static func explicitFolderCommand(_ goal: String) -> String? {
         let command = goal.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -50,7 +50,9 @@ public enum ControlLoopPolicy {
             return text
         }
         var path = trimmed(String(command.dropFirst(folderPrefix.count)))
-        if let last = path.last, sentencePunctuation.contains(last), !path.hasSuffix("/."), !path.hasSuffix("/..") {
+        let lastComponent = path.split(separator: "/").last
+        if let last = path.last, sentencePunctuation.contains(last),
+           lastComponent?.allSatisfy({ $0 == "." }) != true {
             path.removeLast()
             path = trimmed(path)
         }

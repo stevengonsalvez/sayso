@@ -8,6 +8,7 @@ public enum ControlVisionError: LocalizedError, Equatable {
     case reviewRequired
     case accessibilityTargetAvailable
     case accessibilityTargetUnresolved
+    case unverifiedPoint
 
     public var errorDescription: String? {
         switch self {
@@ -17,6 +18,7 @@ public enum ControlVisionError: LocalizedError, Equatable {
         case .reviewRequired: "Review the exact visual click before approving it."
         case .accessibilityTargetAvailable: "Control can reach this target through Accessibility. Use the regular click command."
         case .accessibilityTargetUnresolved: "Accessibility found an ambiguous or unsupported target."
+        case .unverifiedPoint: "The proposed point did not match a safe, noninteractive Accessibility label."
         }
     }
 }
@@ -25,6 +27,7 @@ public struct ControlVisionClickReview {
     public let id: UUID
     public let image: CGImage
     public let normalizedPoint: CGPoint
+    public let targetLabel: String
 }
 
 /// One frame-relative pixel, never a screen coordinate supplied by a planner.

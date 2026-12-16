@@ -69,3 +69,12 @@ public struct ControlClarificationChosen: SaysoEvent, Equatable {
     public let choice: String
     public init(choice: String) { self.choice = choice }
 }
+
+/// The user took over the desktop. Control waits for an explicit resume.
+public struct ControlRunPaused: SaysoEvent, Equatable {
+    public init() {}
+}
+
+public struct ControlResumeRequested: SaysoEvent, Equatable {
+    public init() {}
+}

@@ -86,6 +86,7 @@ public final class ControlPerception {
     private let isPrivate: @MainActor (String) -> Bool
     private let visualTargetIsFrontmost: @MainActor (ControlWindowBinding) -> Bool
     private let requireVisualAXMiss: @MainActor (String, ControlWindowBinding) throws -> Void
+    private let verifyVisualHit: @MainActor (Window, CGPoint, String) async throws -> String
     private var consent: ControlWindowBinding?
     private var revision = UUID()
     private var capturing = false
@@ -93,7 +94,8 @@ public final class ControlPerception {
     private var preview: Preview?
     private var exportConsent: (frame: UUID, destination: String)?
     private var visualExport: VisualExport?
-    private var clickReview: (id: UUID, point: ControlVisionPoint)?
+    private var preparingVisualReview = false
+    private var clickReview: (id: UUID, point: ControlVisionPoint, targetLabel: String)?
 
     public convenience init(isPrivate: @escaping @MainActor (String) -> Bool) {
         self.init(
@@ -101,7 +103,8 @@ public final class ControlPerception {
             screenshot: ControlWindowCapture.screenshot,
             isPrivate: isPrivate,
             visualTargetIsFrontmost: ControlWindowCapture.isVisualTargetFrontmost,
-            requireVisualAXMiss: { try AXDesktopController().requireUnresolvedVisualTarget($0, binding: $1) }
+            requireVisualAXMiss: { try AXDesktopController().requireUnresolvedVisualTarget($0, binding: $1) },
+            verifyVisualHit: ControlWindowCapture.verifyVisualHit
         )
     }
 
@@ -113,6 +116,7 @@ public final class ControlPerception {
         isPrivate: @escaping @MainActor (String) -> Bool,
         visualTargetIsFrontmost: @escaping @MainActor (ControlWindowBinding) -> Bool = { _ in true },
         requireVisualAXMiss: @escaping @MainActor (String, ControlWindowBinding) throws -> Void = { _, _ in },
+        verifyVisualHit: @escaping @MainActor (Window, CGPoint, String) async throws -> String = { _, _, label in label },
         now: @escaping @MainActor () -> ContinuousClock.Instant = { .now }
     ) {
         self.inspect = inspect
@@ -120,6 +124,7 @@ public final class ControlPerception {
         self.isPrivate = isPrivate
         self.visualTargetIsFrontmost = visualTargetIsFrontmost
         self.requireVisualAXMiss = requireVisualAXMiss
+        self.verifyVisualHit = verifyVisualHit
         self.now = now
     }
 
@@ -253,22 +258,29 @@ public final class ControlPerception {
 
     /// Revalidates the exact pixels before displaying a single proposed point for human review.
     public func reviewVisualClick(exportID: UUID, reply: String) async throws -> ControlVisionClickReview? {
-        guard let export = visualExport, export.id == exportID, clickReview == nil else {
+        guard !preparingVisualReview, let export = visualExport, export.id == exportID, clickReview == nil else {
             throw ControlVisionError.staleReview
         }
+        preparingVisualReview = true
+        defer { preparingVisualReview = false }
         do {
             guard let point = try ControlVisionPoint.parse(reply, width: export.frame.pixelWidth,
                                                            height: export.frame.pixelHeight) else {
                 visualExport = nil
                 return nil
             }
+            guard let quartzPoint = export.frame.quartzPoint(for: point.pixelCentre) else {
+                throw ControlVisionError.invalidProposal
+            }
             let image = try await recheckVisualFrame(export)
+            let label = try await verifyVisualHit(export.window, quartzPoint, export.targetLabel)
+            try checkVisualExport(export)
             let id = UUID()
             visualExport?.deadline = now() + .seconds(20)
-            clickReview = (id, point)
+            clickReview = (id, point, label)
             return .init(id: id, image: image, normalizedPoint: CGPoint(
                 x: point.pixelCentre.x / CGFloat(image.width), y: point.pixelCentre.y / CGFloat(image.height)
-            ))
+            ), targetLabel: label)
         } catch {
             if visualExport?.id == exportID { visualExport = nil }
             throw error
@@ -283,7 +295,7 @@ public final class ControlPerception {
 
     func dispatchReviewedVisualClick(
         reviewID: UUID,
-        perform: (Window, CGPoint, @MainActor () throws -> Void) async throws -> Void
+        perform: @MainActor (Window, CGPoint, String, @MainActor () throws -> Void) throws -> Void
     ) async throws {
         guard let review = clickReview, review.id == reviewID, let export = visualExport else {
             throw ControlVisionError.reviewRequired
@@ -296,7 +308,10 @@ public final class ControlPerception {
         guard let point = export.frame.quartzPoint(for: review.point.pixelCentre) else {
             throw ControlVisionError.invalidProposal
         }
-        try await perform(export.window, point) {
+        let label = try await verifyVisualHit(export.window, point, review.targetLabel)
+        guard label == review.targetLabel else { throw ControlVisionError.unverifiedPoint }
+        try checkVisualExport(export)
+        try perform(export.window, point, label) {
             try self.checkVisualExport(export)
         }
     }

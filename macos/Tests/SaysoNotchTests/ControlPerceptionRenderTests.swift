@@ -6,7 +6,8 @@ import Testing
 @MainActor
 @Suite struct ControlPerceptionRenderTests {
     @Test func renderSanitizedWindowPreviewBeforeAndAfter() throws {
-        let directory = ProcessInfo.processInfo.environment["SAYSO_PERCEPTION_PNG_DIR"]
+        let environment = ProcessInfo.processInfo.environment
+        let directory = environment["SAYSO_CONTROL_RENDER_DIR"] ?? environment["SAYSO_PERCEPTION_PNG_DIR"]
         let example = ImageRenderer(content:
             VStack(alignment: .leading, spacing: 10) {
                 Label("Fixture Checklist", systemImage: "checklist").font(.title2.bold())

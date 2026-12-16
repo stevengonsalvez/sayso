@@ -193,6 +193,8 @@ import Testing
         let frame = try #require(try await perception.capture(binding: fixture.binding))
         var sends = 0
         var clicks: [CGPoint] = []
+        var eventTypes: [CGEventType] = []
+        var routes: [ControlActionEvents.Destination] = []
         try await perception.authorizeExport(of: frame, to: "fixture:model A")
         await #expect(throws: ControlPerceptionError.consentRequired) {
             _ = try await perception.startVisualExport(of: frame, to: "fixture:model B", targetLabel: "Fixture control", validateAccess: {}) { _, validate in
@@ -207,19 +209,28 @@ import Testing
         }
         let review = try #require(try await perception.reviewVisualClick(exportID: export, reply: "click 40 20"))
         await #expect(throws: ControlVisionError.reviewRequired) {
-            try await perception.dispatchReviewedVisualClick(reviewID: UUID()) { _, point, _ in clicks.append(point) }
+            try await perception.dispatchReviewedVisualClick(reviewID: UUID()) { _, point, _, _ in clicks.append(point) }
         }
         #expect(clicks.isEmpty)
-        try await perception.dispatchReviewedVisualClick(reviewID: review.id) { window, point, verify in
-            try verify()
+        try await perception.dispatchReviewedVisualClick(reviewID: review.id) { window, point, targetLabel, verify in
+            #expect(targetLabel == "Fixture control")
             #expect(window.binding == fixture.binding)
-            clicks.append(point)
+            try ControlActionEvents.reviewedClick(
+                at: point, mode: .drive, approved: true, beforeDown: verify, verifyPosting: {},
+                post: { event, destination in
+                    clicks.append(event.location)
+                    eventTypes.append(event.type)
+                    routes.append(destination)
+                }
+            )
         }
         await #expect(throws: ControlVisionError.reviewRequired) {
-            try await perception.dispatchReviewedVisualClick(reviewID: review.id) { _, point, _ in clicks.append(point) }
+            try await perception.dispatchReviewedVisualClick(reviewID: review.id) { _, point, _, _ in clicks.append(point) }
         }
         #expect(sends == 1)
-        #expect(clicks == [CGPoint(x: -597.5, y: 222.5)])
+        #expect(clicks == Array(repeating: CGPoint(x: -597.5, y: 222.5), count: 2))
+        #expect(eventTypes == [.leftMouseDown, .leftMouseUp])
+        #expect(routes == [.hid, .hid])
         #expect(fixture.captures == 3)
     }
 
@@ -241,7 +252,7 @@ import Testing
             fixture.accessibleTarget = change == "ax available"
             var dispatched = false
             do {
-                try await perception.dispatchReviewedVisualClick(reviewID: review.id) { _, _, verify in try verify(); dispatched = true }
+                try await perception.dispatchReviewedVisualClick(reviewID: review.id) { _, _, _, verify in try verify(); dispatched = true }
                 Issue.record("Visual click ran after \(change) changed")
             } catch let error as ControlPerceptionError {
                 #expect(change == "private" && error == .privateApplication)
@@ -255,6 +266,75 @@ import Testing
                 #expect(error == expected)
             }
             #expect(!dispatched)
+        }
+    }
+
+    @Test func disabledTapAtVisualDispatchConsumesReviewWithoutPosting() async throws {
+        let fixture = Fixture()
+        let perception = fixture.perception()
+        var inputTapEnabled = true
+        let stoppedMonitor = SaysoError.unavailable("Control cancelled because input monitoring stopped.")
+        try perception.grantPreview(for: fixture.binding)
+        let frame = try #require(try await perception.capture(binding: fixture.binding))
+        try await perception.authorizeExport(of: frame, to: "fixture:model")
+        let export = try await perception.startVisualExport(
+            of: frame, to: "fixture:model", targetLabel: "Fixture control", validateAccess: {
+                guard inputTapEnabled else { throw stoppedMonitor }
+            }
+        ) { _, validate in try validate() }
+        let review = try #require(try await perception.reviewVisualClick(exportID: export, reply: "click 12 13"))
+
+        var dispatched = false
+        await #expect(throws: stoppedMonitor) {
+            try await perception.dispatchReviewedVisualClick(reviewID: review.id) { _, point, _, verify in
+                inputTapEnabled = false
+                try ControlActionEvents.reviewedClick(
+                    at: point, mode: .drive, approved: true, beforeDown: verify, verifyPosting: {},
+                    post: { _, _ in dispatched = true }
+                )
+            }
+        }
+        #expect(!dispatched)
+        inputTapEnabled = true
+        await #expect(throws: ControlVisionError.reviewRequired) {
+            try await perception.dispatchReviewedVisualClick(reviewID: review.id) { _, _, _, _ in
+                dispatched = true
+            }
+        }
+        #expect(!dispatched)
+    }
+
+    @Test func visualReviewBindsToAXHitAndRejectsNewNativeAction() async throws {
+        let fixture = Fixture()
+        let perception = fixture.perception()
+        try perception.grantPreview(for: fixture.binding)
+        let frame = try #require(try await perception.capture(binding: fixture.binding))
+        try await perception.authorizeExport(of: frame, to: "fixture:model")
+        let export = try await perception.startVisualExport(
+            of: frame, to: "fixture:model", targetLabel: "Fixture control", validateAccess: {}
+        ) { _, validate in try validate() }
+        let review = try #require(try await perception.reviewVisualClick(exportID: export, reply: "click 12 13"))
+        #expect(review.targetLabel == "Fixture control")
+        fixture.rejectVisualHit = .accessibilityTargetAvailable
+        await #expect(throws: ControlVisionError.accessibilityTargetAvailable) {
+            try await perception.dispatchReviewedVisualClick(reviewID: review.id) { _, _, _, _ in
+                Issue.record("Native actionable control reached coordinate dispatch")
+            }
+        }
+    }
+
+    @Test func unmatchedAXHitNeverReceivesVisualReview() async throws {
+        let fixture = Fixture()
+        let perception = fixture.perception()
+        try perception.grantPreview(for: fixture.binding)
+        let frame = try #require(try await perception.capture(binding: fixture.binding))
+        try await perception.authorizeExport(of: frame, to: "fixture:model")
+        let export = try await perception.startVisualExport(
+            of: frame, to: "fixture:model", targetLabel: "Fixture control", validateAccess: {}
+        ) { _, validate in try validate() }
+        fixture.rejectVisualHit = .unverifiedPoint
+        await #expect(throws: ControlVisionError.unverifiedPoint) {
+            _ = try await perception.reviewVisualClick(exportID: export, reply: "click 12 13")
         }
     }
 
@@ -274,12 +354,16 @@ import Testing
         }
         let button = DesktopElement(id: "button", role: "AXButton", title: "Fixture action")
         let other = DesktopElement(id: "other", role: "AXButton", title: "Fixture action")
-        let unsupported = DesktopElement(id: "label", role: "AXStaticText", title: "Fixture action", supportsPress: false)
+        let staticLabel = DesktopElement(id: "label", role: "AXStaticText", title: "Fixture action", supportsPress: false)
+        let unsupported = DesktopElement(id: "group", role: "AXGroup", title: "Fixture action", supportsPress: false)
         #expect(throws: ControlPlanner.ExactClickError.noMatch) {
             try ControlPlanner.exactClickAction(named: "Missing", in: snapshot([button]))
         }
         #expect(throws: ControlPlanner.ExactClickError.ambiguousPress) {
             try ControlPlanner.exactClickAction(named: "Fixture action", in: snapshot([button, other]))
+        }
+        #expect(throws: ControlPlanner.ExactClickError.staticLabelOnly) {
+            try ControlPlanner.exactClickAction(named: "Fixture action", in: snapshot([staticLabel]))
         }
         #expect(throws: ControlPlanner.ExactClickError.unsupported) {
             try ControlPlanner.exactClickAction(named: "Fixture action", in: snapshot([unsupported]))
@@ -317,6 +401,7 @@ import Testing
         var protectedContent = false
         var isFrontmost = true
         var accessibleTarget = false
+        var rejectVisualHit: ControlVisionError?
         var permitsDriveAction = true
         var verificationLimit = false
         var white: CGFloat = 0
@@ -354,6 +439,10 @@ import Testing
                 visualTargetIsFrontmost: { _ in self.isFrontmost },
                 requireVisualAXMiss: { _, _ in
                     if self.accessibleTarget { throw ControlVisionError.accessibilityTargetAvailable }
+                },
+                verifyVisualHit: { _, _, label in
+                    if let rejection = self.rejectVisualHit { throw rejection }
+                    return label
                 },
                 now: { self.instant }
             )
