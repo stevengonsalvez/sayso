@@ -35,7 +35,8 @@ import Testing
 
     private func review(goal: String) throws -> ControlLiveVoiceOptions {
         var preview = ControlLiveVoicePreview()
-        let session = try #require(preview.begin(enabled: true, microphoneConsent: true))
+        let started = preview.begin(enabled: true, microphoneConsent: true)
+        let session = try #require(started)
         preview.started(session)
         preview.offer(.init(id: "fixture-review", goal: goal), session: session)
         #expect(preview.phase == .review)
