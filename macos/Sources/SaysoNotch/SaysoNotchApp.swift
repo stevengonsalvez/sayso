@@ -3337,7 +3337,7 @@ final class SaysoAppModel: ObservableObject {
                 MainActor.assumeIsolated { self?.resumeControl() }
             },
             moduleEvents.subscribe(ControlClarificationChosen.self) { [weak self] chosen in
-                MainActor.assumeIsolated { self?.runControl(chosen.choice) }
+                MainActor.assumeIsolated { _ = self?.runControl(chosen.choice) }
             },
         ]
     }
