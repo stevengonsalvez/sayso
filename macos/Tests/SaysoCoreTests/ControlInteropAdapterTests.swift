@@ -105,4 +105,29 @@ struct ControlInteropAdapterTests {
         #expect(captures == 0)
     }
 
+    @Test func expiredPendingApprovalRecoversAndRejectsLateResponse() throws {
+        var now = Date(timeIntervalSince1970: 100)
+        var callbacks: [@MainActor (Bool) -> Void] = []
+        var captures = 0
+        let adapter = ControlInteropAdapter(isAllowed: { true }, authorizationContext: { "Fixture" },
+            requestAuthorization: { _, respond in callbacks.append(respond) },
+            capture: { captures += 1; return snapshot() }, act: { _, _, _ in }, runTask: { _ in }, now: { now })
+        let request = Data(#"{"v":1,"op":"observe"}"#.utf8)
+        let first = try json(adapter.handle(request))
+        let old = try #require(first["approval"] as? String)
+        now.addTimeInterval(61)
+        let expired = try JSONSerialization.data(withJSONObject: ["v": 1, "op": "observe", "approval": old])
+        #expect(try json(adapter.handle(expired))["error"] as? String == "approval_expired")
+        let fresh = try json(adapter.handle(request))
+        let token = try #require(fresh["approval"] as? String)
+        #expect(token != old)
+        callbacks[0](true)
+        let retry = try JSONSerialization.data(withJSONObject: ["v": 1, "op": "observe", "approval": token])
+        #expect(try json(adapter.handle(retry))["status"] as? String == "approval_pending")
+        #expect(try json(adapter.handle(expired))["error"] as? String == "invalid_approval")
+        callbacks[1](true)
+        #expect(try json(adapter.handle(retry))["snapshot"] != nil)
+        #expect(captures == 1)
+    }
+
 }

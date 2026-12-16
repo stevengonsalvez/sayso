@@ -33,6 +33,7 @@ public final class ControlRunEngine {
     private let installedApplications: [InstalledDesktopApplication]
     private let isTryNow: Bool
     private let mode: ControlExecutionMode
+    private let requiresLocalReview: Bool
     private var previewsOnly: Bool { mode == .dryRun || mode == .guide }
     private let calculatorTask: CalculatorControlTask?
     private let session: ControlSession
@@ -82,6 +83,7 @@ public final class ControlRunEngine {
         installedApplications: [InstalledDesktopApplication] = [],
         isTryNow: Bool = false,
         mode: ControlExecutionMode = .dryRun,
+        requiresLocalReview: Bool = false,
         limits: ControlSessionLimits = .init(),
         plan: @escaping Planner,
         streamPlan: StreamPlanner? = nil,
@@ -97,6 +99,7 @@ public final class ControlRunEngine {
         self.installedApplications = installedApplications
         self.isTryNow = isTryNow
         self.mode = mode
+        self.requiresLocalReview = requiresLocalReview
         calculatorTask = try Self.validatedCalculatorTask(for: cycle, limits: limits)
         session = ControlSession(limits: limits)
         self.plan = plan
@@ -191,7 +194,7 @@ public final class ControlRunEngine {
                 try checkCancellation()
                 if pausedForTakeover { return .paused }
                 let generation = takeoverGeneration
-                let step: ControlPlanStep
+                var step: ControlPlanStep
                 let finishes: Bool
                 let isApproved: Bool
                 var calculatorFingerprint: String?
@@ -350,6 +353,11 @@ public final class ControlRunEngine {
                 try checkCancellation()
                 guard generation == takeoverGeneration else { continue nextStep }
                 try checkCancellation()
+                if requiresLocalReview && !step.requiresConfirmation {
+                    step = ControlPlanStep(id: step.id, action: step.action, confidence: step.confidence,
+                        reason: step.reason, planningSource: step.planningSource,
+                        candidateTitle: step.candidateTitle, requiresConfirmation: true)
+                }
                 let assessment = ControlPolicy.evaluate(step, snapshot: current, bundleIdentifier: bundleIdentifier, mode: mode)
                 if assessment.verdict == .deny, let error = assessment.refusal(approved: isApproved) {
                     await audit?.append(.init(step: step, decision: assessment))

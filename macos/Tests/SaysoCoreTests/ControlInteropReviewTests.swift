@@ -11,11 +11,12 @@ struct ControlInteropReviewTests {
         var run: ControlRunEngine?
         var executions = 0
         let adapter = ControlInteropAdapter(isAllowed: { true }, authorizationContext: { "Fixture" }, requestAuthorization: { _, respond in respond(true) }, capture: { snapshot }, act: { element, _, captured in
-            let step = ControlPlanStep(action: .press(elementID: element.id, expectedFingerprint: captured.fingerprint), confidence: 1, reason: "Press Button", candidateTitle: element.title, requiresConfirmation: true)
-            run = try ControlRunEngine(cycle: .init(goal: "Local selected control"), plan: { _ in (.execute(step, finishes: true), []) }, capture: { (snapshot, nil) }, execute: { step, approved in
+            let step = ControlPlanStep(action: .press(elementID: element.id, expectedFingerprint: captured.fingerprint), confidence: 1, reason: "Press Button", candidateTitle: element.title, requiresConfirmation: false)
+            run = try ControlRunEngine(cycle: .init(goal: "Local selected control"), mode: .drive, requiresLocalReview: true, plan: { _ in (.execute(step, finishes: true), []) }, capture: { (snapshot, nil) }, execute: { step, approved, checkDispatch in
+                try checkDispatch()
                 #expect(approved)
                 executions += 1
-                return ControlAuditEntry(action: step.action, beforeFingerprint: captured.fingerprint, afterFingerprint: nil, effect: .observed, result: "Fixture completed")
+                return ControlAuditEntry(step: step, effect: .observed, result: "Fixture completed")
             })
         }, runTask: { _ in })
         let path = "/tmp/sayso-interop-\(UUID().uuidString.prefix(8))/control.sock"
@@ -54,4 +55,47 @@ struct ControlInteropReviewTests {
         }
         withExtendedLifetime(server) {}
     }
+    @Test func hardDenialPrecedesExternalReview() async throws {
+        let snapshot = DesktopSnapshot(processIdentifier: 12, applicationName: "Fixture", windowTitle: "Fixture", focusedRole: "AXTextField", focusedValue: "", isProtected: false)
+        let step = ControlPlanStep(action: .type(text: "sudo", expectedFingerprint: snapshot.fingerprint), confidence: 1, reason: "Fixture text")
+        var executions = 0
+        let engine = try ControlRunEngine(cycle: .init(goal: "Fixture request"), mode: .drive, requiresLocalReview: true,
+            plan: { _ in (.execute(step, finishes: true), []) }, capture: { (snapshot, nil) }, execute: { _, _, _ in
+                executions += 1
+                throw SaysoError.invalidAction("Unexpected execution")
+            })
+        guard case .finished(.failed, _) = await engine.run() else { Issue.record("Expected safety denial"); return }
+        #expect(executions == 0)
+    }
+
+    @Test(arguments: [ControlExecutionMode.dryRun, .guide, .background, .drive])
+    func instantCommandsKeepModeAndTakeoverSafety(mode: ControlExecutionMode) async throws {
+        let snapshot = DesktopSnapshot(processIdentifier: 12, applicationName: "Fixture", windowTitle: "Fixture", focusedRole: "AXWindow", focusedValue: "", isProtected: false)
+        var executions = 0
+        let engine = try ControlRunEngine(cycle: .init(goal: "scroll down"), mode: mode, requiresLocalReview: true,
+            plan: { _ in Issue.record("Instant command reached planner"); return (.done, []) },
+            capture: { (snapshot, nil) }, execute: { step, approved, checkDispatch in
+                try checkDispatch()
+                #expect(approved)
+                executions += 1
+                return .init(step: step, effect: .observed, result: "Fixture action")
+            })
+        let result = await engine.run()
+        if mode == .dryRun || mode == .guide {
+            guard case .finished(.completed, _) = result else { Issue.record("Expected preview"); return }
+            #expect(executions == 0)
+            return
+        }
+        guard case let .review(first) = result else { Issue.record("Expected review"); return }
+        #expect(engine.pauseForUserTakeover())
+        #expect(await engine.run(approving: first.id) == .paused)
+        #expect(engine.resumeAfterUserTakeover())
+        guard case let .review(fresh) = await engine.run() else { Issue.record("Expected fresh review"); return }
+        #expect(fresh.id != first.id)
+        #expect(await engine.run(approving: first.id) == .unchanged)
+        #expect(executions == 0)
+        guard case .finished(.completed, _) = await engine.run(approving: fresh.id) else { Issue.record("Expected completion"); return }
+        #expect(executions == 1)
+    }
+
 }

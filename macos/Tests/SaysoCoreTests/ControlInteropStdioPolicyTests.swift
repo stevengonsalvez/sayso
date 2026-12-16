@@ -50,10 +50,11 @@ struct ControlInteropStdioPolicyTests {
         }
         let adapter = ControlInteropAdapter(isAllowed: { allowed }, authorizationContext: { context }, requestAuthorization: { _, respond in respond(consent) }, capture: { snapshot() }, act: { element, _, captured in
             let step = ControlPlanStep(action: .press(elementID: element.id, expectedFingerprint: captured.fingerprint), confidence: 1, reason: "Press Button", candidateTitle: element.title, requiresConfirmation: true)
-            engine = try ControlRunEngine(cycle: .init(goal: "Local selected control"), plan: { _ in (.execute(step, finishes: true), []) }, capture: { (snapshot(), nil) }, execute: { step, approved in
+            engine = try ControlRunEngine(cycle: .init(goal: "Local selected control"), mode: .drive, requiresLocalReview: true, plan: { _ in (.execute(step, finishes: true), []) }, capture: { (snapshot(), nil) }, execute: { step, approved, checkDispatch in
+                try checkDispatch()
                 #expect(approved)
                 executions += 1
-                return ControlAuditEntry(action: step.action, beforeFingerprint: captured.fingerprint, afterFingerprint: nil, effect: .observed, result: "Fixture completed")
+                return ControlAuditEntry(step: step, effect: .observed, result: "Fixture completed")
             })
         }, runTask: { _ in })
         let path = "/tmp/sayso-interop-\(UUID().uuidString.prefix(8))/control.sock"

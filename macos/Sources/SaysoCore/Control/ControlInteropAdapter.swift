@@ -77,7 +77,6 @@ public final class ControlInteropAdapter {
                 authorization = nil; snapshot = nil; return reply(["error": "stale_target"])
             }
             guard (0...60).contains(now().timeIntervalSince(pending.createdAt)) else {
-                if case .pending = pending.state { return reply(["error": "approval_expired"]) }
                 authorization = nil
                 return reply(["error": "approval_expired"])
             }
@@ -88,10 +87,7 @@ public final class ControlInteropAdapter {
             }
         } else {
             if let pending = authorization, now().timeIntervalSince(pending.createdAt) > 60 {
-                switch pending.state {
-                case .pending: break
-                case .approved, .denied: authorization = nil
-                }
+                authorization = nil
             }
             guard authorization == nil else { return reply(["error": "busy"]) }
             let id = UUID().uuidString
