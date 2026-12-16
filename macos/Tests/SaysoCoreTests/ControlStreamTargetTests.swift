@@ -149,7 +149,8 @@ struct ControlStreamTargetTests {
                 },
                 streamPlan: streamPlan,
                 capture: { (self.snapshot, self.bundleIdentifier) },
-                execute: { step, _ in
+                execute: { step, _, checkDispatch in
+                    try checkDispatch()
                     self.actions.append(step.action)
                     self.onExecute?(step)
                     return .init(step: step, effect: .observed, result: "Fixture action")

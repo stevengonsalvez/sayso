@@ -20,8 +20,9 @@ import Testing
                 cycle: JevControlRunState(goal: "Complete fixture task"),
                 plan: { (try FixtureDemoPlanner.plan(snapshot: $0.snapshot), []) },
                 capture: { (self.snapshot, nil) },
-                execute: { step, approved in
+                execute: { step, approved, checkDispatch in
                     #expect(approved)
+                    try checkDispatch()
                     self.executions += 1
                     self.completed = true
                     return ControlAuditEntry(step: step, effect: .observed, result: "Result: completed")
@@ -37,6 +38,18 @@ import Testing
         guard case .finished(.cancelled, _) = await engine.cancel() else { Issue.record("Expected cancellation"); return }
         #expect(fixture.executions == 0)
         #expect(!fixture.completed)
+    }
+
+    @Test func cancellationWhilePausedKeepsFixtureReady() async throws {
+        let fixture = Fixture()
+        let engine = try fixture.engine()
+        guard case let .review(step) = await engine.run() else { Issue.record("Expected review"); return }
+        #expect(engine.pauseForUserTakeover())
+        #expect(await engine.run(approving: step.id) == .paused)
+        guard case .finished(.cancelled, _) = await engine.cancel() else { Issue.record("Expected cancellation"); return }
+        #expect(!engine.resumeAfterUserTakeover())
+        #expect(fixture.executions == 0)
+        #expect(fixture.snapshot.observations.contains("Result: ready"))
     }
 
     @Test func approvalExecutesOnceAndObservesResult() async throws {

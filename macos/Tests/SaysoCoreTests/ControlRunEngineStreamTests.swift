@@ -246,7 +246,8 @@ struct ControlRunEngineStreamTests {
                 },
                 streamPlan: streamPlan,
                 capture: { (self.snapshot, nil) },
-                execute: { step, approved in
+                execute: { step, approved, checkDispatch in
+                    try checkDispatch()
                     self.steps.append((step, approved))
                     self.onExecute?()
                     return ControlAuditEntry(

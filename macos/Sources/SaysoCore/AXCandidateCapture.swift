@@ -215,7 +215,11 @@ public final class AXCandidateCapture: @unchecked Sendable {
     }
 
     /// Clicks only an exact, still-visible row whose centre resolves back to that row.
-    public func click(candidateID: DesktopCandidateID, application targetApplication: NSRunningApplication, expectedTitle: String? = nil) async throws -> PointerRowActivation {
+    @MainActor
+    public func click(
+        candidateID: DesktopCandidateID, application targetApplication: NSRunningApplication,
+        expectedTitle: String? = nil, checkDispatch: ControlRunEngine.DispatchCheck = { try Task.checkCancellation() }
+    ) async throws -> PointerRowActivation {
         guard AXIsProcessTrusted() else { throw SaysoError.permissionDenied("Accessibility") }
         let application = AXUIElementCreateApplication(targetApplication.processIdentifier)
         guard let window = copyElement(kAXFocusedWindowAttribute as CFString, from: application) else {
@@ -238,6 +242,7 @@ public final class AXCandidateCapture: @unchecked Sendable {
         case .covered:
             throw SaysoError.invalidAction("Visible row is covered")
         case .accessibilitySelection:
+            try checkDispatch()
             _ = try select(candidateID: candidateID, application: targetApplication, expectedTitle: expectedTitle)
             return .accessibilitySelection
         case .pointer:
@@ -246,21 +251,27 @@ public final class AXCandidateCapture: @unchecked Sendable {
 
         let originalPointer = CGEvent(source: nil)?.location
         defer {
-            if let originalPointer,
+            if (try? checkDispatch()) != nil,
+               let originalPointer,
                let currentPointer = CGEvent(source: nil)?.location,
                abs(currentPointer.x - centre.x) <= 1,
                abs(currentPointer.y - centre.y) <= 1 {
                 CGWarpMouseCursorPosition(originalPointer)
             }
         }
+        try checkDispatch()
         try postPointerMove(to: centre)
         try await Task.sleep(for: .milliseconds(50))
+        try checkDispatch()
 
         guard expectedTitle == nil || title(for: target.element) == expectedTitle else {
             throw SaysoError.staleTarget
         }
         let wasSelected = boolAttribute(kAXSelectedAttribute as CFString, from: target.element, defaultValue: false)
-        if !(try await postPointerClick(at: centre, target: target.element, systemWide: systemWide)) {
+        if !(try await postPointerClick(
+            at: centre, target: target.element, systemWide: systemWide, checkDispatch: checkDispatch
+        )) {
+            try checkDispatch()
             _ = try select(candidateID: candidateID, application: targetApplication, expectedTitle: expectedTitle)
             return .accessibilitySelection
         }
@@ -507,10 +518,14 @@ public final class AXCandidateCapture: @unchecked Sendable {
             throw SaysoError.unavailable("Pointer event")
         }
         event.flags = []
+        ControlEventOrigin.markAsSayso(event)
         event.post(tap: .cghidEventTap)
     }
 
-    private func postPointerClick(at point: CGPoint, target: AXUIElement, systemWide: AXUIElement) async throws -> Bool {
+    @MainActor
+    private func postPointerClick(
+        at point: CGPoint, target: AXUIElement, systemWide: AXUIElement, checkDispatch: ControlRunEngine.DispatchCheck
+    ) async throws -> Bool {
         switch try hitDecision(target: target, in: systemWide, at: point) {
         case .covered:
             throw SaysoError.invalidAction("Visible row changed before click")
@@ -536,7 +551,11 @@ public final class AXCandidateCapture: @unchecked Sendable {
         mouseUp.flags = []
         mouseDown.setIntegerValueField(.mouseEventClickState, value: 1)
         mouseUp.setIntegerValueField(.mouseEventClickState, value: 1)
+        ControlEventOrigin.markAsSayso(mouseDown)
+        ControlEventOrigin.markAsSayso(mouseUp)
+        try checkDispatch()
         mouseDown.post(tap: .cghidEventTap)
+        // Always release a posted down, including after takeover or cancellation.
         try? await Task.sleep(for: .milliseconds(15))
         mouseUp.post(tap: .cghidEventTap)
         return true

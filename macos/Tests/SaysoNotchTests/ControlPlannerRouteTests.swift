@@ -130,7 +130,8 @@ struct ControlPlannerRouteTests {
                 },
                 streamPlan: route,
                 capture: { (self.snapshot, nil) },
-                execute: { step, _ in
+                execute: { step, _, checkDispatch in
+                    try checkDispatch()
                     self.executed.append(step)
                     self.onExecute?()
                     return .init(step: step, effect: .observed, result: "Fixture action")

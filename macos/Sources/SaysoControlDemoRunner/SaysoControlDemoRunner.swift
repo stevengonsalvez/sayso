@@ -74,9 +74,11 @@ struct SaysoControlDemoRunner {
             cycle: JevControlRunState(goal: "Complete fixture task"),
             plan: { request in (try FixtureDemoPlanner.plan(snapshot: request.snapshot), []) },
             capture: { (try capture(), app.bundleIdentifier) },
-            execute: { step, approved in
+            execute: { step, approved, checkDispatch in
                 _ = try capture()
-                return try await controller.execute(step, approved: approved, targetApplication: app)
+                return try await controller.execute(
+                    step, approved: approved, targetApplication: app, checkDispatch: checkDispatch
+                )
             }
         )
         guard case let .review(step) = await engine.run() else {

@@ -11,15 +11,20 @@ public final class ControlRunEngine {
         public let previous: String?
     }
 
-    public typealias Planner = (PlanRequest) async throws -> (plan: JevCyclePlan, alternatives: [String])
+    public typealias PlanResult = (plan: JevCyclePlan, alternatives: [String])
+    public typealias Planner = (PlanRequest) async throws -> PlanResult
     public typealias StreamPlanner = (PlanRequest) throws -> AsyncThrowingStream<String, Error>
     public typealias Capture = () throws -> (snapshot: DesktopSnapshot, bundleIdentifier: String?)
-    public typealias Execute = (ControlPlanStep, _ approved: Bool) async throws -> ControlAuditEntry
+    public typealias DispatchCheck = @MainActor @Sendable () throws -> Void
+    public typealias Execute = (ControlPlanStep, _ approved: Bool, DispatchCheck) async throws -> ControlAuditEntry
 
-    public enum Outcome: Equatable {
+    struct DispatchInterrupted: Error {}
+
+    public enum Outcome: Equatable, Sendable {
         case review(ControlPlanStep)
         case clarification(ControlClarificationAsked)
         case finished(ControlRunFinished.Outcome, message: String)
+        case paused
         case unchanged
     }
 
@@ -51,6 +56,10 @@ public final class ControlRunEngine {
     private let onStatus: (String) -> Void
     private let onPlanned: (String) -> Void
     private let audit: ControlAuditStore?
+    private typealias GroundedPlan = (plan: JevCyclePlan, alternatives: [String], fingerprint: String?)
+    private var plannerTask: Task<GroundedPlan, Error>?
+    private var takeoverGeneration = 0
+    private var pausedForTakeover = false
     private var started = false
     private var running = false
     private var terminal: Outcome?
@@ -107,8 +116,32 @@ public final class ControlRunEngine {
     public var isAwaitingClarification: Bool { clarification != nil }
     public var usesModelStream: Bool { streamPlan != nil }
 
+    public var pendingReviewID: UUID? { review?.step.id }
+
+    /// Invalidate the offered action and close the old producer, including any buffered commands.
+    @discardableResult
+    public func pauseForUserTakeover() -> Bool {
+        guard terminal == nil, !pausedForTakeover else { return false }
+        pausedForTakeover = true
+        takeoverGeneration += 1
+        review = nil
+        clarification = nil
+        previous = nil
+        hasAnsweredClarification = false
+        plannerTask?.cancel()
+        discardStream()
+        return true
+    }
+
+    @discardableResult
+    public func resumeAfterUserTakeover() -> Bool {
+        guard terminal == nil, pausedForTakeover else { return false }
+        pausedForTakeover = false
+        return true
+    }
+
     public func answerClarification(_ reply: String, now: Date = .now) throws -> Bool {
-        guard !running, terminal == nil, let clarification,
+        guard !running, !pausedForTakeover, terminal == nil, let clarification,
               ControlClarification.isAnswer(reply, to: clarification.choices, askedAt: clarification.askedAt, now: now)
         else { return false }
         cycle = try JevControlRunState(
@@ -123,6 +156,7 @@ public final class ControlRunEngine {
     public func cancel(message: String = "Control command cancelled.") async -> Outcome {
         if let terminal { return terminal }
         let outcome = finish(.cancelled, message)
+        plannerTask?.cancel()
         await session.cancel()
         return outcome
     }
@@ -132,6 +166,7 @@ public final class ControlRunEngine {
     /// Resumes only the stored step when its ID matches the review the user approved.
     public func run(approving stepID: UUID? = nil) async -> Outcome {
         if let terminal { return terminal }
+        if pausedForTakeover { return .paused }
         guard !running, clarification == nil, review?.step.id == stepID else { return .unchanged }
         running = true
         defer { running = false }
@@ -144,8 +179,10 @@ public final class ControlRunEngine {
                 await session.beginCommand()
                 started = true
             }
-            while true {
+            nextStep: while true {
                 try checkCancellation()
+                if pausedForTakeover { return .paused }
+                let generation = takeoverGeneration
                 let step: ControlPlanStep
                 let finishes: Bool
                 let isApproved: Bool
@@ -163,6 +200,8 @@ public final class ControlRunEngine {
                 } else {
                     isApproved = false
                     var (snapshot, bundleIdentifier) = try capture()
+                    try checkCancellation()
+                    guard generation == takeoverGeneration else { continue nextStep }
                     if let task = calculatorTask, bundleIdentifier == ControlTryNowPolicy.calculatorBundleIdentifier {
                         if nextCalculatorCommandIndex >= task.commands.count {
                             guard task.resultIsVisible(in: snapshot.observations) else {
@@ -181,7 +220,10 @@ public final class ControlRunEngine {
                                 attempts += 1
                                 try await pause(.milliseconds(ControlLoopPolicy.calculatorSettleDelayMilliseconds))
                                 try checkCancellation()
+                                guard generation == takeoverGeneration else { continue nextStep }
                                 (snapshot, bundleIdentifier) = try capture()
+                                try checkCancellation()
+                                guard generation == takeoverGeneration else { continue nextStep }
                                 guard bundleIdentifier == ControlTryNowPolicy.calculatorBundleIdentifier else {
                                     throw SaysoError.staleTarget
                                 }
@@ -210,11 +252,12 @@ public final class ControlRunEngine {
                         finishes = false
                         planned(step.reason)
                     } else {
-                        let result = try await nextPlan(.init(
+                        let result = try await planFresh(.init(
                             goal: cycle.goal, snapshot: snapshot, recentActions: cycle.recentActions,
                             installedApplications: installedApplications, previous: previous
-                        ), bundleIdentifier: bundleIdentifier)
+                        ), bundleIdentifier: bundleIdentifier, generation: generation)
                         try checkCancellation()
+                        guard let result, generation == takeoverGeneration else { continue nextStep }
                         switch result.plan {
                         case .done:
                             return await complete("Control completed")
@@ -236,10 +279,13 @@ public final class ControlRunEngine {
                         }
                         planned(step.reason)
                         try checkCancellation()
+                        guard generation == takeoverGeneration else { continue nextStep }
                         let assessment = ControlPolicy.evaluate(step, snapshot: snapshot, bundleIdentifier: bundleIdentifier)
                         if assessment.verdict == .deny, assessment.rule != .lowConfidence,
                            let error = assessment.refusal(approved: false) {
                             await audit?.append(.init(step: step, decision: assessment))
+                            try checkCancellation()
+                            guard generation == takeoverGeneration else { continue nextStep }
                             throw error
                         }
                         let resolution = ControlLoopPolicy.lowConfidenceResolution(
@@ -252,6 +298,8 @@ public final class ControlRunEngine {
                             break
                         case .refuse:
                             await audit?.append(.init(step: step, decision: assessment))
+                            try checkCancellation()
+                            guard generation == takeoverGeneration else { continue nextStep }
                             throw SaysoError.invalidAction("Jev was not confident enough to act.")
                         case .askClarification:
                             let choices = result.alternatives
@@ -267,11 +315,16 @@ public final class ControlRunEngine {
                     }
                 }
                 try checkCancellation()
+                guard generation == takeoverGeneration else { continue nextStep }
                 let (current, bundleIdentifier) = try capture()
+                try checkCancellation()
+                guard generation == takeoverGeneration else { continue nextStep }
                 try checkCancellation()
                 let assessment = ControlPolicy.evaluate(step, snapshot: current, bundleIdentifier: bundleIdentifier)
                 if assessment.verdict == .deny, let error = assessment.refusal(approved: isApproved) {
                     await audit?.append(.init(step: step, decision: assessment))
+                    try checkCancellation()
+                    guard generation == takeoverGeneration else { continue nextStep }
                     throw error
                 }
                 if let boundFingerprint = reviewedFingerprint ?? plannedFingerprint,
@@ -291,6 +344,7 @@ public final class ControlRunEngine {
                 if assessment.verdict == .confirm, !isApproved {
                     await audit?.append(.init(step: step, decision: assessment))
                     try checkCancellation()
+                    guard generation == takeoverGeneration else { continue nextStep }
                     let fingerprint = plannedFingerprint ?? (ControlPolicy.requiresActiveTarget(for: step.action)
                         ? current.fingerprint : nil)
                     let offered = ControlPlanStep(
@@ -308,11 +362,22 @@ public final class ControlRunEngine {
                     let state = await session.record(.noEffectObserved)
                     try checkCancellation()
                     if !state.canRunAction { return stopped(result, state: state) }
-                    onStatus(result)
+                    if generation == takeoverGeneration { onStatus(result) }
                     continue
                 }
                 actionWasDispatched = true
-                let entry = try await execute(step, isApproved)
+                let checkDispatch: DispatchCheck = { [self] in
+                    try checkCancellation()
+                    guard generation == takeoverGeneration else { throw DispatchInterrupted() }
+                }
+                let entry: ControlAuditEntry
+                do {
+                    try checkDispatch()
+                    entry = try await execute(step, isApproved, checkDispatch)
+                } catch is DispatchInterrupted {
+                    actionWasDispatched = false
+                    continue nextStep
+                }
                 try checkCancellation()
                 if calculatorFingerprint != nil { nextCalculatorCommandIndex += 1 }
                 switch step.action {
@@ -327,7 +392,7 @@ public final class ControlRunEngine {
                 actionWasDispatched = false
                 try checkCancellation()
                 guard updated.canRunAction else { return stopped(entry.result, state: updated) }
-                onStatus(entry.result)
+                if generation == takeoverGeneration { onStatus(entry.result) }
                 if ControlCycleCompletion.shouldComplete(after: step.action, effect: entry.effect, goal: cycle.goal)
                     || ControlLoopPolicy.completesRun(after: step.action, explicitFolderStep: isExplicitFolder)
                     || finishes && (entry.effect == .observed || entry.effect == .alreadySatisfied) {
@@ -344,9 +409,28 @@ public final class ControlRunEngine {
         }
     }
 
-    private func nextPlan(_ request: PlanRequest, bundleIdentifier: String?) async throws -> (
-        plan: JevCyclePlan, alternatives: [String], fingerprint: String?
-    ) {
+    private func planFresh(
+        _ request: PlanRequest, bundleIdentifier: String?, generation: Int
+    ) async throws -> GroundedPlan? {
+        let task = Task {
+            try Task.checkCancellation()
+            return try await nextPlan(request, bundleIdentifier: bundleIdentifier)
+        }
+        plannerTask = task
+        defer { plannerTask = nil }
+        do {
+            return try await withTaskCancellationHandler {
+                try await task.value
+            } onCancel: {
+                task.cancel()
+            }
+        } catch {
+            if generation != takeoverGeneration { return nil }
+            throw error
+        }
+    }
+
+    private func nextPlan(_ request: PlanRequest, bundleIdentifier: String?) async throws -> GroundedPlan {
         guard let streamPlan else {
             let result = try await plan(request)
             return (result.plan, result.alternatives, nil)

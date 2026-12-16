@@ -225,6 +225,197 @@ struct ControlRunEngineTests {
         #expect(await run.sessionState().result == .cancelled)
     }
 
+    @Test func emergencyCancelStopsAnInFlightPlannerAndRejectsItsLateAction() async throws {
+        let desktop = Desktop()
+        let planner = SuspendedPlanner()
+        desktop.decide = { _ in await planner.waitForOutput() }
+        let run = try desktop.engine(goal: "Click the fixture")
+        let running = Task { await run.run() }
+        await planner.waitUntilStarted()
+
+        #expect(run.pauseForUserTakeover())
+        let cancelled = await run.cancel(message: "Control cancelled by Esc Esc.")
+        #expect(cancelled == .finished(.cancelled, message: "Control cancelled by Esc Esc."))
+        #expect(await run.sessionState().result == .cancelled)
+        #expect(!run.resumeAfterUserTakeover())
+        planner.send(.execute(click(), finishes: true))
+
+        #expect(await running.value == cancelled)
+        #expect(planner.wasCancelled)
+        #expect(desktop.executed.isEmpty)
+    }
+
+    @Test func resumeDropsBufferedOutputAndCapturesAgainBeforeReview() async throws {
+        let desktop = Desktop()
+        let planner = SuspendedPlanner()
+        let stale = ControlPlanStep(action: .scroll(lines: 2, expectedFingerprint: "old"),
+                                    confidence: 0.9, reason: "Stale buffered scroll", planningSource: .jev)
+        let fresh = click()
+        var captures = 0
+        desktop.read = {
+            captures += 1
+            return (Desktop.snapshot(observations: ["Capture \(captures)"]), nil)
+        }
+        desktop.decide = { request in
+            if request.snapshot.observations == ["Capture 1"] { return await planner.waitForOutput() }
+            return (.execute(fresh, finishes: true), [])
+        }
+        let run = try desktop.engine(goal: "Click the fixture")
+        let running = Task { await run.run() }
+        await planner.waitUntilStarted()
+
+        #expect(run.pauseForUserTakeover())
+        #expect(await run.run() == .paused)
+        #expect(run.resumeAfterUserTakeover())
+        planner.send(.execute(stale, finishes: true))
+
+        guard case let .review(reviewed) = await running.value else {
+            Issue.record("Expected fresh review after discarding buffered output")
+            return
+        }
+        #expect(reviewed.action == fresh.action)
+        #expect(desktop.requests.map { $0.snapshot.observations } == [["Capture 1"], ["Capture 2"]])
+        #expect(captures == 3) // The safety gate recaptures before offering approval.
+        #expect(planner.wasCancelled)
+        #expect(desktop.executed.isEmpty)
+        #expect(await run.run() == .unchanged)
+    }
+
+    @Test func takeoverInvalidatesReviewAndResumeRequiresFreshApproval() async throws {
+        let desktop = Desktop()
+        let repeatedClick = click()
+        desktop.decide = { _ in (.execute(repeatedClick, finishes: true), []) }
+        let run = try desktop.engine(goal: "Click the fixture")
+        let offered = try #require(await offerReview(run))
+        #expect(offered.action == repeatedClick.action)
+
+        #expect(run.pauseForUserTakeover())
+        #expect(await run.run(approving: offered.id) == .paused)
+        #expect(run.resumeAfterUserTakeover())
+        #expect(await run.run(approving: offered.id) == .unchanged)
+        guard case let .review(fresh) = await run.run() else {
+            Issue.record("Expected another click review")
+            return
+        }
+        #expect(fresh.id != offered.id)
+        #expect(await run.run(approving: offered.id) == .unchanged)
+        #expect(desktop.executed.isEmpty)
+        #expect(await run.run(approving: fresh.id) == .finished(.completed, message: "Control completed"))
+        #expect(desktop.executed.map { $0.step } == [fresh])
+        #expect(desktop.executed.map { $0.approved } == [true])
+    }
+
+    @Test func cancelFromPausedReviewNeverDispatches() async throws {
+        let desktop = Desktop()
+        let step = click()
+        desktop.decide = { _ in (.execute(step, finishes: true), []) }
+        let auditURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let store = ControlAuditStore(fileURL: auditURL)
+        let run = try desktop.engine(goal: "Click the fixture", audit: store)
+        let offered = try #require(await offerReview(run))
+        #expect(offered.action == step.action)
+
+        #expect(run.pauseForUserTakeover())
+        #expect(await run.run() == .paused)
+        #expect(await store.entries().compactMap { $0.decision?.verdict } == [.confirm])
+        let cancelled = await run.cancel()
+        #expect(!run.resumeAfterUserTakeover())
+        #expect(await run.run(approving: offered.id) == cancelled)
+        #expect(desktop.executed.isEmpty)
+    }
+
+    @Test func takeoverDuringExecutorPreparationStopsDispatchAndRequiresNewApproval() async throws {
+        let desktop = Desktop()
+        let click = self.click()
+        desktop.decide = { _ in (.execute(click, finishes: true), []) }
+        let run = try desktop.engine(goal: "Click the fixture")
+        guard case let .review(first) = await run.run() else {
+            Issue.record("Expected a click review")
+            return
+        }
+
+        let started = AsyncStream<Void>.makeStream()
+        let release = AsyncStream<Void>.makeStream()
+        desktop.beforeDispatch = {
+            started.continuation.yield(())
+            for await _ in release.stream { break }
+        }
+        let running = Task { await run.run(approving: first.id) }
+        for await _ in started.stream { break }
+        #expect(run.pauseForUserTakeover())
+        #expect(run.resumeAfterUserTakeover())
+        release.continuation.finish()
+
+        guard case let .review(fresh) = await running.value else {
+            Issue.record("Expected fresh review after preparation was interrupted")
+            return
+        }
+        #expect(fresh.id != first.id)
+        #expect(desktop.executed.isEmpty)
+        #expect(await run.sessionState().actionCount == 0)
+        #expect(await run.run(approving: first.id) == .unchanged)
+        desktop.beforeDispatch = {}
+        #expect(await run.run(approving: fresh.id) == .finished(.completed, message: "Control completed"))
+        #expect(desktop.executed.count == 1)
+    }
+
+    @Test func takeoverTakesPrecedenceOverStalePreflightFailure() async throws {
+        let desktop = Desktop()
+        desktop.decide = { _ in (.execute(self.click(), finishes: true), []) }
+        let run = try desktop.engine(goal: "Click the fixture")
+        let original = try #require(await offerReview(run))
+        desktop.beforeDispatch = { [weak run] in
+            await Task.yield()
+            #expect(run?.pauseForUserTakeover() == true)
+            throw SaysoError.staleTarget
+        }
+
+        #expect(await run.run(approving: original.id) == .paused)
+        #expect(desktop.executed.isEmpty)
+        #expect(await run.sessionState().actionCount == 0)
+        desktop.beforeDispatch = {}
+        #expect(run.resumeAfterUserTakeover())
+        let fresh = try #require(await offerReview(run))
+        #expect(fresh.id != original.id)
+        #expect(await run.run(approving: original.id) == .unchanged)
+        #expect(desktop.executed.isEmpty)
+    }
+
+    @Test func takeoverBeforeCalculatorClearDispatchKeepsClearFirstOnResume() async throws {
+        let desktop = Desktop()
+        let titles = ["Clear", "2", "Multiply", "3", "Equals"]
+        let elements = titles.map { DesktopElement(id: $0, role: "AXButton", title: $0) }
+        desktop.read = { [unowned desktop] in
+            (Desktop.snapshot(elements: elements, observations: desktop.executed.count == 5 ? ["6"] : []),
+             ControlTryNowPolicy.calculatorBundleIdentifier)
+        }
+        let run = try desktop.engine(goal: "open calculator and calculate 2 times 3")
+        guard case let .review(originalClear) = await run.run() else {
+            Issue.record("Expected an offer for Calculator Clear")
+            return
+        }
+        #expect(originalClear.candidateTitle == "Clear")
+        desktop.beforeDispatch = { [weak run] in
+            await Task.yield()
+            #expect(run?.pauseForUserTakeover() == true)
+        }
+
+        #expect(await run.run(approving: originalClear.id) == .paused)
+        #expect(desktop.executed.isEmpty)
+        #expect(await run.sessionState().actionCount == 0)
+        desktop.beforeDispatch = {}
+        #expect(run.resumeAfterUserTakeover())
+        guard case let .review(freshClear) = await run.run() else {
+            Issue.record("Expected a fresh Clear offer")
+            return
+        }
+        #expect(freshClear.candidateTitle == "Clear")
+        #expect(freshClear.id != originalClear.id)
+        #expect(await run.run(approving: originalClear.id) == .unchanged)
+        #expect(await run.run(approving: freshClear.id) == .finished(.completed, message: "Control completed: 6"))
+        #expect(desktop.executed.map { $0.step.candidateTitle } == titles.map(Optional.some))
+    }
+
     @Test func duplicateOpenSkipsDispatchAndChargesBothBudgets() async throws {
         let desktop = Desktop()
         let step = ControlPlanStep(
@@ -244,7 +435,8 @@ struct ControlRunEngineTests {
         #expect(state.consecutiveNoEffectCount == 2)
     }
 
-    @Test func ambiguousAXWriteStopsWithoutRetryOrReplan() async throws {
+    @Test(arguments: [false, true])
+    func ambiguousAXWriteStopsWithoutRetryOrReplan(takeover: Bool) async throws {
         let desktop = Desktop()
         let snapshot = Desktop.snapshot(elements: [.init(id: "fixture", role: "AXButton", title: "Send")])
         desktop.read = { (snapshot, nil) }
@@ -252,18 +444,19 @@ struct ControlRunEngineTests {
                                     confidence: 0.9, reason: "Press fixture", candidateTitle: "Continue")
         desktop.decide = { _ in (.execute(press, finishes: false), []) }
         var writes = 0
-        desktop.afterExecute = {
+        let run = try desktop.engine(goal: "Press the fixture")
+        desktop.afterExecute = { [weak run] in
+            if takeover { #expect(run?.pauseForUserTakeover() == true) }
             try ControlAXMessaging.write(settingTimeout: true, rejection: "Visible control rejected click") {
                 writes += 1
                 return .cannotComplete
             }
         }
-        let run = try desktop.engine(goal: "Press the fixture")
-
         let review = try #require(await offerReview(run))
         #expect(writes == 0)
         let message = ControlAXMessaging.WriteError.unconfirmed.localizedDescription
         #expect(await run.run(approving: review.id) == .finished(.failed, message: message))
+        #expect(!run.resumeAfterUserTakeover())
         #expect(await run.run() == .finished(.failed, message: message))
         #expect(desktop.requests.count == 1)
         #expect(writes == 1)
@@ -320,6 +513,7 @@ struct ControlRunEngineTests {
         let offered = try #require(await offerReview(run))
         #expect(offered.action == step.action)
 
+        #expect(await store.entries().compactMap { $0.decision?.verdict } == [.confirm])
         desktop.read = { (Desktop.snapshot(), "com.apple.Terminal") }
         #expect(await run.run(approving: offered.id) == .finished(
             .failed, message: SaysoError.invalidAction("Control safety policy denied this action").localizedDescription
@@ -377,6 +571,7 @@ private final class Desktop {
     var effect: ControlEffect = .observed
     var decide: ControlRunEngine.Planner = { _ in (.done, []) }
     var read: ControlRunEngine.Capture = { (Desktop.snapshot(), nil) }
+    var beforeDispatch: @MainActor () async throws -> Void = {}
     var afterExecute: () async throws -> Void = {}
 
     static func snapshot(elements: [DesktopElement] = [], observations: [String] = []) -> DesktopSnapshot {
@@ -392,7 +587,10 @@ private final class Desktop {
                 return try await self.decide(request)
             },
             capture: { try self.read() },
-            execute: { step, approved in
+            execute: { step, approved, checkDispatch in
+                try await AXDesktopController.prepareForDispatch(checkDispatch: checkDispatch) {
+                    try await self.beforeDispatch()
+                }
                 self.executed.append((step, approved))
                 try await self.afterExecute()
                 let entry = ControlAuditEntry(
@@ -405,5 +603,32 @@ private final class Desktop {
             pause: { self.pauses.append($0) },
             audit: store
         )
+    }
+}
+
+/// A planner whose already-buffered output is released by the test even after cancellation.
+@MainActor
+private final class SuspendedPlanner {
+    private var started: CheckedContinuation<Void, Never>?
+    private var output: CheckedContinuation<ControlRunEngine.PlanResult, Never>?
+    private(set) var wasCancelled = false
+
+    func waitUntilStarted() async {
+        if output == nil { await withCheckedContinuation { started = $0 } }
+    }
+
+    func waitForOutput() async -> ControlRunEngine.PlanResult {
+        let result: ControlRunEngine.PlanResult = await withCheckedContinuation { continuation in
+            output = continuation
+            started?.resume()
+            started = nil
+        }
+        wasCancelled = Task.isCancelled
+        return result
+    }
+
+    func send(_ plan: JevCyclePlan) {
+        output?.resume(returning: (plan, []))
+        output = nil
     }
 }
