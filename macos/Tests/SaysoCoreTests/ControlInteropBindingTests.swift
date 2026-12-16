@@ -155,7 +155,9 @@ struct ControlInteropBindingTests {
                     try checkDispatch()
                     #expect(approved)
                     self.executions += 1
-                    return .init(step: step, effect: .observed, result: "Fixture action")
+                    let entry = ControlAuditEntry(step: step, effect: .observed, result: "Fixture action")
+                    await self.audit.append(entry)
+                    return entry
                 }, audit: audit)
         }
         func send(_ request: [String: String]) throws -> [String: Any] {
