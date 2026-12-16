@@ -101,23 +101,27 @@ public struct ControlModelPlanner: ControlPlannerLineProvider {
     private let model: ControlPlannerModel
     private let apiKey: String?
     private let cloudConsent: Bool
+    private let mode: ControlExecutionMode
     private let configuration: @Sendable () -> URLSessionConfiguration
     private let installedApplications: @Sendable () -> [InstalledDesktopApplication]
 
     /// Pass cloudConsent only after the user authorizes sharing Control context with this vendor.
-    public init(model: ControlPlannerModel, apiKey: String?, cloudConsent: Bool = false) {
-        self.init(model: model, apiKey: apiKey, cloudConsent: cloudConsent, configuration: { .ephemeral },
+    public init(
+        model: ControlPlannerModel, apiKey: String?, cloudConsent: Bool = false, mode: ControlExecutionMode = .drive
+    ) {
+        self.init(model: model, apiKey: apiKey, cloudConsent: cloudConsent, mode: mode, configuration: { .ephemeral },
                   installedApplications: { InstalledDesktopApplication.available() })
     }
 
     init(
-        model: ControlPlannerModel, apiKey: String?, cloudConsent: Bool = false,
+        model: ControlPlannerModel, apiKey: String?, cloudConsent: Bool = false, mode: ControlExecutionMode = .drive,
         configuration: @escaping @Sendable () -> URLSessionConfiguration,
         installedApplications: @escaping @Sendable () -> [InstalledDesktopApplication]
     ) {
         self.model = model
         self.apiKey = apiKey
         self.cloudConsent = cloudConsent
+        self.mode = mode
         self.configuration = configuration
         self.installedApplications = installedApplications
     }
@@ -132,7 +136,7 @@ public struct ControlModelPlanner: ControlPlannerLineProvider {
                     guard !snapshot.isProtected else { throw ControlModelPlannerError.protectedSnapshot }
                     let transport = try ControlModelTransport(model: model, apiKey: apiKey, cloudConsent: cloudConsent)
                     try Task.checkCancellation()
-                    let offer = ControlModelOffer(goal: goal, snapshot: snapshot, applications: installedApplications())
+                    let offer = ControlModelOffer(goal: goal, snapshot: snapshot, applications: installedApplications(), mode: mode)
                     let request = try transport.request(system: ControlModelOffer.instructions, prompt: offer.prompt(
                         goal: goal, snapshot: snapshot, recentActions: recentActions
                     ))
@@ -178,10 +182,10 @@ public struct ControlModelPlanner: ControlPlannerLineProvider {
     }
 }
 
-private struct ControlModelOffer {
+struct ControlModelOffer {
     let commands: Set<String>
 
-    init(goal: String, snapshot: DesktopSnapshot, applications: [InstalledDesktopApplication]) {
+    init(goal: String, snapshot: DesktopSnapshot, applications: [InstalledDesktopApplication], mode: ControlExecutionMode) {
         var candidates = [
             "scroll down", "scroll up", "go back", "go forward", "next tab", "previous tab",
             "press tab", "press up", "press down", "press left", "press right", "press space",
@@ -203,9 +207,9 @@ private struct ControlModelOffer {
                   !command.contains("://"),
                   let step = try? ControlPlanner.plan(
                     command: command, snapshot: snapshot, installedApplications: applications
-                  ) else { return false }
+                  ), mode.allowsPlanning(for: step.action) else { return false }
             switch step.action {
-            case .open, .openFolder: return false
+            case .open, .openFolder, .activate, .quit, .typeInto: return false
             default: return true
             }
         })

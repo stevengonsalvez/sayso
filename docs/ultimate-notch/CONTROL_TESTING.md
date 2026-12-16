@@ -79,7 +79,15 @@ test -n "$proof" && mkdir "$proof/approve" &&
 
 Require exit status zero on each run, the expected terminal output, and the correct labels in the four window captures. Inspect the images before sharing. Focus or window shadows can change pixels without changing the label. Record hashes with `shasum -a 256 "$proof"/deny/*.png "$proof"/approve/*.png`. Compare with the [reference captures](../../macos/ControlFixture/screenshots/). Repeat the process check after both runs.
 
-## 3. Failure handling
+## 3. Packaged-app modes and takeover (visible, opt in)
+
+Use the packaged Sayso app from the revision under test in a reserved, disposable macOS session. Use only fixture content and a test account. Before starting, check **System Settings → Privacy & Security → Input Monitoring** for the packaged app. In a disposable session where permission is missing, verify a Control command stops at the Input Monitoring prompt before planning or dispatch. Grant access only in the disposable session and reopen Sayso if the listener cannot start.
+
+With Desktop Control enabled, select **Drive** and start a command against the test fixture that produces a reviewed action. Leave the review open. Press physical **Esc** once. The run should pause and dismiss the pending review. Choose **Resume**, then verify a fresh review appears and the fixture remains unchanged until you approve the new review. In a separate run, press physical **Esc** twice within one second. The run should cancel, clear the pending review and leave the fixture unchanged. Use two separate presses and release the key between them.
+
+The standalone `sayso-control-demo` runner uses Drive with its own review prompt and bypasses the packaged app's Input Monitoring, pause and Resume controls. Record the packaged-app exercise separately from the standalone fixture.
+
+## 4. Failure handling
 
 | Symptom | Action |
 |---|---|
@@ -90,7 +98,7 @@ Require exit status zero on each run, the expected terminal output, and the corr
 | Window remains after exit | Check its process path against the unique `Fixture-*.app/Contents/MacOS/SaysoControlFixture` under this run's `deny/` or `approve/` directory. Quit only a verified fixture you started, using normal Quit. Leave unrelated apps and Terminal sessions alone. |
 | Screenshot already exists | Use a new evidence directory from step 1. Preserve the failed run. |
 
-## 4. Match the test to the change
+## 5. Match the test to the change
 
 The preparation script runs the foundation suites only. For a feature change, find its tests at the revision under review. Some suites land in later [#157](https://github.com/stevengonsalvez/sayso/issues/157) slices. A missing suite is a coverage gap. Check the branch before interpreting a zero-test result.
 
@@ -110,7 +118,7 @@ git grep -n 'func instantCommandsBypassModelAndComplete' -- macos/Tests
 
 Check the matching test names and outcomes in the native CI log for the same commit. Record any live behavior separately. Render tests can verify layout, but a screenshot of a button cannot prove that pressing it works.
 
-## 5. Report what ran
+## 6. Report what ran
 
 Record the commit, dirty state, macOS and Swift versions, suite names and counts, exact decisions, observed labels, exit statuses and sanitized evidence links. Mark skipped, failed and blocked checks explicitly. Preserve the first failure even if a rerun passes. For [#157](https://github.com/stevengonsalvez/sayso/issues/157), link the merged PR and named proof in the [parity matrix](https://github.com/stevengonsalvez/sayso/issues/157#issuecomment-7748852083). Keep routine worker updates in one worktree comment.
 

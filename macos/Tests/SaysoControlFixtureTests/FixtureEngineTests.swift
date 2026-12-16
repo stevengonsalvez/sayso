@@ -18,6 +18,7 @@ import Testing
         func engine() throws -> ControlRunEngine {
             try ControlRunEngine(
                 cycle: JevControlRunState(goal: "Complete fixture task"),
+                mode: .drive,
                 plan: { (try FixtureDemoPlanner.plan(snapshot: $0.snapshot), []) },
                 capture: { (self.snapshot, nil) },
                 execute: { step, approved, checkDispatch in

@@ -4,6 +4,18 @@ import Testing
 
 @MainActor
 struct ControlRunEngineStreamTests {
+    @Test func backgroundRejectsDisallowedStreamStepBeforeReviewOrDispatch() async throws {
+        let desktop = Desktop()
+        let engine = try desktop.engine(mode: .background) { request in
+            #expect(request.mode == .background)
+            return Self.lines(Self.scroll, Self.done)
+        }
+        let error = SaysoError.invalidAction("The Control planner proposed an unsupported action.")
+        #expect(await engine.run() == .finished(.failed, message: error.localizedDescription))
+        #expect(desktop.steps.isEmpty)
+        #expect(desktop.typedPlans == 0)
+    }
+
     @Test func dispatchesFirstActionBeforeProducerFinishes() async throws {
         let (lines, producer) = AsyncThrowingStream<String, Error>.makeStream()
         producer.yield(#"{"command":"scroll down","confidence":0.95}"#)
@@ -234,12 +246,12 @@ struct ControlRunEngineStreamTests {
         }
 
         func engine(
-            isTryNow: Bool = false, limits: ControlSessionLimits = .init(),
+            isTryNow: Bool = false, mode: ControlExecutionMode = .drive, limits: ControlSessionLimits = .init(),
             streamPlan: @escaping ControlRunEngine.StreamPlanner
         ) throws -> ControlRunEngine {
             try ControlRunEngine(
                 cycle: .init(goal: isTryNow ? "open calculator" : "Review the fixture"),
-                isTryNow: isTryNow, limits: limits,
+                isTryNow: isTryNow, mode: mode, limits: limits,
                 plan: { _ in
                     self.typedPlans += 1
                     return (.done, [])

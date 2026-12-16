@@ -13,7 +13,10 @@ final class ControlPlanStream {
     private var pendingRead: Task<String?, Error>?
     private var producedCommand = false
 
-    init(lines: AsyncThrowingStream<String, Error>) {
+    private let mode: ControlExecutionMode
+
+    init(lines: AsyncThrowingStream<String, Error>, mode: ControlExecutionMode = .drive) {
+        self.mode = mode
         iterator = lines.makeAsyncIterator()
     }
 
@@ -86,6 +89,7 @@ final class ControlPlanStream {
         }
 
         let step = try ControlPlanner.plan(command: command, snapshot: snapshot, installedApplications: installedApplications)
+        guard mode.allowsPlanning(for: step.action) else { throw unsafe }
         let requiresConfirmation: Bool
         switch step.action {
         case .open, .openFolder, .activate, .quit, .typeInto:

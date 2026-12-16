@@ -241,7 +241,7 @@ struct ControlStreamTakeoverTests {
             streamPlan: @escaping ControlRunEngine.StreamPlanner
         ) throws -> ControlRunEngine {
             try ControlRunEngine(
-                cycle: .init(goal: "Use the fixture"),
+                cycle: .init(goal: "Use the fixture"), mode: .drive,
                 plan: { _ in
                     Issue.record("External run fell back to typed Jev.")
                     return (.blocked, [])

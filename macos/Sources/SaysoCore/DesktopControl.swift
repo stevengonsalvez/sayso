@@ -427,6 +427,10 @@ public enum ControlTryNowPolicy {
     public static let expectedCommand = "open calculator"
     public static let calculatorBundleIdentifier = "com.apple.calculator"
 
+    public static func supportsExecutionMode(_ mode: ControlExecutionMode) -> Bool {
+        mode != .background
+    }
+
     public static func acceptsTranscript(_ transcript: String) -> Bool {
         transcript.lowercased()
             .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
@@ -1229,9 +1233,16 @@ public final class AXDesktopController: @unchecked Sendable {
         approved: Bool = false,
         targetApplication: NSRunningApplication? = nil,
         audit: ControlAuditStore? = nil,
-        checkDispatch: ControlRunEngine.DispatchCheck = { try Task.checkCancellation() }
+        checkDispatch: ControlRunEngine.DispatchCheck = { try Task.checkCancellation() },
+        mode: ControlExecutionMode
     ) async throws -> ControlAuditEntry {
         try checkDispatch()
+        guard mode.allowsDispatch(for: step.action) else {
+            throw SaysoError.invalidAction("Action unavailable in \(mode.title) mode.")
+        }
+        if mode == .background, targetApplication?.isTerminated != false {
+            throw SaysoError.staleTarget
+        }
         func assess(_ snapshot: DesktopSnapshot?, bundleIdentifier: String?, checkReview: Bool) async throws -> ControlSafetyDecision {
             let decision = ControlPolicy.evaluate(step, snapshot: snapshot, bundleIdentifier: bundleIdentifier)
             if let error = decision.refusal(approved: approved || !checkReview) {
@@ -1257,7 +1268,7 @@ public final class AXDesktopController: @unchecked Sendable {
         }
         var decision = try await assess(before, bundleIdentifier: bundleIdentifier, checkReview: true)
         try checkDispatch()
-        if ControlPolicy.requiresActiveTarget(for: step.action) {
+        if mode == .drive, ControlPolicy.requiresActiveTarget(for: step.action) {
             try await Self.prepareForDispatch(checkDispatch: checkDispatch) {
                 try await activateInteractionTarget(
                     processIdentifier: before.processIdentifier,

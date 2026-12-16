@@ -296,6 +296,7 @@ public struct SaysoSettings: Codable, Equatable, Sendable {
     public var byokConsentGranted = false
     public var voiceEditCloudConsent = false
     public var desktopControlEnabled = false
+    public var controlExecutionMode: ControlExecutionMode = .dryRun
     public var controlPlannerModel: String?
     /// Grants the selected provider access to Control's AX text context.
     public var controlPlannerCloudConsentProvider: String?
@@ -411,7 +412,7 @@ public struct SaysoSettings: Codable, Equatable, Sendable {
         case dictationProfile, dictationProfileOverrides
         case hints, autoLanguageRouting, transliterateIndicToLatin, silenceTimeoutSeconds, maxRecordingSeconds, audioDuckingEnabled
         case cleanupMode, cleanupPreset, customCleanupPrompt, appContextAwarenessEnabled, pronunciations
-        case controlPlannerModel, controlPlannerCloudConsentProvider
+        case controlExecutionMode, controlPlannerModel, controlPlannerCloudConsentProvider
         case selectedCloudProviderId, selectedCloudModelId, selectedCloudCleanupProviderId, selectedCloudCleanupModelId
         case selectedLocalSlmModelId, selectedLocalAsrModelId
     }
@@ -471,6 +472,11 @@ public struct SaysoSettings: Codable, Equatable, Sendable {
         byokConsentGranted = decoded(Bool.self, .byokConsentGranted, fallback: cloudConsentGranted)
         voiceEditCloudConsent = decoded(Bool.self, .voiceEditCloudConsent, fallback: voiceEditCloudConsent)
         desktopControlEnabled = decoded(Bool.self, .desktopControlEnabled, fallback: desktopControlEnabled)
+        if values.contains(.controlExecutionMode) {
+            controlExecutionMode = decoded(ControlExecutionMode.self, .controlExecutionMode, fallback: .dryRun)
+        } else if desktopControlEnabled {
+            controlExecutionMode = .drive
+        }
         if values.contains(.controlPlannerModel) {
             // A malformed value must fail planner selection instead of implicitly choosing Jev.
             controlPlannerModel = (try? values.decode(String.self, forKey: .controlPlannerModel)) ?? ""

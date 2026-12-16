@@ -9,6 +9,7 @@ public final class ControlRunEngine {
         public let recentActions: [JevCycleRecentAction]
         public let installedApplications: [InstalledDesktopApplication]
         public let previous: String?
+        public let mode: ControlExecutionMode
     }
 
     public typealias PlanResult = (plan: JevCyclePlan, alternatives: [String])
@@ -31,6 +32,8 @@ public final class ControlRunEngine {
     private var cycle: JevControlRunState
     private let installedApplications: [InstalledDesktopApplication]
     private let isTryNow: Bool
+    private let mode: ControlExecutionMode
+    private var previewsOnly: Bool { mode == .dryRun || mode == .guide }
     private let calculatorTask: CalculatorControlTask?
     private let session: ControlSession
     private let plan: Planner
@@ -55,6 +58,7 @@ public final class ControlRunEngine {
     private let pause: (Duration) async throws -> Void
     private let onStatus: (String) -> Void
     private let onPlanned: (String) -> Void
+    private let onGuideHint: (String) throws -> Void
     private let audit: ControlAuditStore?
     private typealias GroundedPlan = (plan: JevCyclePlan, alternatives: [String], fingerprint: String?)
     private var plannerTask: Task<GroundedPlan, Error>?
@@ -77,6 +81,7 @@ public final class ControlRunEngine {
         cycle: JevControlRunState,
         installedApplications: [InstalledDesktopApplication] = [],
         isTryNow: Bool = false,
+        mode: ControlExecutionMode = .dryRun,
         limits: ControlSessionLimits = .init(),
         plan: @escaping Planner,
         streamPlan: StreamPlanner? = nil,
@@ -85,11 +90,13 @@ public final class ControlRunEngine {
         pause: @escaping (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
         onStatus: @escaping (String) -> Void = { _ in },
         onPlanned: @escaping (String) -> Void = { _ in },
+        onGuideHint: @escaping (String) throws -> Void = { _ in },
         audit: ControlAuditStore? = nil
     ) throws {
         self.cycle = cycle
         self.installedApplications = installedApplications
         self.isTryNow = isTryNow
+        self.mode = mode
         calculatorTask = try Self.validatedCalculatorTask(for: cycle, limits: limits)
         session = ControlSession(limits: limits)
         self.plan = plan
@@ -99,6 +106,7 @@ public final class ControlRunEngine {
         self.pause = pause
         self.onStatus = onStatus
         self.onPlanned = onPlanned
+        self.onGuideHint = onGuideHint
         self.audit = audit
     }
 
@@ -189,6 +197,7 @@ public final class ControlRunEngine {
                 var calculatorFingerprint: String?
                 var reviewedFingerprint: String?
                 var plannedFingerprint: String?
+                var previewFingerprint: String?
                 var isExplicitFolder = false
                 if let carried = approved {
                     step = carried.step
@@ -202,6 +211,7 @@ public final class ControlRunEngine {
                     var (snapshot, bundleIdentifier) = try capture()
                     try checkCancellation()
                     guard generation == takeoverGeneration else { continue nextStep }
+                    guard !snapshot.isProtected else { throw SaysoError.protectedTarget }
                     if let task = calculatorTask, bundleIdentifier == ControlTryNowPolicy.calculatorBundleIdentifier {
                         if nextCalculatorCommandIndex >= task.commands.count {
                             guard task.resultIsVisible(in: snapshot.observations) else {
@@ -224,6 +234,7 @@ public final class ControlRunEngine {
                                 (snapshot, bundleIdentifier) = try capture()
                                 try checkCancellation()
                                 guard generation == takeoverGeneration else { continue nextStep }
+                                guard !snapshot.isProtected else { throw SaysoError.protectedTarget }
                                 guard bundleIdentifier == ControlTryNowPolicy.calculatorBundleIdentifier else {
                                     throw SaysoError.staleTarget
                                 }
@@ -254,13 +265,16 @@ public final class ControlRunEngine {
                     } else {
                         let result = try await planFresh(.init(
                             goal: cycle.goal, snapshot: snapshot, recentActions: cycle.recentActions,
-                            installedApplications: installedApplications, previous: previous
+                            installedApplications: installedApplications, previous: previous, mode: mode
                         ), bundleIdentifier: bundleIdentifier, generation: generation)
                         try checkCancellation()
                         guard let result, generation == takeoverGeneration else { continue nextStep }
                         switch result.plan {
                         case .done:
-                            return await complete("Control completed")
+                            switch mode {
+                            case .dryRun, .guide: return await complete("No further action suggested.")
+                            case .background, .drive: return await complete("Control completed")
+                            }
                         case .blocked:
                             let planner = streamPlan == nil ? "Jev" : "The Control planner"
                             throw SaysoError.invalidAction("\(planner) could not find a safe next action.")
@@ -313,6 +327,7 @@ public final class ControlRunEngine {
                             throw SaysoError.invalidAction("Try now refused an unexpected Jev action.")
                         }
                     }
+                    if previewsOnly { previewFingerprint = plannedFingerprint ?? snapshot.fingerprint }
                 }
                 try checkCancellation()
                 guard generation == takeoverGeneration else { continue nextStep }
@@ -339,6 +354,20 @@ public final class ControlRunEngine {
                     guard current.fingerprint == calculatorFingerprint,
                           bundleIdentifier == ControlTryNowPolicy.calculatorBundleIdentifier else {
                         throw SaysoError.staleTarget
+                    }
+                }
+                if !mode.allowsDispatch(for: step.action) {
+                    switch mode {
+                    case .dryRun, .guide:
+                        guard current.fingerprint == previewFingerprint else { throw SaysoError.staleTarget }
+                        let instruction = ControlActionPreview.instruction(
+                            for: step.action, snapshot: current, applications: installedApplications
+                        )
+                        if mode == .guide { try onGuideHint(instruction) }
+                        onPlanned(instruction)
+                        return await complete("\(mode.title): \(instruction)")
+                    case .background, .drive:
+                        throw SaysoError.invalidAction("Action unavailable in \(mode.title) mode.")
                     }
                 }
                 if assessment.verdict == .confirm, !isApproved {
@@ -444,7 +473,7 @@ public final class ControlRunEngine {
             try checkCancellation()
             let updated = PlanRequest(
                 goal: request.goal, snapshot: fresh, recentActions: cycle.recentActions,
-                installedApplications: request.installedApplications, previous: request.previous
+                installedApplications: request.installedApplications, previous: request.previous, mode: request.mode
             )
             do {
                 return (try await nextStreamStep(updated, bundleIdentifier: freshBundleIdentifier, streamPlan), [], fresh.fingerprint)
@@ -465,7 +494,7 @@ public final class ControlRunEngine {
             consumer = stream.consumer
         } else {
             discardStream()
-            consumer = ControlPlanStream(lines: try streamPlan(request))
+            consumer = ControlPlanStream(lines: try streamPlan(request), mode: request.mode)
             stream = (consumer, target)
         }
         return try await consumer.next(
@@ -496,6 +525,7 @@ public final class ControlRunEngine {
     }
 
     private func planned(_ reason: String) {
+        guard !previewsOnly else { return }
         onStatus("Planned: \(reason)")
         onPlanned(reason)
     }

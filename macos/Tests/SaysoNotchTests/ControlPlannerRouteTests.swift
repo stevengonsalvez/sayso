@@ -87,6 +87,24 @@ struct ControlPlannerRouteTests {
         #expect(desktop.executed.count == 1)
     }
 
+    @Test func backgroundAppRouteDispatchesOnlyAllowedSelection() async throws {
+        let desktop = Desktop()
+        let engine = try desktop.engine(mode: .background) { _ in
+            Self.lines(#"{"command":"select Continue","confidence":0.95}"#, Self.scroll, Self.click, Self.done)
+        }
+        #expect(await engine.run() == .finished(.failed, message: SaysoError.invalidAction("The Control planner proposed an unsupported action.").localizedDescription))
+        #expect(desktop.executed.map(\.action) == [
+            .select(elementID: desktop.elementID, expectedFingerprint: desktop.snapshot.fingerprint)
+        ])
+    }
+
+    @Test func backgroundAppRouteNeverOffersReviewForClick() async throws {
+        let desktop = Desktop()
+        let engine = try desktop.engine(mode: .background) { _ in Self.lines(Self.click, Self.done) }
+        #expect(await engine.run() == .finished(.failed, message: SaysoError.invalidAction("The Control planner proposed an unsupported action.").localizedDescription))
+        #expect(desktop.executed.isEmpty)
+    }
+
     private static let scroll = #"{"command":"scroll down","confidence":0.95}"#
     private static let click = #"{"command":"click Continue","confidence":0.95}"#
     private static let done = #"{"done":true}"#
@@ -108,11 +126,12 @@ struct ControlPlannerRouteTests {
             .init(
                 processIdentifier: 157, applicationName: "Stream Fixture", windowTitle: "Demo",
                 focusedRole: "AXWindow", focusedValue: "", isProtected: false,
-                elements: [.init(id: elementID, role: "AXButton", title: "Continue")]
+                elements: [.init(id: elementID, role: "AXRow", title: "Continue", supportsSelection: true)]
             )
         }
 
         func engine(
+            mode: ControlExecutionMode = .drive,
             model: ControlPlannerModel? = nil,
             settings: (() -> SaysoSettings)? = nil,
             provider: @escaping (Bool) -> AsyncThrowingStream<String, Error>
@@ -123,7 +142,7 @@ struct ControlPlannerRouteTests {
                 return provider(consent)
             }
             return try ControlRunEngine(
-                cycle: .init(goal: "Use the fixture"),
+                cycle: .init(goal: "Use the fixture"), mode: mode,
                 plan: { _ in
                     Issue.record("Selected external planner fell back to typed Jev.")
                     return (.blocked, [])

@@ -14,7 +14,7 @@ struct ControlSafetyTests {
         #expect(decision.rule == .unsafeText)
         #expect(decision.refusal(approved: true) != nil)
         await #expect(throws: SaysoError.invalidAction("Control safety policy denied this action")) {
-            _ = try await AXDesktopController().execute(step, approved: true)
+            _ = try await AXDesktopController().execute(step, approved: true, mode: .drive)
         }
     }
 

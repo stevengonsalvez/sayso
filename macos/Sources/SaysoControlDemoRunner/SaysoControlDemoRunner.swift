@@ -70,14 +70,16 @@ struct SaysoControlDemoRunner {
         guard ready else { throw SaysoError.unavailable("Fixture ready state") }
         try screenshot(pid: process.processIdentifier, to: output.appendingPathComponent("before.png"))
 
+        let mode: ControlExecutionMode = .drive
         let engine = try ControlRunEngine(
             cycle: JevControlRunState(goal: "Complete fixture task"),
+            mode: mode,
             plan: { request in (try FixtureDemoPlanner.plan(snapshot: request.snapshot), []) },
             capture: { (try capture(), app.bundleIdentifier) },
             execute: { step, approved, checkDispatch in
                 _ = try capture()
                 return try await controller.execute(
-                    step, approved: approved, targetApplication: app, checkDispatch: checkDispatch
+                    step, approved: approved, targetApplication: app, checkDispatch: checkDispatch, mode: mode
                 )
             }
         )

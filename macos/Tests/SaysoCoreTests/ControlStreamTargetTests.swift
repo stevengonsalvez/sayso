@@ -143,6 +143,7 @@ struct ControlStreamTargetTests {
                     name: "Fixture B", bundleIdentifier: "ai.sayso.fixture.b",
                     applicationURL: URL(fileURLWithPath: "/Fixture/Fixture B.app")
                 )],
+                mode: .drive,
                 plan: { _ in
                     Issue.record("External run fell back to typed Jev.")
                     return (.blocked, [])
