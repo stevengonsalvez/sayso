@@ -4,6 +4,7 @@ import Testing
 
 private final class Answers: @unchecked Sendable {
     var cancels = 0
+    var resumes = 0
     var confirmations: [Bool] = []
     var answeredSteps: [UUID] = []
     var choices: [String] = []
@@ -12,6 +13,7 @@ private final class Answers: @unchecked Sendable {
 private func setup() -> (SaysoModuleHost, SaysoEventBus, Answers) {
     let bus = SaysoEventBus(), answers = Answers()
     _ = bus.subscribe(ControlCancelRequested.self) { _ in answers.cancels += 1 }
+    _ = bus.subscribe(ControlResumeRequested.self) { _ in answers.resumes += 1 }
     _ = bus.subscribe(ControlConfirmationAnswered.self) {
         answers.confirmations.append($0.approved)
         answers.answeredSteps.append($0.stepID)
@@ -33,6 +35,32 @@ private func setup() -> (SaysoModuleHost, SaysoEventBus, Answers) {
 
     #expect(host.perform(actionID: "cancel", stackID: "run", moduleID: "control"))
     #expect(answers.cancels == 1)
+}
+
+@Test func pausedActivityOffersExplicitResumeAndClearsOnCancel() {
+    let (host, bus, answers) = setup()
+    let coordinator = ControlRunCoordinator(bus: bus)
+    coordinator.begin(goal: "Click the fixture")
+    let staleReview = coordinator.requestReview(reason: "Click fixture row")
+
+    coordinator.resolveElsewhere()
+    bus.publish(ControlRunPaused())
+
+    let paused = host.engine.stack.first
+    #expect(paused?.title == "Control paused")
+    #expect(paused?.interruption == .critical)
+    #expect(paused?.actions.map(\.id) == ["resume", "cancel"])
+    #expect(!host.perform(actionID: "approve-\(staleReview)", stackID: "confirmation", moduleID: "control"))
+    #expect(host.perform(actionID: "resume", stackID: "run", moduleID: "control"))
+    #expect(answers.resumes == 1)
+
+    coordinator.plan(reason: "Resuming")
+    #expect(!host.perform(actionID: "resume", stackID: "run", moduleID: "control"))
+    bus.publish(ControlRunPaused())
+    #expect(host.perform(actionID: "cancel", stackID: "run", moduleID: "control"))
+    #expect(answers.cancels == 1)
+    coordinator.end(.cancelled, message: "Control cancelled")
+    #expect(host.engine.stack.isEmpty)
 }
 
 @Test func clarificationOffersOneActionPerChoiceAndExpiresWithTheSessionRule() {

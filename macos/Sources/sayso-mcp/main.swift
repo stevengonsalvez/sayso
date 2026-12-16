@@ -39,10 +39,13 @@ private enum SaysoMCP {
             "name": AutomationCommand.stopDictation.rawValue,
             "description": "Stop Sayso Notch dictation and return its transcript.",
             "inputSchema": ["type": "object", "properties": [:]]
-        ]
+        ],
+        ["name": "observe", "description": "Request local approval, then repeat with the returned approval token to observe.", "inputSchema": ["type": "object", "properties": ["approval": ["type": "string"]], "additionalProperties": false]],
+        ["name": "act", "description": "Request local approval, then repeat with its token; action review still applies.", "inputSchema": ["type": "object", "properties": ["snapshot": ["type": "string"], "element": ["type": "string"], "action": ["type": "string", "enum": ["press", "focus"]], "approval": ["type": "string"]], "required": ["snapshot", "element", "action"], "additionalProperties": false]],
+        ["name": "run_task", "description": "Request local approval, then repeat with its token to start a task.", "inputSchema": ["type": "object", "properties": ["goal": ["type": "string"], "approval": ["type": "string"]], "required": ["goal"], "additionalProperties": false]]
     ] }
 
-    static func handle(_ line: String, client: UnixSocketAutomationClient) -> String? {
+    static func handle(_ line: String, client: UnixSocketAutomationClient, controlClient: ControlInteropClient) -> String? {
         let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         guard trimmed.utf8.count <= AutomationLimits.maxFrameBytes else {
@@ -69,15 +72,47 @@ private enum SaysoMCP {
         case "tools/list":
             return encode(result(id: id, value: ["tools": tools]))
         case "tools/call":
-            return encode(call(id: id, params: params, client: client))
+            return encode(call(id: id, params: params, client: client, controlClient: controlClient))
         default:
             return encode(error(id: id, code: -32601, message: "Method not found: \(method)."))
         }
     }
 
-    private static func call(id: Any, params: [String: Any], client: UnixSocketAutomationClient) -> [String: Any] {
-        guard let name = params["name"] as? String,
-              let command = AutomationCommand(rawValue: name) else {
+    private static func call(id: Any, params: [String: Any], client: UnixSocketAutomationClient, controlClient: ControlInteropClient) -> [String: Any] {
+        guard let name = params["name"] as? String else {
+            return error(id: id, code: -32602, message: "Unknown tool.")
+        }
+        if ["observe", "act", "run_task"].contains(name) {
+            guard params["arguments"] == nil || params["arguments"] is [String: Any] else {
+                return error(id: id, code: -32602, message: "Invalid Control arguments.")
+            }
+            let arguments = params["arguments"] as? [String: Any] ?? [:]
+            var request = arguments
+            guard request["v"] == nil, request["op"] == nil else {
+                return error(id: id, code: -32602, message: "Invalid Control arguments.")
+            }
+            request["v"] = 1
+            request["op"] = name
+            do {
+                let data = try JSONSerialization.data(withJSONObject: request)
+                var validation = request
+                if let token = validation.removeValue(forKey: "approval") {
+                    guard let token = token as? String, UUID(uuidString: token) != nil else {
+                        return error(id: id, code: -32602, message: "Invalid approval token.")
+                    }
+                }
+                _ = try ControlInteropRequest.decode(JSONSerialization.data(withJSONObject: validation))
+                let response = try controlClient.send(data)
+                guard let object = try JSONSerialization.jsonObject(with: response) as? [String: Any] else {
+                    throw SaysoError.invalidAction("Invalid Control response")
+                }
+                return result(id: id, value: ["content": [["type": "text", "text": String(decoding: response, as: UTF8.self)]],
+                                              "structuredContent": object, "isError": object["error"] != nil])
+            } catch {
+                return result(id: id, value: ["content": [["type": "text", "text": "Control request unavailable or invalid."]], "isError": true])
+            }
+        }
+        guard let command = AutomationCommand(rawValue: name) else {
             return error(id: id, code: -32602, message: "Unknown tool.")
         }
         let arguments = params["arguments"] as? [String: Any] ?? [:]
@@ -143,8 +178,13 @@ private enum SaysoMCP {
 }
 
 let client = UnixSocketAutomationClient(socketPath: SaysoAutomationEndpoint.socketPath)
+#if DEBUG
+let controlClient = ControlInteropClient(socketPath: ProcessInfo.processInfo.environment["SAYSO_MCP_TEST_SOCKET"] ?? ControlInteropEndpoint.socketPath)
+#else
+let controlClient = ControlInteropClient()
+#endif
 while let line = readLine() {
-    if let response = SaysoMCP.handle(line, client: client) {
+    if let response = SaysoMCP.handle(line, client: client, controlClient: controlClient) {
         fputs(response, stdout)
         fputc(10, stdout)
         fflush(stdout)

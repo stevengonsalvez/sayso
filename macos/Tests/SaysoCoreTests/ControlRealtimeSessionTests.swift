@@ -28,6 +28,24 @@ struct ControlRealtimeSessionTests {
     }
 
     @MainActor
+    @Test func readySessionSurvivesHandshakeDeadline() async throws {
+        let socket = FixtureRealtimeSocket()
+        let realtime = OpenAIControlRealtimeSession(socket: socket, handshakeLimit: .milliseconds(20))
+        var ready = false
+        var failure: String?
+        socket.event(#"{"type":"session.updated"}"#)
+        realtime.start(onReady: { ready = true }, onProposal: { _ in }, onFeedback: { _ in }, onEnd: { failure = $0 })
+        defer { realtime.stop() }
+
+        try await waitUntil { ready }
+        try await Task.sleep(for: .milliseconds(60))
+        realtime.audioSink(Data([0, 1]))
+        try await waitUntil { socket.count("input_audio_buffer.append") == 1 }
+        #expect(socket.closes == 0)
+        #expect(failure == nil)
+    }
+
+    @MainActor
     @Test func repeatedToolCallEndsSessionWithoutASecondProposal() async throws {
         let socket = FixtureRealtimeSocket()
         let realtime = OpenAIControlRealtimeSession(socket: socket)

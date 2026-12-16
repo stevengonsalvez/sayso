@@ -3,6 +3,11 @@ import Foundation
 public struct ControlRealtimeProposal: Equatable, Sendable {
     public let id: String
     public let goal: String
+
+    package init(id: String, goal: String) {
+        self.id = id
+        self.goal = goal
+    }
 }
 
 public enum ControlRealtimeTaskResult: String, Sendable {

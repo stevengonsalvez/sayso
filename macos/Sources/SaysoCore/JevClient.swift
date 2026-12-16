@@ -78,8 +78,9 @@ public struct JevDecision: Decodable, Sendable {
     }
 
     public func choice(_ head: String) -> (id: String, probability: Double, confidence: Double)? {
-        guard let answer = answers[head], answer.type == "choice", let id = answer.choice else { return nil }
-        return (id, answer.probabilities?[id] ?? 0, answer.confidence ?? 0)
+        guard let answer = answers[head], answer.type == "choice", let id = answer.choice,
+              let confidence = answer.confidence, confidence.isFinite, (0...1).contains(confidence) else { return nil }
+        return (id, answer.probabilities?[id] ?? 0, confidence)
     }
 
     public func noul(_ head: String) -> Double { answers[head]?.noul ?? 0 }
