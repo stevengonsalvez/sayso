@@ -1335,14 +1335,14 @@ public final class AXDesktopController: @unchecked Sendable {
         }
         let decision = try await assess(before, bundleIdentifier: bundleIdentifier, checkReview: true)
         try checkDispatch()
-        func revalidate(_ fingerprint: String) throws {
+        @MainActor func revalidate(_ fingerprint: String) throws {
             try checkDispatch()
             guard !target.isTerminated, before.fingerprint == fingerprint else { throw SaysoError.staleTarget }
             _ = try verify(before, targetApplication: target)
             try checkDispatch()
         }
 
-        func revalidateAfterFocusChange() throws {
+        @MainActor func revalidateAfterFocusChange() throws {
             try checkDispatch()
             guard !target.isTerminated else { throw SaysoError.staleTarget }
             let current = try capture(application: target)
@@ -1399,7 +1399,8 @@ public final class AXDesktopController: @unchecked Sendable {
     private func dispatch(
         _ step: ControlPlanStep, approved: Bool, target: NSRunningApplication, mode: ControlExecutionMode,
         before: DesktopSnapshot, decision: ControlSafetyDecision, virtualKey: CGKeyCode?,
-        revalidate: (String) throws -> Void, revalidateAfterFocusChange: () throws -> Void,
+        revalidate: @MainActor (String) throws -> Void,
+        revalidateAfterFocusChange: @MainActor () throws -> Void,
         checkDispatch: ControlRunEngine.DispatchCheck, checkPointerInput: ControlRunEngine.DispatchCheck?
     ) async throws -> ControlAuditEntry {
         var targetProcessIdentifier: Int32?
@@ -1409,7 +1410,7 @@ public final class AXDesktopController: @unchecked Sendable {
         var directObservation: ActionObservation?
         var executionMethod: ControlExecutionMethod = .unspecified
 
-        func type(_ text: String, into element: DesktopElement?, fingerprint: String) async throws {
+        @MainActor func type(_ text: String, into element: DesktopElement?, fingerprint: String) async throws {
             let (method, effect) = try await candidateCapture.routeText(
                 text, element: element, application: target,
                 expectedRole: element?.role ?? before.focusedRole,

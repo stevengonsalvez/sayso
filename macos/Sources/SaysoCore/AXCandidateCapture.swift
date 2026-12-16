@@ -104,8 +104,10 @@ extension AXCandidateCapture {
     @MainActor
     func routeText(
         _ text: String, element: DesktopElement?, application: NSRunningApplication, expectedRole: String, expectedTitle: String?,
-        mode: ControlExecutionMode, revalidate: () throws -> Void, checkDispatch: ControlRunEngine.DispatchCheck,
-        prepareDriveFocus: () async throws -> Void, revalidateAfterFocus: () throws -> Void
+        mode: ControlExecutionMode, revalidate: @MainActor () throws -> Void,
+        checkDispatch: ControlRunEngine.DispatchCheck,
+        prepareDriveFocus: @MainActor () async throws -> Void,
+        revalidateAfterFocus: @MainActor () throws -> Void
     ) async throws -> (ControlExecutionMethod, ControlEffect) {
         guard !text.isEmpty, text.utf8.prefix(16_385).count <= 16_384 else {
             throw SaysoError.invalidAction("Text input must be 1 to 16,384 UTF-8 bytes")
@@ -278,7 +280,7 @@ extension AXCandidateCapture {
     @MainActor
     func scrollWithAX(
         lines: Int, application: NSRunningApplication,
-        revalidate: () throws -> Void, checkDispatch: ControlRunEngine.DispatchCheck
+        revalidate: @MainActor () throws -> Void, checkDispatch: ControlRunEngine.DispatchCheck
     ) async throws -> ControlActionEvents.AXDelivery {
         let pid = application.processIdentifier
         let root = AXUIElementCreateApplication(pid)
@@ -323,7 +325,7 @@ extension AXCandidateCapture {
     func routeClick(
         _ id: DesktopCandidateID, application: NSRunningApplication, expectedTitle: String? = nil,
         mode: ControlExecutionMode, approved: Bool,
-        checkPointerInput: ControlRunEngine.DispatchCheck?, revalidate: () throws -> Void
+        checkPointerInput: ControlRunEngine.DispatchCheck?, revalidate: @MainActor () throws -> Void
     ) async throws -> (ControlExecutionMethod, ControlEffect) {
         let target = try pointerTarget(id, application: application)
         let root = AXUIElementCreateSystemWide()
@@ -380,7 +382,7 @@ extension AXCandidateCapture {
         source: DesktopCandidateID, destination: DesktopCandidateID,
         application: NSRunningApplication, mode: ControlExecutionMode, approved: Bool,
         checkPointerInput: ControlRunEngine.DispatchCheck?,
-        beforeDown: () throws -> Void, afterDown: () throws -> Void
+        beforeDown: @MainActor () throws -> Void, afterDown: @MainActor () throws -> Void
     ) async throws -> Bool {
         try ControlActionEvents.requireReviewedPointer(mode: mode, approved: approved)
         guard source != destination, let checkPointerInput else { throw SaysoError.staleTarget }
