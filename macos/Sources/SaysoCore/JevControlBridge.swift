@@ -84,20 +84,39 @@ public enum JevControlBridge {
         snapshot: DesktopSnapshot,
         recentActions: [JevCycleRecentAction],
         installedApplications: [InstalledDesktopApplication],
-        previous: String? = nil
+        previous: String? = nil,
+        mode: ControlExecutionMode = .drive
     ) -> JevCycleOffer {
-        let clickCandidates = makeCandidates(from: snapshot).filter {
-            $0.id.hasPrefix("press:") || $0.id.hasPrefix("select:") || $0.id.hasPrefix("focus:")
+        let candidates = makeCandidates(from: snapshot)
+        let fingerprint = snapshot.fingerprint
+        let clickActions: [String: (String) -> DesktopAction] = [
+            "press": { .press(elementID: $0, expectedFingerprint: fingerprint) },
+            "select": { .select(elementID: $0, expectedFingerprint: fingerprint) },
+            "focus": { .focus(elementID: $0, expectedFingerprint: fingerprint) },
+        ]
+        let clickCandidates = candidates.filter {
+            let parts = $0.id.split(separator: ":", maxSplits: 1).map(String.init)
+            guard parts.count == 2, let action = clickActions[parts[0]] else { return false }
+            return mode.allowsPlanning(for: action(parts[1]))
         }
-        let inputCandidates = uniqueCandidates(clickCandidates.filter { $0.id.hasPrefix("focus:") })
+        let inputCandidates = uniqueCandidates(candidates.filter {
+            guard $0.id.hasPrefix("focus:") else { return false }
+            return mode.allowsPlanning(for: .typeInto(
+                elementID: String($0.id.dropFirst("focus:".count)), text: "", expectedFingerprint: fingerprint
+            ))
+        })
         let indexedApplications = Array(installedApplications.enumerated())
         let matchingApplications = indexedApplications.filter { containsWord(visibleName($0.element.name), in: goal) }
         let offeredApplications = matchingApplications.isEmpty ? indexedApplications : matchingApplications
-        let appCandidates = offeredApplications.prefix(maximumChoicesPerHead).map {
+        let appCandidates = offeredApplications.filter {
+            mode.allowsPlanning(for: .activateApplication(
+                bundleIdentifier: $0.element.bundleIdentifier, applicationURL: $0.element.applicationURL
+            ))
+        }.prefix(maximumChoicesPerHead).map {
             let name = visibleName($0.element.name)
             return JevCandidate(id: "open:\($0.element.bundleIdentifier)", label: "Open \(name)", detail: "Open or activate application \(name)")
         }
-        let websiteCandidates = websites(in: goal).map {
+        let websiteCandidates = websites(in: goal).filter { mode.allowsPlanning(for: .open(url: $0)) }.map {
             JevCandidate(id: "url:\($0.absoluteString)", label: $0.host ?? $0.absoluteString, detail: "Open website \($0.absoluteString)")
         }
         var heads: [String: [String: String]] = [:]
@@ -110,6 +129,15 @@ public enum JevControlBridge {
             CycleOperation.blocked.rawValue: "No offered operation can make progress.",
             CycleOperation.wait.rawValue: "Wait briefly because the needed control is still loading."
         ]
+        let directActions: [CycleOperation: DesktopAction] = [
+            .pressReturn: .key(.return, expectedFingerprint: fingerprint),
+            .pressEscape: .key(.escape, expectedFingerprint: fingerprint),
+            .scrollDown: .scroll(lines: -6, expectedFingerprint: fingerprint),
+            .scrollUp: .scroll(lines: 6, expectedFingerprint: fingerprint),
+        ]
+        for (operation, action) in directActions where !mode.allowsPlanning(for: action) {
+            operations[operation.rawValue] = nil
+        }
         if !clickCandidates.isEmpty {
             operations[CycleOperation.click.rawValue] = "Click, select, or focus the control chosen in click_target."
             heads[CycleOperation.click.targetHead!] = Dictionary(
@@ -147,10 +175,14 @@ public enum JevControlBridge {
                 uniquingKeysWith: { first, _ in first }
             )
         }
+        let clickIDs = Set(clickCandidates.map(\.id))
+        let inputIDs = Set(inputCandidates.map(\.id))
         let elements = snapshot.elements.enumerated().map { index, element in
             var supported: [String] = []
-            if element.supportsPress || element.supportsSelection { supported.append(CycleOperation.click.rawValue) }
-            if element.supportsFocus { supported.append(contentsOf: [CycleOperation.click.rawValue, CycleOperation.typeText.rawValue]) }
+            if clickActions.keys.contains(where: { clickIDs.contains("\($0):\(element.id)") }) {
+                supported.append(CycleOperation.click.rawValue)
+            }
+            if inputIDs.contains("focus:\(element.id)") { supported.append(CycleOperation.typeText.rawValue) }
             return JevCycleElement(
                 index: index + 1,
                 role: element.role,
@@ -185,7 +217,14 @@ public enum JevControlBridge {
         guard let operation = decision.choice("operation") else { throw JevDecisionError.invalidResponse }
         let finishes = decision.noul("finishes") >= 0.8
         let fingerprint = offer.snapshot.fingerprint
-        guard let cycleOperation = CycleOperation(rawValue: operation.id) else { throw JevDecisionError.invalidResponse }
+        guard let cycleOperation = CycleOperation(rawValue: operation.id), offer.operations[operation.id] != nil else {
+            throw JevDecisionError.invalidResponse
+        }
+        if let head = cycleOperation.targetHead {
+            guard let selected = decision.choice(head), offer.heads[head]?[selected.id] != nil else {
+                throw JevDecisionError.invalidResponse
+            }
+        }
         switch cycleOperation {
         case .done: return .done
         case .blocked: return .blocked
@@ -240,7 +279,8 @@ public enum JevControlBridge {
         guard let operationID = decision.choice("operation")?.id,
               let head = CycleOperation(rawValue: operationID)?.targetHead,
               let probabilities = decision.answers[head]?.probabilities else { return [] }
-        let ranked = probabilities.sorted { $0.value > $1.value }.prefix(max(1, limit))
+        let ranked = probabilities.filter { offer.heads[head]?[$0.key] != nil }
+            .sorted { $0.value > $1.value }.prefix(max(1, limit))
         return ranked.enumerated().compactMap { index, entry in
             let parts = entry.key.split(separator: ":", maxSplits: 1).map(String.init)
             guard parts.count == 2 else { return nil }

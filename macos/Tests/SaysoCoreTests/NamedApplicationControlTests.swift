@@ -213,6 +213,22 @@ private func installedApplication(
         bundleIdentifier: "ai.sayso.other-app",
         applicationURL: applicationURL
     ))
+    #expect(InstalledDesktopApplication.activationBundleURL(
+        bundleURL: applicationURL,
+        bundleIdentifier: "ai.sayso.test-app"
+    ) == applicationURL.standardizedFileURL.resolvingSymlinksInPath())
+    #expect(InstalledDesktopApplication.activationBundleURL(
+        bundleURL: applicationURL,
+        bundleIdentifier: "ai.sayso.other-app"
+    ) == nil)
+    for fileName in ["TestExecutable", "File.app"] {
+        let executableURL = root.appending(path: fileName)
+        try Data().write(to: executableURL)
+        #expect(InstalledDesktopApplication.activationBundleURL(
+            bundleURL: executableURL,
+            bundleIdentifier: "ai.sayso.test-app"
+        ) == nil)
+    }
     let replacement = ["CFBundleIdentifier": "ai.sayso.replaced-app"]
     let replacementData = try PropertyListSerialization.data(fromPropertyList: replacement, format: .xml, options: 0)
     try replacementData.write(to: contentsURL.appending(path: "Info.plist"))
