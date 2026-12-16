@@ -1414,7 +1414,7 @@ public final class AXDesktopController: @unchecked Sendable {
                 text, element: element, application: target,
                 expectedRole: element?.role ?? before.focusedRole,
                 expectedTitle: element?.title ?? before.focusedTitle, mode: mode,
-                revalidate: { try revalidate(fingerprint) },
+                revalidate: { try revalidate(fingerprint) }, checkDispatch: checkDispatch,
                 prepareDriveFocus: {
                     try revalidate(fingerprint)
                     try await Self.prepareForDispatch(checkDispatch: checkDispatch) {
@@ -1506,9 +1506,9 @@ public final class AXDesktopController: @unchecked Sendable {
             guard (-100...100).contains(lines), lines != 0 else {
                 throw SaysoError.invalidAction("Scroll counts must be 1 to 100 lines.")
             }
-            let axDelivery = try candidateCapture.scrollWithAX(lines: lines, application: target) {
-                try revalidate(fingerprint)
-            }
+            let axDelivery = try await candidateCapture.scrollWithAX(
+                lines: lines, application: target, revalidate: { try revalidate(fingerprint) }, checkDispatch: checkDispatch
+            )
             if axDelivery != .unsupported {
                 executionMethod = axDelivery == .uncertain ? .accessibilityUnconfirmed : .accessibility
                 if axDelivery == .uncertain {

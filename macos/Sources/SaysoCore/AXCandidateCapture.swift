@@ -104,7 +104,7 @@ extension AXCandidateCapture {
     @MainActor
     func routeText(
         _ text: String, element: DesktopElement?, application: NSRunningApplication, expectedRole: String, expectedTitle: String?,
-        mode: ControlExecutionMode, revalidate: () throws -> Void,
+        mode: ControlExecutionMode, revalidate: () throws -> Void, checkDispatch: ControlRunEngine.DispatchCheck,
         prepareDriveFocus: () async throws -> Void, revalidateAfterFocus: () throws -> Void
     ) async throws -> (ControlExecutionMethod, ControlEffect) {
         guard !text.isEmpty, text.utf8.prefix(16_385).count <= 16_384 else {
@@ -146,25 +146,59 @@ extension AXCandidateCapture {
             throw SaysoError.invalidAction("Target cannot accept text")
         }
 
-        func fieldValue() -> String? {
+        func isFocused() -> Bool {
+            guard let focused = copyElement(kAXFocusedUIElementAttribute as CFString, from: root) else { return false }
+            return CFEqual(field, focused)
+        }
+
+        func validateField(requireFocus: Bool) throws {
             guard !application.isTerminated,
-                  !AXCandidateCapturePolicy.isProtected(
-                    role: stringAttribute(kAXRoleAttribute as CFString, from: field) ?? "",
-                    subrole: stringAttribute(kAXSubroleAttribute as CFString, from: field) ?? ""
-                  ) else { return nil }
+                  let window, let currentWindow = copyElement(kAXFocusedWindowAttribute as CFString, from: root),
+                  CFEqual(window, currentWindow),
+                  ControlActionEvents.ownsAXElement(field, pid: application.processIdentifier),
+                  let currentRole = stringAttribute(kAXRoleAttribute as CFString, from: field), currentRole == role,
+                  boolAttribute(kAXEnabledAttribute as CFString, from: field, defaultValue: true)
+            else { throw SaysoError.staleTarget }
+            guard !AXCandidateCapturePolicy.isProtected(
+                role: currentRole, subrole: stringAttribute(kAXSubroleAttribute as CFString, from: field) ?? ""
+            ) else { throw SaysoError.protectedTarget }
+            if requireFocus {
+                guard isFocused(),
+                      mode != .drive || NSWorkspace.shared.frontmostApplication?.processIdentifier == application.processIdentifier
+                else { throw SaysoError.staleTarget }
+            }
+        }
+
+        func fieldValue() -> String? {
+            guard (try? validateField(requireFocus: false)) != nil else { return nil }
             return stringAttribute(kAXValueAttribute as CFString, from: field)
         }
 
-        let priorValue = fieldValue()
+        func selection() -> NSRange? {
+            guard let value = copyAttribute(kAXSelectedTextRangeAttribute as CFString, from: field),
+                  CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
+            var range = CFRange(location: 0, length: 0)
+            guard AXValueGetValue(value as! AXValue, .cfRange, &range),
+                  range.location >= 0, range.length >= 0, range.location <= Int.max - range.length else { return nil }
+            return NSRange(location: range.location, length: range.length)
+        }
+
         let selectedText = kAXSelectedTextAttribute as CFString
         var settable = DarwinBoolean(false)
         let capability = AXUIElementIsAttributeSettable(field, selectedText, &settable)
         if capability == .success && settable.boolValue {
             try revalidate()
+            let priorValue = fieldValue()
+            let priorSelection = selection()
+            try validateField(requireFocus: false)
+            try checkDispatch()
             let result = AXUIElementSetAttributeValue(field, selectedText, text as CFString)
             switch result {
             case .success:
-                return (.accessibility, await ControlActionEvents.observeTextField(before: priorValue, read: fieldValue))
+                let effect = await ControlActionEvents.observeTextField(
+                    before: priorValue, requested: text, selection: priorSelection, read: fieldValue
+                )
+                return (effect == .observed ? .accessibility : .accessibilityUnconfirmed, effect)
             case .cannotComplete:
                 return (.accessibilityUnconfirmed, .unknown)
             case .attributeUnsupported, .notImplemented:
@@ -189,28 +223,27 @@ extension AXCandidateCapture {
         }
         let events = try chunks.map { try ControlActionEvents.key(0, text: $0) }
         try ControlActionEvents.verifyCanPost()
-        func isFocused() -> Bool {
-            guard let focused = copyElement(kAXFocusedUIElementAttribute as CFString, from: root) else { return false }
-            return CFEqual(field, focused)
-        }
-
+        guard let window else { throw SaysoError.staleTarget }
         let mayChangeFocus = mode == .drive && element != nil
-        if mayChangeFocus && !isFocused() { try await prepareDriveFocus() }
+        if mode == .drive, NSWorkspace.shared.frontmostApplication?.processIdentifier != application.processIdentifier
+            || mayChangeFocus && !isFocused() {
+            try await prepareDriveFocus()
+        }
         try revalidate()
         try ControlActionEvents.ensureTextFocus(
             mayChange: mayChangeFocus, isFocused: isFocused, requestFocus: {
-                guard let window, let currentWindow = copyElement(kAXFocusedWindowAttribute as CFString, from: root),
+                guard let currentWindow = copyElement(kAXFocusedWindowAttribute as CFString, from: root),
                       CFEqual(window, currentWindow),
                       NSWorkspace.shared.frontmostApplication?.processIdentifier == application.processIdentifier else {
                     throw SaysoError.staleTarget
                 }
-                try Task.checkCancellation()
+                try checkDispatch()
                 guard AXUIElementSetAttributeValue(field, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success else {
                     throw SaysoError.staleTarget
                 }
             }, verifyChange: {
                 try revalidateAfterFocus()
-                guard let window, let currentWindow = copyElement(kAXFocusedWindowAttribute as CFString, from: root),
+                guard let currentWindow = copyElement(kAXFocusedWindowAttribute as CFString, from: root),
                       CFEqual(window, currentWindow),
                       NSWorkspace.shared.frontmostApplication?.processIdentifier == application.processIdentifier else {
                     throw SaysoError.staleTarget
@@ -218,22 +251,18 @@ extension AXCandidateCapture {
             }
         )
         let valueBeforeKeys = fieldValue()
-        try Task.checkCancellation()
+        let selectionBeforeKeys = selection()
         let target = ControlActionEvents.Destination.process(application.processIdentifier, window: nil)
-        for (index, pair) in events.enumerated() {
-            if Task.isCancelled {
-                if index == 0 { throw CancellationError() }
-                return (.pidEventUnconfirmed, .unknown)
-            }
-            guard !application.isTerminated, isFocused() else {
-                if index == 0 { throw SaysoError.staleTarget }
-                return (.pidEventUnconfirmed, .unknown)
-            }
-            let (down, up) = pair
-            ControlActionEvents.post(down, to: target)
-            ControlActionEvents.post(up, to: target)
-        }
-        return (.pidEvent, await ControlActionEvents.observeTextField(before: valueBeforeKeys, read: fieldValue))
+        let delivery = try await ControlActionEvents.performKeyPairs(events, to: target, revalidate: { _ in
+            try checkDispatch()
+            try validateField(requireFocus: true)
+            try checkDispatch()
+        })
+        guard delivery == .sent else { return (.pidEventUnconfirmed, .unknown) }
+        let effect = await ControlActionEvents.observeTextField(
+            before: valueBeforeKeys, requested: text, selection: selectionBeforeKeys, read: fieldValue
+        )
+        return (effect == .observed ? .pidEvent : .pidEventUnconfirmed, effect)
     }
 
     func scrollPoint(application: NSRunningApplication) throws -> CGPoint {
@@ -246,11 +275,15 @@ extension AXCandidateCapture {
         return point
     }
 
+    @MainActor
     func scrollWithAX(
-        lines: Int, application: NSRunningApplication, revalidate: () throws -> Void
-    ) throws -> ControlActionEvents.AXDelivery {
-        let root = AXUIElementCreateApplication(application.processIdentifier)
+        lines: Int, application: NSRunningApplication,
+        revalidate: () throws -> Void, checkDispatch: ControlRunEngine.DispatchCheck
+    ) async throws -> ControlActionEvents.AXDelivery {
+        let pid = application.processIdentifier
+        let root = AXUIElementCreateApplication(pid)
         guard ControlAXMessaging.applyTimeout(to: root),
+              let window = copyElement(kAXFocusedWindowAttribute as CFString, from: root),
               let focused = copyElement(kAXFocusedUIElementAttribute as CFString, from: root) else {
             return .unsupported
         }
@@ -261,8 +294,23 @@ extension AXCandidateCapture {
             if let scrollbar = copyElement(kAXVerticalScrollBarAttribute as CFString, from: node),
                ControlAXMessaging.applyTimeout(to: scrollbar),
                supportsAction(action as String, on: scrollbar) {
-                try revalidate()
-                return try ControlActionEvents.performAXSteps(abs(lines)) {
+                return try await ControlActionEvents.performAXSteps(abs(lines), revalidate: { first in
+                    try checkDispatch()
+                    if first { try revalidate() }
+                    guard !application.isTerminated,
+                          let currentWindow = copyElement(kAXFocusedWindowAttribute as CFString, from: root),
+                          CFEqual(window, currentWindow),
+                          let currentFocus = copyElement(kAXFocusedUIElementAttribute as CFString, from: root),
+                          CFEqual(focused, currentFocus),
+                          let currentScrollbar = copyElement(kAXVerticalScrollBarAttribute as CFString, from: node),
+                          CFEqual(scrollbar, currentScrollbar), ControlActionEvents.ownsAXElement(scrollbar, pid: pid),
+                          let role = stringAttribute(kAXRoleAttribute as CFString, from: currentFocus)
+                    else { throw SaysoError.staleTarget }
+                    guard !AXCandidateCapturePolicy.isProtected(
+                        role: role, subrole: stringAttribute(kAXSubroleAttribute as CFString, from: currentFocus) ?? ""
+                    ) else { throw SaysoError.protectedTarget }
+                    try checkDispatch()
+                }) {
                     AXUIElementPerformAction(scrollbar, action as CFString)
                 }
             }

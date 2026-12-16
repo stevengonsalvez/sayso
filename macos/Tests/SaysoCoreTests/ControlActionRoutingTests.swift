@@ -57,15 +57,62 @@ struct ControlActionRoutingTests {
         #expect(posts == 0)
     }
 
-    @Test func AXFallbackRequiresDefiniteUnsupportedBeforeFirstAction() throws {
-        #expect(try ControlActionEvents.performAXSteps(2) { .actionUnsupported } == .unsupported)
-        #expect(try ControlActionEvents.performAXSteps(2) { .cannotComplete } == .uncertain)
+    @Test func AXFallbackRequiresDefiniteUnsupportedBeforeFirstAction() async throws {
+        #expect(try await ControlActionEvents.performAXSteps(2, revalidate: { _ in }) { .actionUnsupported } == .unsupported)
+        #expect(try await ControlActionEvents.performAXSteps(2, revalidate: { _ in }) { .cannotComplete } == .uncertain)
         var steps = 0
-        #expect(try ControlActionEvents.performAXSteps(3) {
+        #expect(try await ControlActionEvents.performAXSteps(3, revalidate: { _ in }, pause: {}) {
             steps += 1
             return steps == 1 ? .success : .actionUnsupported
         } == .uncertain)
         #expect(steps == 2)
+    }
+
+    @Test func AXTakeoverDuringPauseStopsBeforeSecondWrite() async throws {
+        var interrupted = false
+        var writes = 0
+        let delivery = try await ControlActionEvents.performAXSteps(3, revalidate: { _ in
+            if interrupted { throw ControlRunEngine.DispatchInterrupted() }
+        }, pause: { interrupted = true }) {
+            writes += 1
+            return .success
+        }
+        #expect(delivery == .uncertain)
+        #expect(writes == 1)
+    }
+
+    @Test func keyPairTakeoverBeforeFirstSendPreservesInterrupt() async throws {
+        let pairs = [try ControlActionEvents.key(0, text: "fixture")]
+        var posted = 0
+        await #expect(throws: ControlRunEngine.DispatchInterrupted.self) {
+            try await ControlActionEvents.performKeyPairs(
+                pairs, to: .process(42, window: nil),
+                revalidate: { _ in throw ControlRunEngine.DispatchInterrupted() },
+                post: { _, _ in posted += 1 }, pause: {}
+            )
+        }
+        #expect(posted == 0)
+    }
+
+    @Test(arguments: [false, true])
+    func keyPairInterruptionStopsWithOneBalancedPair(cancelled: Bool) async throws {
+        let pairs = try ["first", "second"].map { try ControlActionEvents.key(0, text: $0) }
+        var interrupted = false
+        var posted: [CGEventType] = []
+        let route: ControlActionEvents.Destination = .process(42, window: nil)
+        let delivery = try await ControlActionEvents.performKeyPairs(
+            pairs, to: route, revalidate: { _ in
+                if interrupted { throw ControlRunEngine.DispatchInterrupted() }
+            }, post: { event, destination in
+                #expect(destination == route)
+                posted.append(event.type)
+            }, pause: {
+                if cancelled { throw CancellationError() }
+                interrupted = true
+            }
+        )
+        #expect(delivery == .uncertain)
+        #expect(posted == [.keyDown, .keyUp])
     }
 
     @Test func invalidTargetOrLostMonitorBeforeDownPostsNothing() async {
@@ -225,14 +272,33 @@ struct ControlActionRoutingTests {
     @Test func typeIntoMeasuresTheRequestedFieldEvenWithoutFocus() async {
         var fields = ["unfocused target": "original", "focus": "modified"]
         let unchanged = await ControlActionEvents.observeTextField(
-            before: "original", read: { fields["unfocused target"] }, pause: {}
+            before: "original", requested: "fixture insertion", selection: NSRange(location: 0, length: 8),
+            read: { fields["unfocused target"] }, pause: {}
         )
         #expect(unchanged == .notObserved)
         let change = await ControlActionEvents.observeTextField(
-            before: "original", read: { fields["unfocused target"] },
-            pause: { fields["unfocused target"] = "fixture insertion" }
+            before: "original", requested: "fixture insertion", selection: NSRange(location: 0, length: 8),
+            read: { fields["unfocused target"] }, pause: { fields["unfocused target"] = "fixture insertion" }
         )
         #expect(change == .observed)
+    }
+
+    @Test func textObservationRequiresTheCompleteRequestedInsertion() async {
+        let cases: [(String?, NSRange?, ControlEffect)] = [
+            ("left TEST right", NSRange(location: 5, length: 3), .observed),
+            ("left TE right", NSRange(location: 5, length: 3), .unknown),
+            ("left WRONG right", NSRange(location: 5, length: 3), .unknown),
+            ("left TESTold right", nil, .observed),
+            ("left TESTbad right", nil, .unknown),
+            ("left old right", nil, .notObserved),
+            (nil, nil, .unknown)
+        ]
+        for (after, selection, expected) in cases {
+            #expect(await ControlActionEvents.observeTextField(
+                before: "left old right", requested: "TEST", selection: selection,
+                read: { after }, pause: {}
+            ) == expected)
+        }
     }
 
     @Test func dragCanContinueAfterMouseDownMovesFocusWithinTheSameSurface() throws {

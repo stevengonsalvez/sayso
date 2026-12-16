@@ -14,22 +14,56 @@ enum ControlActionEvents {
         case sent, unsupported, uncertain
     }
 
-    static func performAXSteps(_ count: Int, action: () -> AXError) throws -> AXDelivery {
+    private static func performInputSteps(
+        _ count: Int, revalidate: (Bool) throws -> Void, pause: () async throws -> Void,
+        isolation: isolated (any Actor)? = #isolation, send: (Int) -> AXDelivery
+    ) async throws -> AXDelivery {
         for index in 0..<count {
-            if Task.isCancelled {
-                if index == 0 { throw CancellationError() }
+            do {
+                if index > 0 { try await pause() }
+                try revalidate(index == 0)
+                try Task.checkCancellation()
+            } catch {
+                if index == 0 { throw error }
                 return .uncertain
             }
-            switch action() {
-            case .success:
-                continue
-            case .actionUnsupported, .notImplemented:
-                return index == 0 ? .unsupported : .uncertain
-            default:
-                return .uncertain
+            switch send(index) {
+            case .sent: continue
+            case .unsupported: return index == 0 ? .unsupported : .uncertain
+            case .uncertain: return .uncertain
             }
         }
         return .sent
+    }
+
+    static func performAXSteps(
+        _ count: Int, revalidate: (Bool) throws -> Void,
+        isolation: isolated (any Actor)? = #isolation,
+        pause: () async throws -> Void = { try await Task.sleep(for: .milliseconds(4)) },
+        action: () -> AXError
+    ) async throws -> AXDelivery {
+        try await performInputSteps(count, revalidate: revalidate, pause: pause) { _ in
+            switch action() {
+            case .success: .sent
+            case .actionUnsupported, .notImplemented: .unsupported
+            default: .uncertain
+            }
+        }
+    }
+
+    static func performKeyPairs(
+        _ pairs: [(CGEvent, CGEvent)], to destination: Destination,
+        revalidate: (Bool) throws -> Void, post send: (CGEvent, Destination) -> Void = post,
+        isolation: isolated (any Actor)? = #isolation,
+        pause: () async throws -> Void = { try await Task.sleep(for: .milliseconds(4)) }
+    ) async throws -> AXDelivery {
+        // Suspend between pairs so the main run loop can service the input tap.
+        try await performInputSteps(pairs.count, revalidate: revalidate, pause: pause) { index in
+            let (down, up) = pairs[index]
+            send(down, destination)
+            send(up, destination)
+            return .sent
+        }
     }
 
     static func requireReviewedPointer(mode: ControlExecutionMode, approved: Bool) throws {
@@ -124,23 +158,51 @@ enum ControlActionEvents {
     }
 
     static func observeTextField(
-        before: String?, read: () -> String?,
+        before: String?, requested: String, selection: NSRange?, read: () -> String?,
         isolation: isolated (any Actor)? = #isolation,
         pause: () async throws -> Void = { try await Task.sleep(for: .milliseconds(40)) }
     ) async -> ControlEffect {
-        guard let before else { return .unknown }
+        guard let before, !requested.isEmpty else { return .unknown }
+        let expected: String?
+        if let selection {
+            guard let range = Range(selection, in: before) else { return .unknown }
+            expected = before.replacingCharacters(in: range, with: requested)
+        } else {
+            expected = nil
+        }
+
         var readValue = false
+        var sawMismatch = false
         for index in 0..<5 {
             if index > 0 {
                 do { try await pause() }
                 catch { return .unknown }
             }
-            if let current = read() {
-                if current != before { return .observed }
-                readValue = true
+            guard let current = read() else { continue }
+            readValue = true
+            guard !current.utf16.elementsEqual(before.utf16) else { continue }
+            if let expected {
+                if current.utf16.elementsEqual(expected.utf16) { return .observed }
+            } else if confirmsInsertion(requested, into: before, after: current) {
+                return .observed
             }
+            sawMismatch = true
         }
-        return readValue ? .notObserved : .unknown
+        return readValue && !sawMismatch ? .notObserved : .unknown
+    }
+
+    private static func confirmsInsertion(_ requested: String, into before: String, after: String) -> Bool {
+        let baseline = before.utf16
+        let current = after.utf16
+        let length = requested.utf16.count
+        guard current.count == baseline.count + length else { return false }
+        let prefix = zip(baseline, current).prefix(while: { $0.0 == $0.1 }).count
+        let suffix = zip(baseline.reversed(), current.reversed()).prefix(while: { $0.0 == $0.1 }).count
+        let first = baseline.count - suffix
+        guard first <= prefix else { return false }
+        return (after as NSString).range(
+            of: requested, options: .literal, range: NSRange(location: first, length: prefix - first + length)
+        ).location != NSNotFound
     }
 
     static func reviewedDrag(
