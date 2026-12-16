@@ -35,8 +35,4 @@ public enum ControlExecutionMode: String, Codable, CaseIterable, Sendable {
         }
     }
 
-    func requiresReview(for step: ControlPlanStep) -> Bool {
-        if self == .background, case .press = step.action { return true }
-        return ControlPolicy.requiresConfirmation(step)
-    }
 }
