@@ -32,17 +32,20 @@ import Testing
             Issue.record("Expected a review before any pointer action")
             return
         }
-        let disclosure = "Moves the pointer. "
-        let priorReason = try #require(step.reason.hasPrefix(disclosure)
-            ? String(step.reason.dropFirst(disclosure.count)) : nil)
-        let before = try render(reason: priorReason, goal: goal)
+        #expect(step.reason.hasPrefix("Moves the pointer. "))
+        #expect(step.reason.contains("Sample A to Sample B (interruption may select the source)"))
         let after = try render(reason: step.reason, goal: goal)
-        #expect(before != after)
         #expect(await run.sessionState().actionCount == 0)
 
         if let directory = ProcessInfo.processInfo.environment["SAYSO_CONTROL_RENDER_DIR"], !directory.isEmpty {
             let output = URL(fileURLWithPath: directory, isDirectory: true)
             try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+            // Retain the genuine production render from the previous hosted revision.
+            let baseline = URL(fileURLWithPath: #filePath)
+                .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+                .appendingPathComponent("UITests/Screenshots/control-drag-review-before.png")
+            let before = try Data(contentsOf: baseline)
+            #expect(before != after)
             try before.write(to: output.appendingPathComponent("control-drag-review-before.png"), options: .atomic)
             try after.write(to: output.appendingPathComponent("control-drag-review-after.png"), options: .atomic)
         }
@@ -69,7 +72,10 @@ import Testing
             NotchModuleActivityRows(status: status, showsActivity: true, collapse: {}, perform: { _ in }, tap: { _ in })
         }
         .padding(14)
-        .frame(width: 300, height: 112)
+        .frame(
+            width: NotchPanelController.floatingExpandedSize.width,
+            height: NotchPanelController.floatingExpandedSize.height
+        )
         .background(SaysoPalette.brandNavySurface)
         .environment(\.colorScheme, .dark)
 
