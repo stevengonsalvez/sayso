@@ -458,7 +458,6 @@ public final class ControlRunEngine {
         _ request: PlanRequest, bundleIdentifier: String?, _ streamPlan: StreamPlanner
     ) async throws -> JevCyclePlan {
         try checkCancellation()
-        try checkCancellation()
         guard !request.snapshot.isProtected else { throw SaysoError.protectedTarget }
         let target = StreamTarget(request.snapshot, bundleIdentifier: bundleIdentifier)
         let consumer: ControlPlanStream

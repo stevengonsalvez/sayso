@@ -262,6 +262,7 @@ public final class AXCandidateCapture: @unchecked Sendable {
         try checkDispatch()
         try postPointerMove(to: centre)
         try await Task.sleep(for: .milliseconds(50))
+        try checkDispatch()
 
         guard expectedTitle == nil || title(for: target.element) == expectedTitle else {
             throw SaysoError.staleTarget

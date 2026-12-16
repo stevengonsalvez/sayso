@@ -1252,19 +1252,22 @@ public final class AXDesktopController: @unchecked Sendable {
             virtualKey = nil
         }
         let bundleIdentifier = target.bundleIdentifier
-        var before = try await captureForDispatch(application: target)
-        try checkDispatch()
+        var before = try await Self.prepareForDispatch(checkDispatch: checkDispatch) {
+            try await captureForDispatch(application: target)
+        }
         var decision = try await assess(before, bundleIdentifier: bundleIdentifier, checkReview: true)
         try checkDispatch()
         if ControlPolicy.requiresActiveTarget(for: step.action) {
-            try await activateInteractionTarget(
-                processIdentifier: before.processIdentifier,
-                applicationName: before.applicationName,
-                checkDispatch: checkDispatch
-            )
-            try checkDispatch()
-            let current = try await captureForDispatch(application: target)
-            try checkDispatch()
+            try await Self.prepareForDispatch(checkDispatch: checkDispatch) {
+                try await activateInteractionTarget(
+                    processIdentifier: before.processIdentifier,
+                    applicationName: before.applicationName,
+                    checkDispatch: checkDispatch
+                )
+            }
+            let current = try await Self.prepareForDispatch(checkDispatch: checkDispatch) {
+                try await captureForDispatch(application: target)
+            }
             guard current.processIdentifier == before.processIdentifier else { throw SaysoError.staleTarget }
             decision = try await assess(current, bundleIdentifier: bundleIdentifier, checkReview: true)
             before = current
@@ -1283,6 +1286,23 @@ public final class AXDesktopController: @unchecked Sendable {
             await audit?.append(.init(step: step, decision: decision, dispatchFailed: true))
             throw error
         }
+    }
+
+    // A stale preflight result must not outrank takeover. Writes stay outside this boundary.
+    @MainActor
+    static func prepareForDispatch<Result: Sendable>(
+        checkDispatch: ControlRunEngine.DispatchCheck, _ prepare: @MainActor () async throws -> Result
+    ) async throws -> Result {
+        try checkDispatch()
+        let result: Result
+        do {
+            result = try await prepare()
+        } catch {
+            try checkDispatch()
+            throw error
+        }
+        try checkDispatch()
+        return result
     }
 
     @MainActor
@@ -1548,7 +1568,9 @@ public final class AXDesktopController: @unchecked Sendable {
             throw SaysoError.staleTarget
         }
         try checkDispatch()
-        guard await activate(target) else {
+        let activated = await activate(target)
+        try checkDispatch()
+        guard activated else {
             throw SaysoError.unavailable("Activate \(applicationName)")
         }
         guard try await observesActivation(of: processIdentifier) else {

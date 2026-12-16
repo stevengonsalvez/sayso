@@ -359,6 +359,28 @@ struct ControlRunEngineTests {
         #expect(desktop.executed.count == 1)
     }
 
+    @Test func takeoverTakesPrecedenceOverStalePreflightFailure() async throws {
+        let desktop = Desktop()
+        desktop.decide = { _ in (.execute(self.click(), finishes: true), []) }
+        let run = try desktop.engine(goal: "Click the fixture")
+        let original = try #require(await offerReview(run))
+        desktop.beforeDispatch = { [weak run] in
+            await Task.yield()
+            #expect(run?.pauseForUserTakeover() == true)
+            throw SaysoError.staleTarget
+        }
+
+        #expect(await run.run(approving: original.id) == .paused)
+        #expect(desktop.executed.isEmpty)
+        #expect(await run.sessionState().actionCount == 0)
+        desktop.beforeDispatch = {}
+        #expect(run.resumeAfterUserTakeover())
+        let fresh = try #require(await offerReview(run))
+        #expect(fresh.id != original.id)
+        #expect(await run.run(approving: original.id) == .unchanged)
+        #expect(desktop.executed.isEmpty)
+    }
+
     @Test func takeoverBeforeCalculatorClearDispatchKeepsClearFirstOnResume() async throws {
         let desktop = Desktop()
         let titles = ["Clear", "2", "Multiply", "3", "Equals"]
@@ -413,7 +435,8 @@ struct ControlRunEngineTests {
         #expect(state.consecutiveNoEffectCount == 2)
     }
 
-    @Test func ambiguousAXWriteStopsWithoutRetryOrReplan() async throws {
+    @Test(arguments: [false, true])
+    func ambiguousAXWriteStopsWithoutRetryOrReplan(takeover: Bool) async throws {
         let desktop = Desktop()
         let snapshot = Desktop.snapshot(elements: [.init(id: "fixture", role: "AXButton", title: "Send")])
         desktop.read = { (snapshot, nil) }
@@ -421,18 +444,19 @@ struct ControlRunEngineTests {
                                     confidence: 0.9, reason: "Press fixture", candidateTitle: "Continue")
         desktop.decide = { _ in (.execute(press, finishes: false), []) }
         var writes = 0
-        desktop.afterExecute = {
+        let run = try desktop.engine(goal: "Press the fixture")
+        desktop.afterExecute = { [weak run] in
+            if takeover { #expect(run?.pauseForUserTakeover() == true) }
             try ControlAXMessaging.write(settingTimeout: true, rejection: "Visible control rejected click") {
                 writes += 1
                 return .cannotComplete
             }
         }
-        let run = try desktop.engine(goal: "Press the fixture")
-
         let review = try #require(await offerReview(run))
         #expect(writes == 0)
         let message = ControlAXMessaging.WriteError.unconfirmed.localizedDescription
         #expect(await run.run(approving: review.id) == .finished(.failed, message: message))
+        #expect(!run.resumeAfterUserTakeover())
         #expect(await run.run() == .finished(.failed, message: message))
         #expect(desktop.requests.count == 1)
         #expect(writes == 1)
@@ -547,7 +571,7 @@ private final class Desktop {
     var effect: ControlEffect = .observed
     var decide: ControlRunEngine.Planner = { _ in (.done, []) }
     var read: ControlRunEngine.Capture = { (Desktop.snapshot(), nil) }
-    var beforeDispatch: () async -> Void = {}
+    var beforeDispatch: @MainActor () async throws -> Void = {}
     var afterExecute: () async throws -> Void = {}
 
     static func snapshot(elements: [DesktopElement] = [], observations: [String] = []) -> DesktopSnapshot {
@@ -564,8 +588,9 @@ private final class Desktop {
             },
             capture: { try self.read() },
             execute: { step, approved, checkDispatch in
-                await self.beforeDispatch()
-                try checkDispatch()
+                try await AXDesktopController.prepareForDispatch(checkDispatch: checkDispatch) {
+                    try await self.beforeDispatch()
+                }
                 self.executed.append((step, approved))
                 try await self.afterExecute()
                 let entry = ControlAuditEntry(
