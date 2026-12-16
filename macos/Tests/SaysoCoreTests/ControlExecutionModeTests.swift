@@ -33,6 +33,41 @@ struct ControlExecutionModeTests {
         #expect(ControlTryNowPolicy.supportsExecutionMode(mode) == (mode != .background))
     }
 
+    @Test func backgroundOffersOnlyGroundedSelection() throws {
+        let snapshot = DesktopSnapshot(
+            processIdentifier: 42, applicationName: "Fixture", windowTitle: "Fixture window",
+            focusedRole: "", focusedValue: "", isProtected: false,
+            elements: [
+                .init(id: "row", role: "AXRow", title: "Fixture Row", supportsSelection: true),
+                .init(id: "field", role: "AXTextField", title: "Fixture Field", supportsPress: false, supportsFocus: true),
+            ]
+        )
+        let apps = [InstalledDesktopApplication(
+            name: "Fixture App", bundleIdentifier: "test.fixture",
+            applicationURL: URL(fileURLWithPath: "/Applications/Fixture.app")
+        )]
+        let goal = "Select Fixture Row and open https://example.com"
+        let jev = JevControlBridge.makeCycleOffer(
+            goal: goal, snapshot: snapshot, recentActions: [], installedApplications: apps, mode: .background
+        )
+        #expect(Set(jev.operations.keys) == ["CLICK", "DONE", "BLOCKED", "WAIT"])
+        #expect(jev.heads == ["click_target": ["select:row": "Select Fixture Row row (AXRow)"]])
+        #expect(jev.state.available.apps.isEmpty && jev.state.available.sites.isEmpty)
+        #expect(jev.state.elements.map(\.operations) == [["CLICK"], []])
+        let unoffered = Data(#"{"answers":{"operation":{"type":"choice","choice":"CLICK","confidence":0.99},"click_target":{"type":"choice","choice":"press:row","confidence":0.99}}}"#.utf8)
+        let decision = try JSONDecoder().decode(JevDecision.self, from: unoffered)
+        #expect(throws: JevDecisionError.self) {
+            try JevControlBridge.planCycleStep(from: decision, offer: jev)
+        }
+
+        let model = ControlModelOffer(goal: goal, snapshot: snapshot, applications: apps, mode: .background)
+        #expect(model.commands == ["select Fixture Row"])
+        for mode in [ControlExecutionMode.dryRun, .guide, .drive] {
+            let preview = ControlModelOffer(goal: goal, snapshot: snapshot, applications: apps, mode: mode)
+            #expect(preview.commands.contains("scroll down"))
+        }
+    }
+
     @Test(arguments: [ControlExecutionMode.dryRun, .guide])
     func previewModesNeverDispatchOrOfferApproval(mode: ControlExecutionMode) async throws {
         let fixture = Fixture()
@@ -86,6 +121,7 @@ struct ControlExecutionModeTests {
     @Test func backgroundRefusesInputAndActivationBeforeDispatch() async throws {
         let fixture = Fixture()
         let url = URL(fileURLWithPath: "/Applications/Fixture.app")
+        let webURL = try #require(URL(string: "https://example.invalid"))
         let unsupported: [DesktopAction] = [
             .press(elementID: "row", expectedFingerprint: "fixture"),
             .clickAt(elementID: "row", expectedFingerprint: "fixture"),
@@ -94,7 +130,7 @@ struct ControlExecutionModeTests {
             .typeInto(elementID: "row", text: "fixture", expectedFingerprint: "fixture"),
             .scroll(lines: 1, expectedFingerprint: "fixture"),
             .key(.tab, expectedFingerprint: "fixture"),
-            .open(url: url),
+            .open(url: webURL),
             .openFolder(url: url),
             .activate(bundleIdentifier: "test.fixture"),
             .activateApplication(bundleIdentifier: "test.fixture", applicationURL: url),
@@ -112,6 +148,29 @@ struct ControlExecutionModeTests {
         #expect(fixture.dispatched.isEmpty)
     }
 
+    @Test func guideRejectsSafetyDenialBeforeOfferingHint() async throws {
+        let fixture = Fixture()
+        let url = URL(fileURLWithPath: "/tmp/fixture")
+        let run = try fixture.engine(.guide, step: Self.step(.open(url: url)))
+        let error = try #require(
+            ControlPolicy.evaluate(Self.step(.open(url: url))).refusal(approved: false)
+        )
+        #expect(await run.run() == .finished(.failed, message: error.localizedDescription))
+        #expect(fixture.hints.isEmpty)
+        #expect(fixture.dispatched.isEmpty)
+    }
+
+    @Test func guideRejectsStaleGroundingAfterSafetyRecapture() async throws {
+        let fixture = Fixture()
+        let run = try fixture.engine(
+            .guide, step: Self.step(.clickAt(elementID: "row", expectedFingerprint: "fixture")),
+            changesAfterPlanning: true
+        )
+        #expect(await run.run() == .finished(.failed, message: SaysoError.staleTarget.localizedDescription))
+        #expect(fixture.hints.isEmpty)
+        #expect(fixture.dispatched.isEmpty)
+    }
+
     @Test func backgroundSelectionPreservesReview() async throws {
         let fixture = Fixture()
         let step = ControlPlanStep(
@@ -120,10 +179,14 @@ struct ControlExecutionModeTests {
         )
         let run = try fixture.engine(.background, step: step)
 
-        #expect(await run.run() == .review(step))
+        guard case let .review(offered) = await run.run() else {
+            Issue.record("Expected background selection review")
+            return
+        }
+        #expect(offered.action == step.action)
         #expect(fixture.dispatched.isEmpty)
-        #expect(await run.run(approving: step.id) == .finished(.completed, message: "Control completed"))
-        #expect(fixture.dispatched.map(\.0) == [step])
+        #expect(await run.run(approving: offered.id) == .finished(.completed, message: "Control completed"))
+        #expect(fixture.dispatched.map(\.0) == [offered])
         #expect(fixture.dispatched.map(\.1) == [true])
         await #expect(throws: SaysoError.staleTarget) {
             try await AXDesktopController().execute(step, approved: true, mode: .background)
@@ -147,7 +210,8 @@ struct ControlExecutionModeTests {
             ),
             goal: String = "Select fixture",
             calculator: Bool = false,
-            protected: Bool = false
+            protected: Bool = false,
+            changesAfterPlanning: Bool = false
         ) throws -> ControlRunEngine {
             try .init(
                 cycle: .init(goal: goal), mode: mode,
@@ -158,15 +222,16 @@ struct ControlExecutionModeTests {
                 capture: {
                     let elements = calculator ? [DesktopElement(id: "clear", role: "AXButton", title: "Clear")] : []
                     let snapshot = DesktopSnapshot(
-                        processIdentifier: 42, applicationName: "Fixture", windowTitle: "Fixture window",
+                        processIdentifier: 42, applicationName: "Fixture",
+                        windowTitle: changesAfterPlanning && self.planned > 0 ? "Changed window" : "Fixture window",
                         focusedRole: "", focusedValue: "", isProtected: protected, elements: elements
                     )
                     return (snapshot, calculator ? ControlTryNowPolicy.calculatorBundleIdentifier : nil)
                 },
-                execute: { step, approved in
+                execute: { step, approved, checkDispatch in
+                    try checkDispatch()
                     self.dispatched.append((step, approved))
-                    return .init(step: step, beforeFingerprint: "fixture", afterFingerprint: nil,
-                                 effect: .observed, result: "Fixture action")
+                    return .init(step: step, effect: .observed, result: "Fixture action")
                 },
                 onGuideHint: { self.hints.append($0) }
             )
