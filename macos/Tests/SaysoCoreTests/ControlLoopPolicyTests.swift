@@ -79,6 +79,7 @@ private func resolution(
 @Test func dotPathComponentsAreNeverStripped() {
     #expect(ControlLoopPolicy.explicitFolderCommand("open folder /tmp/..") == "open folder /tmp/..")
     #expect(ControlLoopPolicy.explicitFolderCommand("open folder /tmp/.") == "open folder /tmp/.")
+    #expect(ControlLoopPolicy.explicitFolderCommand("open folder /tmp/...") == "open folder /tmp/...")
     #expect(ControlLoopPolicy.explicitFolderCommand("open folder \"~/Projects/..\"") == "open folder ~/Projects/..")
 }
 

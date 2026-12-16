@@ -553,13 +553,13 @@ private struct VoiceWorkspaceContent: View {
             }
 
             if model.settings.mode == .control, !isLive, model.transcriber.canStart {
-                Button(model.isCheckingControlTryNowReadiness ? "Checking readiness..." : "Try now: Open Calculator") {
+                Button(model.controlTryNowTitle) {
                     model.startControlTryNow()
                 }
                 .buttonStyle(.bordered)
                 .tint(SaysoPalette.amber)
                 .controlSize(.small)
-                .disabled(model.isCheckingControlTryNowReadiness)
+                .disabled(model.isCheckingControlTryNowReadiness || !model.controlTryNowAllowedInMode)
                 .accessibilityHint("Starts listening for the spoken command Open Calculator")
                 Text(model.controlTryNowReadiness)
                     .font(.caption)

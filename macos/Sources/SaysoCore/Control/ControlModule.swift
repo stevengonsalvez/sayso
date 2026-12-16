@@ -34,6 +34,7 @@ public struct ControlModule: SaysoModule {
                 context.subscribe(ControlClarificationAsked.self) { [weak self] in self?.ask($0) },
                 context.subscribe(ControlConfirmationRequired.self) { [weak self] in self?.review($0) },
                 context.subscribe(ControlConfirmationResolved.self) { [weak self] in self?.resolve($0.stepID) },
+                context.subscribe(ControlRunPaused.self) { [weak self] _ in self?.showPaused() },
                 context.subscribe(ControlRunFinished.self) { [weak self] in self?.finish($0) },
             ].compactMap { $0 }
             lock.withLock { subscriptions = made }
@@ -49,6 +50,8 @@ public struct ControlModule: SaysoModule {
 
         func handle(stackID: String, actionID: String) {
             switch (stackID, actionID) {
+            case ("run", "resume"):
+                context.emit(ControlResumeRequested())
             case ("run", "cancel"):
                 context.emit(ControlCancelRequested())
             case ("confirmation", _) where actionID.hasPrefix("approve-") || actionID.hasPrefix("deny-"):
@@ -83,6 +86,15 @@ public struct ControlModule: SaysoModule {
             context.publish(
                 stackID: "run", kind: .activeTask, title: "Control: \(text)",
                 actions: [SaysoAction(id: "cancel", title: "Cancel")]
+            )
+        }
+
+        private func showPaused() {
+            clearClarification()
+            context.publish(
+                stackID: "run", kind: .activeTask, title: "Control paused",
+                actions: [SaysoAction(id: "resume", title: "Resume"), SaysoAction(id: "cancel", title: "Cancel")],
+                interruption: .critical
             )
         }
 
