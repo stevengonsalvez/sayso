@@ -1810,13 +1810,13 @@ final class SaysoAppModel: ObservableObject {
         lastTranscript = transcript
         let historyResult = await appendToHistory(transcript)
         let finalText = transcript.displayText
-        let output: TextOutput.DeliveryResult
+        let delivery: TextOutput.DeliveryResult
         if let liveInsertion = pendingDelivery.liveInsertion {
             switch liveInsertion.finalize(finalText) {
             case .applied:
-                output = .delivered(liveInsertion.deliveryMethod)
+                delivery = .delivered(liveInsertion.deliveryMethod)
             case .deferred:
-                output = pendingDelivery.settings.autoInsert
+                delivery = pendingDelivery.settings.autoInsert
                     ? TextOutput.insertOrCopy(
                         finalText,
                         destination: pendingDelivery.destination,
@@ -1826,22 +1826,25 @@ final class SaysoAppModel: ObservableObject {
             case .failed:
                 if TextOutput.copy(finalText) {
                     transcriptProcessingNotice = "Live text could not be finalized. Final text copied to clipboard."
-                    output = .delivered(.clipboard)
+                    delivery = .delivered(.clipboard)
                 } else {
-                    output = .pasteFailed(.clipboardUnavailable)
+                    delivery = .pasteFailed(.clipboardUnavailable)
                 }
             }
         } else if pendingDelivery.settings.autoInsert {
-            output = TextOutput.insertOrCopy(
+            delivery = TextOutput.insertOrCopy(
                 finalText,
                 destination: pendingDelivery.destination,
                 restoreClipboardAfterPaste: pendingDelivery.settings.restoreClipboardAfterPaste
             )
         } else {
-            output = TextOutput.copy(finalText)
+            delivery = TextOutput.copy(finalText)
                 ? .delivered(.clipboard)
                 : .pasteFailed(.clipboardUnavailable)
         }
+        let output = delivery.checkingInsertionAccess(
+            autoInsert: pendingDelivery.settings.autoInsert, trusted: AXIsProcessTrusted()
+        )
         var session = pendingDelivery.session
         switch output {
         case let .delivered(method):
@@ -1878,7 +1881,7 @@ final class SaysoAppModel: ObservableObject {
                 case let .pasteFailed(failure):
                     setTranscriptCompletionNotice("\(failure.userMessage) History could not save.")
                 }
-            } else if transcriptProcessingNotice != nil {
+            } else if transcriptProcessingNotice != nil, case .delivered = output {
                 setTranscriptCompletionNotice("Final text delivered.")
             }
         }
@@ -1905,7 +1908,7 @@ final class SaysoAppModel: ObservableObject {
                 notch.hideAfterDelay()
             }
         } else {
-            notch.hideAfterDelay()
+            notch.hideAfterDelay(output == .pasteFailed(.accessibilityRequired) ? .seconds(6) : .seconds(2))
         }
     }
 
@@ -4902,7 +4905,7 @@ private struct SettingsHome: View {
     }
 }
 
-private struct NoticeBanner: View {
+struct NoticeBanner: View {
     let text: String
     let dismiss: () -> Void
 
