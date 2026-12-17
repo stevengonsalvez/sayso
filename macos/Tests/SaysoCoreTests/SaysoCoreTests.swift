@@ -501,6 +501,20 @@ import Testing
     #expect(!AppPasteFocusPolicy.allowsDelivery(hasCurrentElement: true, isProtected: true, lookupAllowsFallback: false))
 }
 
+@MainActor
+@Test func deniedAccessibilityExplainsOnlyAutomaticClipboardFallback() {
+    let copied = TextOutput.DeliveryResult.delivered(.clipboard)
+    let blocked = copied.checkingInsertionAccess(autoInsert: true, trusted: false)
+    #expect(blocked == .pasteFailed(.accessibilityRequired))
+    #expect(TextOutput.PasteFailure.accessibilityRequired.fallbackDelivery == .clipboard)
+    #expect(TextOutput.PasteFailure.accessibilityRequired.userMessage.contains("Grant Accessibility"))
+    #expect(copied.checkingInsertionAccess(autoInsert: false, trusted: false) == copied)
+    #expect(copied.checkingInsertionAccess(autoInsert: true, trusted: true) == copied)
+    for result in [TextOutput.DeliveryResult.delivered(.directInsertion), .delivered(.pidPaste), .pasteFailed(.clipboardUnavailable)] {
+        #expect(result.checkingInsertionAccess(autoInsert: true, trusted: false) == result)
+    }
+}
+
 @Test func clipboardRestorePreservesUserChangesAndCoalescesOwnedPastes() {
     #expect(ClipboardRestorePolicy.ownsPasteboard(expectedChangeCount: 8, currentChangeCount: 8))
     #expect(!ClipboardRestorePolicy.ownsPasteboard(expectedChangeCount: 8, currentChangeCount: 9))

@@ -184,9 +184,15 @@ public enum TextOutput {
     public enum DeliveryResult: Equatable, Sendable {
         case delivered(TextDeliveryMethod)
         case pasteFailed(PasteFailure)
+
+        public func checkingInsertionAccess(autoInsert: Bool, trusted: Bool) -> Self {
+            guard autoInsert, !trusted, self == .delivered(.clipboard) else { return self }
+            return .pasteFailed(.accessibilityRequired)
+        }
     }
 
     public enum PasteFailure: Equatable, Sendable {
+        case accessibilityRequired
         case finalTextCopiedToClipboard
         case clipboardRestored
         case clipboardChangedBeforeRestore
@@ -195,6 +201,8 @@ public enum TextOutput {
 
         public var userMessage: String {
             switch self {
+            case .accessibilityRequired:
+                return "Grant Accessibility to paste. Text copied."
             case .finalTextCopiedToClipboard:
                 return "Could not paste final text. Final text copied to clipboard."
             case .clipboardRestored:
@@ -210,7 +218,7 @@ public enum TextOutput {
 
         public var fallbackDelivery: TextDeliveryMethod? {
             switch self {
-            case .finalTextCopiedToClipboard:
+            case .accessibilityRequired, .finalTextCopiedToClipboard:
                 return .clipboard
             case .clipboardRestored, .clipboardChangedBeforeRestore, .clipboardRestoreFailed, .clipboardUnavailable:
                 return nil
@@ -502,6 +510,9 @@ public enum TextOutput {
     ) -> PasteResult {
         guard destination.isSafeDeliveryTarget else {
             return .failed(copy(text) ? .finalTextCopiedToClipboard : .clipboardUnavailable)
+        }
+        guard CGPreflightPostEventAccess() else {
+            return .failed(copy(text) ? .accessibilityRequired : .clipboardUnavailable)
         }
         let pasteboard = NSPasteboard.general
         let snapshot = clipboardSnapshotForPaste(

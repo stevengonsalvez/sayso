@@ -80,10 +80,10 @@ final class NotchPanelController {
         panel.orderFrontRegardless()
     }
 
-    func hideAfterDelay() {
+    func hideAfterDelay(_ delay: Duration = .seconds(2)) {
         hideTask?.cancel()
         hideTask = Task { [weak panel] in
-            try? await Task.sleep(for: .seconds(2))
+            try? await Task.sleep(for: delay)
             guard !Task.isCancelled else { return }
             panel?.orderFrontRegardless()
             self.state.isCollapsed = true
