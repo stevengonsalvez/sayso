@@ -9,12 +9,17 @@ out=${1:?usage: make-dmg.sh <output.dmg>}
 
 [[ -d "$app_dir" ]] || { print -u2 "missing $app_dir, run Scripts/package-app.sh first"; exit 1; }
 
-# ponytail: stage dir is left behind (CI runners are ephemeral), no rm here.
 stage=$(mktemp -d)
+trap 'rm -rf "$stage"' EXIT
 ditto "$app_dir" "$stage/Sayso Notch.app"
 ln -s /Applications "$stage/Applications"
 
-hdiutil create -volname "Sayso Notch" -srcfolder "$stage" -ov -format UDZO "$out"
+# Hosted runners sometimes answer "Resource busy"; retry a few times.
+for attempt in 1 2 3; do
+  hdiutil create -volname "Sayso Notch" -srcfolder "$stage" -ov -format UDZO "$out" && break
+  [[ $attempt -lt 3 ]] || exit 1
+  sleep 5
+done
 
 # Developer ID builds sign the DMG too; ad hoc DMGs stay unsigned.
 if [[ -n "${SAYSO_DMG_SIGN_IDENTITY:-}" ]]; then
