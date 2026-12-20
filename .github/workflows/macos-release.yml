@@ -1,0 +1,167 @@
+name: macOS release
+
+# Tag `macos-vX.Y.Z` builds Sayso Notch, wraps it in a DMG and publishes a GitHub release.
+# Without the SAYSO_MACOS_* secrets (see docs/macos-release-plan.md) the app is ad hoc signed
+# and NOT notarised. Add the secrets to the `macos-release` environment and the
+# Developer ID + notarisation steps switch on with no other change.
+# workflow_dispatch builds the same files as a run artifact and publishes nothing.
+
+on:
+  push:
+    tags: ["macos-v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build DMG and publish release
+    runs-on: macos-latest
+    timeout-minutes: 40
+    environment: macos-release
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+        working-directory: macos
+    env:
+      HAS_DEVID: ${{ secrets.SAYSO_MACOS_CERT_P12_B64 != '' && secrets.SAYSO_MACOS_NOTARY_KEY_P8_B64 != '' && vars.SAYSO_MACOS_SIGN_IDENTITY != '' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Resolve version and file names
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/macos-v* ]]; then
+            version="${GITHUB_REF_NAME#macos-v}"
+          else
+            version="0.0.0-dev"
+          fi
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "bad version: $version"; exit 1; }
+          suffix=""
+          [[ "$HAS_DEVID" == "true" ]] || suffix="-adhoc"
+          {
+            echo "SAYSO_VERSION=$version"
+            echo "BASE=Sayso-Notch-${version}${suffix}"
+            echo "OUT=$RUNNER_TEMP/release"
+          } >> "$GITHUB_ENV"
+
+      - name: Install icon tooling
+        run: command -v rsvg-convert >/dev/null || brew install librsvg
+
+      - name: Import Developer ID certificate
+        if: env.HAS_DEVID == 'true'
+        env:
+          CERT_B64: ${{ secrets.SAYSO_MACOS_CERT_P12_B64 }}
+          CERT_PASSWORD: ${{ secrets.SAYSO_MACOS_CERT_PASSWORD }}
+        run: |
+          kc="$RUNNER_TEMP/sayso-release.keychain-db"
+          kc_pass=$(uuidgen)
+          echo "SAYSO_KEYCHAIN=$kc" >> "$GITHUB_ENV"
+          security create-keychain -p "$kc_pass" "$kc"
+          security set-keychain-settings -lut 3600 "$kc"
+          security unlock-keychain -p "$kc_pass" "$kc"
+          echo "$CERT_B64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$kc" -P "$CERT_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$kc_pass" "$kc" >/dev/null
+          existing=$(security list-keychains -d user | tr -d '"')
+          # shellcheck disable=SC2086
+          security list-keychains -d user -s "$kc" $existing
+
+      - name: Package app
+        env:
+          SAYSO_CODESIGN_IDENTITY: ${{ env.HAS_DEVID == 'true' && vars.SAYSO_MACOS_SIGN_IDENTITY || '-' }}
+        run: ./Scripts/package-app.sh
+
+      - name: Notarise and staple app
+        if: env.HAS_DEVID == 'true'
+        env:
+          KEY_B64: ${{ secrets.SAYSO_MACOS_NOTARY_KEY_P8_B64 }}
+          KEY_ID: ${{ secrets.SAYSO_MACOS_NOTARY_KEY_ID }}
+          ISSUER_ID: ${{ secrets.SAYSO_MACOS_NOTARY_ISSUER_ID }}
+        run: |
+          echo "$KEY_B64" | base64 --decode > "$RUNNER_TEMP/notary.p8"
+          ditto -c -k --keepParent '.artifacts/Sayso Notch.app' "$RUNNER_TEMP/notarise.zip"
+          xcrun notarytool submit "$RUNNER_TEMP/notarise.zip" --key "$RUNNER_TEMP/notary.p8" --key-id "$KEY_ID" --issuer "$ISSUER_ID" --wait
+          xcrun stapler staple '.artifacts/Sayso Notch.app'
+          spctl --assess --type execute -vv '.artifacts/Sayso Notch.app'
+
+      - name: Verify app bundle
+        run: |
+          app='.artifacts/Sayso Notch.app'
+          codesign --verify --deep --strict --verbose=2 "$app"
+          [[ "$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" == "$SAYSO_VERSION" ]]
+          codesign -d --entitlements :- "$app" 2>&1 | grep -q 'com.apple.security.device.audio-input'
+
+      - name: Build DMG, zip and checksums
+        env:
+          SAYSO_DMG_SIGN_IDENTITY: ${{ env.HAS_DEVID == 'true' && vars.SAYSO_MACOS_SIGN_IDENTITY || '' }}
+          KEY_ID: ${{ secrets.SAYSO_MACOS_NOTARY_KEY_ID }}
+          ISSUER_ID: ${{ secrets.SAYSO_MACOS_NOTARY_ISSUER_ID }}
+        run: |
+          mkdir -p "$OUT"
+          ./Scripts/make-dmg.sh "$OUT/$BASE.dmg"
+          ditto -c -k --keepParent '.artifacts/Sayso Notch.app' "$OUT/$BASE.zip"
+          if [[ "$HAS_DEVID" == "true" ]]; then
+            xcrun notarytool submit "$OUT/$BASE.dmg" --key "$RUNNER_TEMP/notary.p8" --key-id "$KEY_ID" --issuer "$ISSUER_ID" --wait
+            xcrun stapler staple "$OUT/$BASE.dmg"
+          fi
+          hdiutil verify "$OUT/$BASE.dmg"
+          (cd "$OUT" && shasum -a 256 "$BASE.dmg" "$BASE.zip" > "$BASE-SHA256.txt" && cat "$BASE-SHA256.txt")
+
+      - name: Write release notes
+        run: |
+          if [[ "$HAS_DEVID" == "true" ]]; then
+            cat > "$RUNNER_TEMP/notes.md" <<'NOTES'
+          Signed with Developer ID and notarised by Apple. Open the DMG, drag Sayso Notch to Applications and launch it.
+
+          Apple silicon only, macOS 14.2 or newer. Verify downloads against the `SHA256.txt` file.
+          NOTES
+          else
+            cat > "$RUNNER_TEMP/notes.md" <<'NOTES'
+          **Ad hoc signed, not notarised.** There is no Apple Developer ID behind this build, so macOS Gatekeeper blocks the first launch until you allow it.
+
+          ### Install
+          1. Download the `.dmg` below and open it.
+          2. Drag **Sayso Notch** onto **Applications**.
+          3. First launch: right-click the app in Applications, choose **Open**, then **Open** again. Or run:
+             `xattr -dr com.apple.quarantine "/Applications/Sayso Notch.app"`
+          4. Grant Microphone, Accessibility and Input Monitoring when asked.
+
+          Every new ad hoc build has a new code identity, so macOS forgets earlier **Accessibility** and **Microphone** grants. Re-grant them after each update (System Settings > Privacy & Security).
+
+          Apple silicon only, macOS 14.2 or newer. Verify downloads against the `SHA256.txt` file.
+          NOTES
+          fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: ${{ !startsWith(github.ref, 'refs/tags/macos-v') }}
+        with:
+          name: sayso-notch-release-files
+          path: ${{ runner.temp }}/release/*
+          retention-days: 7
+
+      - name: Publish GitHub release
+        if: startsWith(github.ref, 'refs/tags/macos-v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          # --latest=false keeps the Android release as "Latest".
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || \
+            gh release create "$GITHUB_REF_NAME" --verify-tag --latest=false \
+              --title "Sayso Notch for macOS $SAYSO_VERSION" --notes-file "$RUNNER_TEMP/notes.md"
+          gh release upload "$GITHUB_REF_NAME" "$OUT"/* --clobber
+
+      - name: Remove signing material
+        if: always() && env.HAS_DEVID == 'true'
+        run: |
+          [[ -z "${SAYSO_KEYCHAIN:-}" ]] || security delete-keychain "$SAYSO_KEYCHAIN"
+          rm -f "$RUNNER_TEMP/cert.p12" "$RUNNER_TEMP/notary.p8"
