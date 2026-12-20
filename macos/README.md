@@ -14,9 +14,9 @@ Releases are tagged `macos-vX.Y.Z` on the [releases page](https://github.com/ste
    ```
 4. Grant Microphone, Accessibility and Input Monitoring when asked.
 
-Releases are **ad hoc signed and not notarised** (no Apple Developer ID yet, see [`docs/macos-release-plan.md`](../docs/macos-release-plan.md)), which is why Gatekeeper blocks the first launch. Each new ad hoc build has a new code identity, so macOS drops earlier **Accessibility** and **Microphone** grants: re-grant them in System Settings > Privacy & Security after every update.
+Releases are **ad hoc signed and not notarised** (no Apple Developer ID yet, see [`docs/macos-release-plan.md`](../docs/macos-release-plan.md)), which is why Gatekeeper blocks the first launch. Each new ad hoc build has a new code identity, so macOS drops earlier **Accessibility**, **Microphone** and **Input Monitoring** grants: re-grant them in System Settings > Privacy & Security after every update.
 
-Check a download with the release's `SHA256.txt`: `shasum -a 256 -c Sayso-Notch-<version>-adhoc-SHA256.txt` in the download folder.
+Check a download with the release's `SHA256.txt`: `shasum -a 256 -c --ignore-missing Sayso-Notch-<version>-adhoc-SHA256.txt` in the download folder.
 
 ## Build from source
 
