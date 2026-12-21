@@ -108,6 +108,29 @@ private final class SingleInstanceLock {
 
 private let saysoReopenNotification = Notification.Name("ai.sayso.notch.reopen")
 
+/// macOS sends a quit Apple event for "Quit & Reopen" after an Input Monitoring grant. While the
+/// onboarding sheet is open AppKit cancels that quit ("User canceled"), so the prompt did nothing.
+/// Route it through the app's own quit, which also exits if terminate is refused.
+@MainActor
+private final class QuitEventHandler: NSObject {
+    static let shared = QuitEventHandler()
+    private var onQuit: (() -> Void)?
+
+    static func install(_ onQuit: @escaping () -> Void) {
+        shared.onQuit = onQuit
+        NSAppleEventManager.shared().setEventHandler(
+            shared,
+            andSelector: #selector(handleQuit(_:withReplyEvent:)),
+            forEventClass: AEEventClass(kCoreEventClass),
+            andEventID: AEEventID(kAEQuitApplication)
+        )
+    }
+
+    @objc private func handleQuit(_ event: NSAppleEventDescriptor, withReplyEvent reply: NSAppleEventDescriptor) {
+        onQuit?()
+    }
+}
+
 @MainActor
 final class SaysoAppModel: ObservableObject {
     private enum DictationStartReservation {
@@ -461,6 +484,15 @@ final class SaysoAppModel: ObservableObject {
         }
         // Caffeine holds nothing until the user starts a session, so it is on by default.
         modules.enable(caffeineModule.descriptor.id)
+        // AppKit registers its own quit handler while finishing launch, so install after it.
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.didFinishLaunchingNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { QuitEventHandler.install { [weak self] in self?.quit() } }
+        }
+        DispatchQueue.main.async { [weak self] in
+            QuitEventHandler.install { [weak self] in self?.quit() }
+        }
         terminateObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification, object: nil, queue: .main
         ) { [weak self] _ in
@@ -11619,6 +11651,7 @@ private struct StepThreePermissionsView: View {
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer()
                 Button("Relaunch Sayso") {
+                    model.save()
                     if !AppRelaunch.relaunch(returningToOnboardingStep: 3) {
                         model.notice = "Relaunch is only available in the packaged app. Quit and reopen Sayso."
                     }
