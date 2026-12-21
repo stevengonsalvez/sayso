@@ -165,9 +165,12 @@ final class SaysoAppModel: ObservableObject {
     var isHistoryAudioTaskRunning: Bool { historyGate.isAudioTaskRunning }
     @Published var onboardingDeferredThisLaunch = false
     @Published var isShowingOnboardingWizard = false
-    @Published private(set) var isOnboardingTestActive = false
-    @Published private(set) var onboardingTestTranscriptID: UUID?
-    @Published private(set) var onboardingTestTranscriptText: String?
+    @Published private(set) var onboardingTest = OnboardingTestState()
+    /// Step the onboarding wizard reopens on after a relaunch from the permissions step.
+    @Published var onboardingResumeStep: Int?
+    var isOnboardingTestActive: Bool { onboardingTest.isActive }
+    var onboardingTestTranscriptText: String? { onboardingTest.transcriptText }
+    var onboardingTestFailure: String? { onboardingTest.failure }
     @Published private(set) var audioInputDevices: [AudioInputDevice] = []
     @Published private(set) var hasBYOKKey = false
     @Published private(set) var isCheckingControlTryNowReadiness = false
@@ -405,7 +408,6 @@ final class SaysoAppModel: ObservableObject {
     private var reopenObserver: NSObjectProtocol?
     private var dictationStartCancellationRequested = false
     private var lastDictationStartError: String?
-    private var onboardingTestSessionID: UUID?
     private var transcriptProcessingNotice: String?
 
     init() {
@@ -428,6 +430,10 @@ final class SaysoAppModel: ObservableObject {
         }
         if Self.usesFreshSettings { saved.onboardingCompleted = true }
         settings = saved
+        if let step = OnboardingResume().consume() {
+            onboardingResumeStep = step
+            isShowingOnboardingWizard = true
+        }
         corrections = SaysoCorrectionLearning(promotionThreshold: saved.autoCorrectionsPromotionThreshold)
         audioInputDevices = audioInputDeviceController.inputDevices()
         hasBYOKKey = secrets.secret(named: "byok-api-key") != nil
@@ -1252,7 +1258,12 @@ final class SaysoAppModel: ObservableObject {
     }
 
     func startOnboardingTest() {
-        guard !isOnboardingTestActive, !transcriber.canStop else { return }
+        guard !isOnboardingTestActive else { return }
+        guard !transcriber.canStop else {
+            onboardingTest.reject("Sayso is already listening. Stop the current dictation, then start the test.")
+            return
+        }
+        onboardingTest.reset()
         requestDictationStart(onboardingTest: true)
     }
 
@@ -1291,9 +1302,7 @@ final class SaysoAppModel: ObservableObject {
     }
 
     func clearOnboardingTestResult() {
-        guard !isOnboardingTestActive else { return }
-        onboardingTestTranscriptID = nil
-        onboardingTestTranscriptText = nil
+        onboardingTest.reset()
     }
 
     @discardableResult
@@ -1343,6 +1352,7 @@ final class SaysoAppModel: ObservableObject {
         case let .rejected(_, message):
             handsFreeCycle.disarm()
             notice = message
+            if onboardingTest { self.onboardingTest.reject(message) }
             return false
         }
     }
@@ -1449,9 +1459,7 @@ final class SaysoAppModel: ObservableObject {
             ? dictationDestination.flatMap(TextOutput.LiveInsertion.init(destination:))
             : nil
         if onboardingTest {
-            onboardingTestSessionID = session.id
-            onboardingTestTranscriptID = nil
-            isOnboardingTestActive = true
+            self.onboardingTest.begin(session: session.id)
         }
         await sessions.upsert(session)
         guard !dictationStartCancellationRequested else {
@@ -1583,7 +1591,7 @@ final class SaysoAppModel: ObservableObject {
             Task { await finishVoiceEdit(transcript, session: delivery.session, capture: capture) }
             return
         }
-        if let testID = onboardingTestSessionID, activeRecordingSession?.id == testID {
+        if onboardingTest.owns(activeRecordingSession?.id) {
             handsFreeCycle.disarm()
             guard let delivery = takeActiveDictationDelivery() else {
                 discardTranscriptAudio(transcript)
@@ -1964,10 +1972,7 @@ final class SaysoAppModel: ObservableObject {
     }
 
     private func finishOnboardingTest(_ transcript: Transcript, session: RecordingSession) async {
-        onboardingTestTranscriptID = transcript.id
-        onboardingTestTranscriptText = transcript.text
-        onboardingTestSessionID = nil
-        isOnboardingTestActive = false
+        onboardingTest.complete(transcriptID: transcript.id, text: transcript.text)
         var completed = session
         completed.completeTest(transcript.text)
         await sessions.upsert(completed)
@@ -2005,7 +2010,7 @@ final class SaysoAppModel: ObservableObject {
         liveInsertion?.discard()
         liveInsertion = nil
         lastDictationStartError = message
-        clearOnboardingTest(for: activeRecordingSession)
+        clearOnboardingTest(for: activeRecordingSession, failure: message, failed: true)
         updateActiveSession { $0.fail(message) }
         activeRecordingSession = nil
         activeDictationSettings = nil
@@ -2049,10 +2054,10 @@ final class SaysoAppModel: ObservableObject {
         }
     }
 
-    private func clearOnboardingTest(for session: RecordingSession?) {
-        guard let testID = onboardingTestSessionID, session?.id == testID else { return }
-        onboardingTestSessionID = nil
-        isOnboardingTestActive = false
+    /// Ends the onboarding test if `session` is its run. A failure message stays on the
+    /// onboarding card, which sits above the notice banner and would otherwise hide it.
+    private func clearOnboardingTest(for session: RecordingSession?, failure: String? = nil, failed: Bool = false) {
+        onboardingTest.end(session: session?.id, failure: failure, failed: failed)
     }
 
     func switchMode(_ mode: SaysoMode) {
@@ -10444,6 +10449,10 @@ private struct OnboardingWizard: View {
             otherModelsSheet
         }
         .onAppear {
+            if let step = model.onboardingResumeStep {
+                page = min(max(step, 0), stepTitles.count - 1)
+                model.onboardingResumeStep = nil
+            }
             model.clearOnboardingTestResult()
             if model.settings.language == .automatic {
                 model.settings.language = .english
@@ -11414,6 +11423,25 @@ private struct StepThreePermissionsView: View {
                     Label("Grant Microphone permission above before testing dictation.", systemImage: "exclamationmark.circle")
                         .font(.caption)
                         .foregroundStyle(SaysoPalette.crimson)
+                } else if model.isOnboardingTestActive, model.isStartingDictation {
+                    HStack(spacing: 12) {
+                        ProgressView().controlSize(.small)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Getting ready...")
+                                .font(.subheadline.weight(.bold))
+                                .foregroundStyle(.white)
+                            Text("The first run may ask for permission or load the speech model. This can take a moment.")
+                                .font(.caption)
+                                .foregroundStyle(SaysoPalette.muted)
+                        }
+                        Spacer()
+                        Button("Cancel") { model.startOrStopDictation() }
+                            .buttonStyle(.plain)
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(SaysoPalette.brandCobalt)
+                    }
+                    .padding(12)
+                    .background(SaysoPalette.brandNavyWell, in: RoundedRectangle(cornerRadius: 10))
                 } else if model.isOnboardingTestActive {
                     HStack(spacing: 12) {
                         Circle()
@@ -11476,6 +11504,13 @@ private struct StepThreePermissionsView: View {
                     .padding(12)
                     .background(SaysoPalette.emerald.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
                 } else {
+                    if let failure = model.onboardingTestFailure {
+                        Label(failure, systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(SaysoPalette.crimson)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier("onboarding-test-failure")
+                    }
                     HStack(spacing: 12) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Start a short test dictation")
@@ -11493,7 +11528,7 @@ private struct StepThreePermissionsView: View {
                         }) {
                             HStack(spacing: 6) {
                                 Image(systemName: "mic.fill")
-                                Text("Start Test")
+                                Text(model.onboardingTestFailure == nil ? "Start Test" : "Try Again")
                             }
                             .font(.caption.weight(.bold))
                             .padding(.horizontal, 16)
@@ -11518,6 +11553,13 @@ private struct StepThreePermissionsView: View {
     }
 
     private func permissionRow(kind: PermissionKind, title: String, desc: String) -> some View {
+        VStack(spacing: 6) {
+            permissionRowBody(kind: kind, title: title, desc: desc)
+            relaunchHint(for: kind)
+        }
+    }
+
+    private func permissionRowBody(kind: PermissionKind, title: String, desc: String) -> some View {
         let isGranted = model.permissions.states[kind] == .granted
         return HStack(spacing: 12) {
             Image(systemName: isGranted ? "checkmark.circle.fill" : "circle")
@@ -11562,6 +11604,36 @@ private struct StepThreePermissionsView: View {
             RoundedRectangle(cornerRadius: 10)
                 .strokeBorder(SaysoPalette.brandNavyContainer, lineWidth: 1)
         )
+    }
+
+    /// Shown under a row that macOS may only report as granted after Sayso restarts.
+    @ViewBuilder
+    private func relaunchHint(for kind: PermissionKind) -> some View {
+        if model.permissions.suggestsRelaunch(kind) {
+            HStack(spacing: 10) {
+                Image(systemName: "arrow.clockwise.circle")
+                    .foregroundStyle(SaysoPalette.brandAmber)
+                Text("Switched \(kind.displayName) on? macOS applies it only after Sayso restarts. Relaunch to finish, then this page reopens.")
+                    .font(.caption)
+                    .foregroundStyle(SaysoPalette.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer()
+                Button("Relaunch Sayso") {
+                    if !AppRelaunch.relaunch(returningToOnboardingStep: 3) {
+                        model.notice = "Relaunch is only available in the packaged app. Quit and reopen Sayso."
+                    }
+                }
+                .buttonStyle(.plain)
+                .font(.caption.weight(.bold))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(SaysoPalette.brandAmber, in: RoundedRectangle(cornerRadius: 6))
+                .foregroundStyle(SaysoPalette.brandNavy)
+                .accessibilityIdentifier("relaunch-sayso")
+            }
+            .padding(10)
+            .background(SaysoPalette.brandNavyWell, in: RoundedRectangle(cornerRadius: 8))
+        }
     }
 }
 
