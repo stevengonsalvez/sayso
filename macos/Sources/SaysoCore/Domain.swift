@@ -361,7 +361,7 @@ public struct SaysoSettings: Codable, Equatable, Sendable {
     public private(set) var selectedCloudProviderId = "groq"
     public var selectedCloudModelId = "distil-whisper-large-v3-en"
     public var selectedCloudCleanupProviderId = "groq"
-    public var selectedCloudCleanupModelId = "llama-3.1-8b-instant"
+    public var selectedCloudCleanupModelId = "openai/gpt-oss-20b"
     public var selectedLocalSlmModelId = "local-slm/qwen2.5-0.5b"
     public var selectedLocalAsrModelId = "sherpa-onnx-nemo-parakeet_tdt_ctc_110m-en-36000-int8"
 
@@ -404,6 +404,14 @@ public struct SaysoSettings: Codable, Equatable, Sendable {
     public mutating func applyFirstRunDefaults() {
         guard !onboardingCompleted, language == .automatic else { return }
         language = .english
+    }
+
+    /// Swaps a saved cleanup model the provider has retired for its replacement, so a returning
+    /// user is not left on a model that no longer answers. Custom ids are left alone.
+    public mutating func migrateRetiredCleanupModels() {
+        let replacements = CloudProviderCatalog.retiredCleanupModelReplacements
+        if let replacement = replacements[selectedCloudCleanupModelId] { selectedCloudCleanupModelId = replacement }
+        if let replacement = replacements[byokCleanupModel] { byokCleanupModel = replacement }
     }
 
     private enum CodingKeys: String, CodingKey {

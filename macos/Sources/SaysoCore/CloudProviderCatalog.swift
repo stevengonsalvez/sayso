@@ -54,6 +54,14 @@ public struct CloudModelOption: Identifiable, Codable, Equatable, Sendable {
     public let estimatedLatencyMs: Int?
     public let isRecommended: Bool
     public let tags: [String]
+    /// USD per 1M input tokens, from the provider's published pricing. nil when not published.
+    public let inputPricePerMTok: Double?
+    /// USD per 1M output tokens, from the provider's published pricing. nil when not published.
+    public let outputPricePerMTok: Double?
+    /// Output tokens per second as published by the provider or a named benchmark. nil when unknown.
+    public let tokensPerSecond: Int?
+    /// Where price and speed came from and when they were read, so the figures can be refreshed.
+    public let figuresSource: String?
 
     public init(
         id: String,
@@ -62,7 +70,11 @@ public struct CloudModelOption: Identifiable, Codable, Equatable, Sendable {
         latencyTier: ModelLatencyTier = .medium,
         estimatedLatencyMs: Int? = nil,
         isRecommended: Bool = false,
-        tags: [String] = []
+        tags: [String] = [],
+        inputPricePerMTok: Double? = nil,
+        outputPricePerMTok: Double? = nil,
+        tokensPerSecond: Int? = nil,
+        figuresSource: String? = nil
     ) {
         self.id = id
         self.displayName = displayName
@@ -71,9 +83,51 @@ public struct CloudModelOption: Identifiable, Codable, Equatable, Sendable {
         self.estimatedLatencyMs = estimatedLatencyMs
         self.isRecommended = isRecommended
         self.tags = tags
+        self.inputPricePerMTok = inputPricePerMTok
+        self.outputPricePerMTok = outputPricePerMTok
+        self.tokensPerSecond = tokensPerSecond
+        self.figuresSource = figuresSource
+    }
+
+    /// "$0.05 in / $0.08 out per 1M tokens", or nil when the provider publishes no price.
+    public var costBadge: String? {
+        guard let input = inputPricePerMTok, let output = outputPricePerMTok else { return nil }
+        if input == 0, output == 0 { return "Free (runs locally)" }
+        return "$\(Self.formatPrice(input)) in / $\(Self.formatPrice(output)) out per 1M tokens"
+    }
+
+    /// Average of input and output price, used only to break speed ties.
+    public var blendedPricePerMTok: Double? {
+        guard let input = inputPricePerMTok, let output = outputPricePerMTok else { return nil }
+        return (input + output) / 2
+    }
+
+    static func formatPrice(_ value: Double) -> String {
+        String(format: "%g", value)
+    }
+
+    /// Fastest first: documented tokens per second, then the latency tier, then latency, then
+    /// cheaper first. Models with no speed figure sort after models that have one.
+    public static func isFaster(_ lhs: CloudModelOption, than rhs: CloudModelOption) -> Bool {
+        switch (lhs.tokensPerSecond, rhs.tokensPerSecond) {
+        case let (l?, r?) where l != r: return l > r
+        case (_?, nil): return true
+        case (nil, _?): return false
+        default: break
+        }
+        if lhs.latencyTier != rhs.latencyTier { return lhs.latencyTier < rhs.latencyTier }
+        if let l = lhs.estimatedLatencyMs, let r = rhs.estimatedLatencyMs, l != r { return l < r }
+        if let l = lhs.blendedPricePerMTok, let r = rhs.blendedPricePerMTok, l != r { return l < r }
+        if (lhs.blendedPricePerMTok == nil) != (rhs.blendedPricePerMTok == nil) {
+            return lhs.blendedPricePerMTok != nil
+        }
+        return lhs.displayName < rhs.displayName
     }
 
     public var speedBadge: String {
+        if let tps = tokensPerSecond, estimatedLatencyMs == nil {
+            return "\(tps >= 150 ? "⚡ " : "")\(tps) tok/s"
+        }
         if let latency = estimatedLatencyMs {
             if latency <= 180 {
                 return "⚡ Instant (\(latency)ms)"
@@ -126,6 +180,17 @@ public struct CloudProvider: Identifiable, Codable, Equatable, Sendable {
         self.supportedKinds = supportedKinds
         self.transcriptionModels = transcriptionModels
         self.cleanupModels = cleanupModels
+    }
+
+    /// Cleanup models fastest first, so pickers list the quickest option at the top.
+    public var cleanupModelsBySpeed: [CloudModelOption] {
+        cleanupModels.sorted { CloudModelOption.isFaster($0, than: $1) }
+    }
+
+    /// The model chosen when the user switches to this provider: the recommended one,
+    /// otherwise the fastest.
+    public var defaultCleanupModel: CloudModelOption? {
+        cleanupModels.first(where: \.isRecommended) ?? cleanupModelsBySpeed.first
     }
 
     public var supportsTranscription: Bool {
@@ -225,31 +290,40 @@ public enum CloudProviderCatalog {
         ],
         cleanupModels: [
             CloudModelOption(
-                id: "llama-3.1-8b-instant",
-                displayName: "Llama 3.1 8B Instant",
-                summary: "Ultra-fast text cleanup, filler removal, and formatting.",
+                id: "openai/gpt-oss-20b",
+                displayName: "GPT OSS 20B",
+                summary: "Fastest Groq option for dictation cleanup, filler removal and formatting.",
                 latencyTier: .instant,
-                estimatedLatencyMs: 110,
                 isRecommended: true,
-                tags: ["⚡ Instant", "Cheap"]
+                tags: ["⚡ Instant", "Cheap"],
+                inputPricePerMTok: 0.17,
+                outputPricePerMTok: 0.36,
+                tokensPerSecond: 1000,
+                figuresSource: "Read 2026-12-21: price from console.groq.com/docs/model/openai/gpt-oss-20b; speed is the approximate tokens/s Groq publishes there."
             ),
             CloudModelOption(
-                id: "llama-3.3-70b-versatile",
-                displayName: "Llama 3.3 70B Versatile",
-                summary: "High reasoning cleanup, tone refinement, and structured summaries.",
+                id: "openai/gpt-oss-120b",
+                displayName: "GPT OSS 120B",
+                summary: "Stronger rewriting and tone refinement, still fast on Groq.",
                 latencyTier: .fast,
-                estimatedLatencyMs: 260,
                 isRecommended: false,
-                tags: ["⚡ Fast", "Quality"]
+                tags: ["⚡ Fast", "Quality"],
+                inputPricePerMTok: 0.33,
+                outputPricePerMTok: 0.71,
+                tokensPerSecond: 500,
+                figuresSource: "Read 2026-12-21: price from console.groq.com/docs/model/openai/gpt-oss-120b; speed is the approximate tokens/s Groq publishes there."
             ),
             CloudModelOption(
-                id: "mixtral-8x7b-32768",
-                displayName: "Mixtral 8x7B",
-                summary: "MoE model with 32k context for long transcript formatting.",
+                id: "qwen/qwen3.8-27b",
+                displayName: "Qwen 3.8 27B (Preview)",
+                summary: "Preview model for structured rewriting. Groq may change or remove previews.",
                 latencyTier: .fast,
-                estimatedLatencyMs: 320,
                 isRecommended: false,
-                tags: ["Fast", "Long Context"]
+                tags: ["Preview", "Quality"],
+                inputPricePerMTok: 0.8,
+                outputPricePerMTok: 4.0,
+                tokensPerSecond: 450,
+                figuresSource: "Read 2026-12-21: price from console.groq.com/docs/model/qwen/qwen3.8-27b; speed is the approximate tokens/s Groq publishes there."
             )
         ]
     )
@@ -283,31 +357,26 @@ public enum CloudProviderCatalog {
         ],
         cleanupModels: [
             CloudModelOption(
-                id: "gpt-4o-mini",
-                displayName: "GPT-4o Mini",
-                summary: "Fast, cost-effective grammar correction and dictation cleanup.",
+                id: "gpt-6-luna",
+                displayName: "GPT-6 Luna",
+                summary: "Small current-generation model for fast, low-cost dictation cleanup.",
                 latencyTier: .fast,
-                estimatedLatencyMs: 320,
                 isRecommended: true,
-                tags: ["⚡ Fast", "Cheap"]
+                tags: ["⚡ Fast", "Cheap"],
+                inputPricePerMTok: 0.1,
+                outputPricePerMTok: 0.5,
+                figuresSource: "Read 2026-12-21: price from developers.openai.com/api/docs/models/gpt-6-luna. OpenAI publishes no speed figure; tier is the smaller or larger model in its lineup."
             ),
             CloudModelOption(
-                id: "gpt-4.1-mini",
-                displayName: "GPT-4.1 Mini",
-                summary: "Next-gen compact model for prompt editing and tone alignment.",
-                latencyTier: .fast,
-                estimatedLatencyMs: 340,
-                isRecommended: false,
-                tags: ["Fast", "Quality"]
-            ),
-            CloudModelOption(
-                id: "gpt-4o",
-                displayName: "GPT-4o",
-                summary: "Flagship intelligence for complex multi-paragraph restructuring.",
+                id: "gpt-6.1-terra",
+                displayName: "GPT-6.1 Terra",
+                summary: "Higher quality for multi-paragraph restructuring and tone.",
                 latencyTier: .medium,
-                estimatedLatencyMs: 650,
                 isRecommended: false,
-                tags: ["🎯 Accurate", "Flagship", "Complex Edits"]
+                tags: ["Quality"],
+                inputPricePerMTok: 1.0,
+                outputPricePerMTok: 5.0,
+                figuresSource: "Read 2026-12-21: price from developers.openai.com/api/docs/models/gpt-6.1-terra. OpenAI publishes no speed figure; tier is the smaller or larger model in its lineup."
             )
         ]
     )
@@ -322,22 +391,26 @@ public enum CloudProviderCatalog {
         transcriptionModels: [],
         cleanupModels: [
             CloudModelOption(
-                id: "claude-3-5-haiku-latest",
-                displayName: "Claude 3.5 Haiku",
-                summary: "Fast, human-like voice editing and style adaptation.",
+                id: "claude-haiku-5-5",
+                displayName: "Claude Haiku 5.5",
+                summary: "Fastest Claude for cleanup and formatting. Price shown is for prompts up to 100K tokens.",
                 latencyTier: .fast,
-                estimatedLatencyMs: 290,
                 isRecommended: true,
-                tags: ["⚡ Fast", "Nuance"]
+                tags: ["⚡ Fast", "Nuance"],
+                inputPricePerMTok: 0.1,
+                outputPricePerMTok: 0.5,
+                figuresSource: "Read 2026-12-21: price from platform.claude.com/docs/en/about-claude/pricing. Anthropic publishes no speed figure, only the relative label Fastest."
             ),
             CloudModelOption(
-                id: "claude-3-5-sonnet-latest",
-                displayName: "Claude 3.5 Sonnet",
-                summary: "State-of-the-art prose formatting, logic preservation, and coding polish.",
+                id: "claude-sonnet-5-6",
+                displayName: "Claude Sonnet 5.6",
+                summary: "Best Claude prose polish and logic preservation.",
                 latencyTier: .medium,
-                estimatedLatencyMs: 750,
                 isRecommended: false,
-                tags: ["🎯 Accurate", "Developer", "Nuance"]
+                tags: ["🎯 Accurate", "Nuance"],
+                inputPricePerMTok: 2.0,
+                outputPricePerMTok: 10.0,
+                figuresSource: "Read 2026-12-21: price from platform.claude.com/docs/en/about-claude/pricing. Anthropic publishes no speed figure, only the relative label Fast."
             )
         ]
     )
@@ -352,22 +425,26 @@ public enum CloudProviderCatalog {
         transcriptionModels: [],
         cleanupModels: [
             CloudModelOption(
-                id: "deepseek-chat",
-                displayName: "DeepSeek V3 (Chat)",
-                summary: "Ultra low cost, high capability speech formatting and rewriting.",
+                id: "deepseek-flash",
+                displayName: "DeepSeek V4.1 Flash",
+                summary: "Low-cost fast model for speech formatting and rewriting.",
                 latencyTier: .fast,
-                estimatedLatencyMs: 350,
                 isRecommended: true,
-                tags: ["⚡ Fast", "Ultra Cheap"]
+                tags: ["⚡ Fast", "Ultra Cheap"],
+                inputPricePerMTok: 0.3,
+                outputPricePerMTok: 1.2,
+                figuresSource: "Read 2026-12-21: price from api-docs.deepseek.com/quick_start/pricing at peak rates; off-peak (UTC 10:00-01:00 and weekends) is half. DeepSeek publishes no speed figure."
             ),
             CloudModelOption(
-                id: "deepseek-reasoner",
-                displayName: "DeepSeek R1 (Reasoner)",
-                summary: "Chain-of-thought reasoning for complex technical dictation.",
-                latencyTier: .slow,
-                estimatedLatencyMs: 1200,
+                id: "deepseek-v4-pro",
+                displayName: "DeepSeek V4 Pro",
+                summary: "Stronger reasoning for complex technical dictation.",
+                latencyTier: .medium,
                 isRecommended: false,
-                tags: ["🧠 Reasoning", "Technical", "CoT"]
+                tags: ["Quality", "Technical"],
+                inputPricePerMTok: 1.32,
+                outputPricePerMTok: 3.96,
+                figuresSource: "Read 2026-12-21: price from api-docs.deepseek.com/quick_start/pricing at peak rates; off-peak (UTC 10:00-01:00 and weekends) is half. DeepSeek publishes no speed figure."
             )
         ]
     )
@@ -386,27 +463,33 @@ public enum CloudProviderCatalog {
                 displayName: "Qwen 2.5 0.5B (Ollama)",
                 summary: "Ultra-fast local SLM running on local Ollama server.",
                 latencyTier: .instant,
-                estimatedLatencyMs: 150,
                 isRecommended: true,
-                tags: ["⚡ Instant", "Private"]
+                tags: ["⚡ Instant", "Private"],
+                inputPricePerMTok: 0,
+                outputPricePerMTok: 0,
+                figuresSource: "Runs on your own Ollama server, so there is no per-token cost. Speed depends on your hardware."
             ),
             CloudModelOption(
                 id: "qwen2.5:1.5b",
                 displayName: "Qwen 2.5 1.5B (Ollama)",
                 summary: "Higher accuracy local rewriting via Ollama server.",
                 latencyTier: .fast,
-                estimatedLatencyMs: 300,
                 isRecommended: false,
-                tags: ["⚡ Fast", "Private"]
+                tags: ["⚡ Fast", "Private"],
+                inputPricePerMTok: 0,
+                outputPricePerMTok: 0,
+                figuresSource: "Runs on your own Ollama server, so there is no per-token cost. Speed depends on your hardware."
             ),
             CloudModelOption(
                 id: "llama3.2:1b",
                 displayName: "Llama 3.2 1B (Ollama)",
                 summary: "Compact Meta model for on-device dictation polish.",
                 latencyTier: .fast,
-                estimatedLatencyMs: 250,
                 isRecommended: false,
-                tags: ["Fast", "Private"]
+                tags: ["Fast", "Private"],
+                inputPricePerMTok: 0,
+                outputPricePerMTok: 0,
+                figuresSource: "Runs on your own Ollama server, so there is no per-token cost. Speed depends on your hardware."
             )
         ]
     )
@@ -744,13 +827,37 @@ public enum CloudProviderCatalog {
         ],
         cleanupModels: [
             CloudModelOption(
-                id: "mistral-small-latest",
-                displayName: "Mistral Small",
-                summary: "Fast and cost-effective text cleanup.",
+                id: "ministral-3b-latest",
+                displayName: "Ministral 3 (3B)",
+                summary: "Smallest Mistral model for quick punctuation and filler cleanup.",
                 latencyTier: .fast,
-                estimatedLatencyMs: 250,
+                isRecommended: false,
+                tags: ["⚡ Fast", "Cheap"],
+                inputPricePerMTok: 0.1,
+                outputPricePerMTok: 0.1,
+                figuresSource: "Read 2026-12-21: price from docs.mistral.ai/inference/pricing. Mistral publishes no speed figure; tier is by model size."
+            ),
+            CloudModelOption(
+                id: "ministral-8b-latest",
+                displayName: "Ministral 3 (8B)",
+                summary: "Fast, low-cost cleanup with better phrasing.",
+                latencyTier: .fast,
                 isRecommended: true,
-                tags: ["⚡ Fast", "Cost-effective"]
+                tags: ["⚡ Fast", "Cost-effective"],
+                inputPricePerMTok: 0.15,
+                outputPricePerMTok: 0.15,
+                figuresSource: "Read 2026-12-21: price from docs.mistral.ai/inference/pricing. Mistral publishes no speed figure; tier is by model size."
+            ),
+            CloudModelOption(
+                id: "mistral-small-latest",
+                displayName: "Mistral Small 4",
+                summary: "Stronger rewriting and tone alignment.",
+                latencyTier: .medium,
+                isRecommended: false,
+                tags: ["Quality"],
+                inputPricePerMTok: 0.15,
+                outputPricePerMTok: 0.6,
+                figuresSource: "Read 2026-12-21: price from docs.mistral.ai/inference/pricing. Mistral publishes no speed figure; tier is by model size."
             )
         ]
     )
@@ -793,13 +900,26 @@ public enum CloudProviderCatalog {
         ],
         cleanupModels: [
             CloudModelOption(
-                id: "gemini-2.0-flash",
-                displayName: "Gemini 2.0 Flash",
-                summary: "High-speed multimodal cleanup and summarization.",
+                id: "gemini-3.5-flash-lite",
+                displayName: "Gemini 3.5 Flash-Lite",
+                summary: "Lowest-latency Gemini for cleanup and summarization. Output price includes thinking tokens.",
                 latencyTier: .fast,
-                estimatedLatencyMs: 200,
                 isRecommended: true,
-                tags: ["⚡ Fast", "Multimodal"]
+                tags: ["⚡ Fast", "Cheap"],
+                inputPricePerMTok: 0.3,
+                outputPricePerMTok: 2.5,
+                figuresSource: "Read 2026-12-21: price from aistudio.google.com/docs/models/gemini-3.5-flash-lite. Google publishes no speed figure; tier is the smaller or larger model in its lineup."
+            ),
+            CloudModelOption(
+                id: "gemini-3.8-flash",
+                displayName: "Gemini 3.8 Flash",
+                summary: "Higher quality Gemini for rewriting. Price shown is from 2027-01-01.",
+                latencyTier: .medium,
+                isRecommended: false,
+                tags: ["Quality"],
+                inputPricePerMTok: 1.5,
+                outputPricePerMTok: 7.5,
+                figuresSource: "Read 2026-12-21: price from aistudio.google.com/docs/models/gemini-3.8-flash. Google publishes no speed figure; tier is the smaller or larger model in its lineup. Introductory price until 2026-12-31 is $0.75 in / $3.75 out."
             )
         ]
     )
@@ -842,13 +962,15 @@ public enum CloudProviderCatalog {
         ],
         cleanupModels: [
             CloudModelOption(
-                id: "grok-2-latest",
-                displayName: "Grok 2",
-                summary: "High-intelligence text cleanup and tone editing.",
+                id: "grok-4.20-0309-non-reasoning",
+                displayName: "Grok 4.20 (non-reasoning)",
+                summary: "Direct text cleanup and tone editing with no reasoning delay.",
                 latencyTier: .medium,
-                estimatedLatencyMs: 400,
                 isRecommended: true,
-                tags: ["Quality"]
+                tags: ["Quality"],
+                inputPricePerMTok: 1.25,
+                outputPricePerMTok: 2.5,
+                figuresSource: "Read 2026-12-21: price from docs.x.ai/docs/models. xAI publishes no speed figure; non-reasoning so it answers without a thinking delay."
             )
         ]
     )
@@ -1011,13 +1133,26 @@ public enum CloudProviderCatalog {
         ],
         cleanupModels: [
             CloudModelOption(
-                id: "anthropic/claude-3.5-haiku",
-                displayName: "Claude 3.5 Haiku (OpenRouter)",
+                id: "anthropic/claude-haiku-5.5",
+                displayName: "Claude Haiku 5.5 (OpenRouter)",
                 summary: "Fast text formatting and rewrite via OpenRouter.",
                 latencyTier: .fast,
-                estimatedLatencyMs: 300,
                 isRecommended: true,
-                tags: ["⚡ Fast"]
+                tags: ["⚡ Fast"],
+                inputPricePerMTok: 0.1,
+                outputPricePerMTok: 0.5,
+                figuresSource: "Read 2026-12-21: price from openrouter.ai model page. OpenRouter prices vary by upstream provider; this is the default route. No speed figure published."
+            ),
+            CloudModelOption(
+                id: "deepseek/deepseek-v4.1-flash-1214",
+                displayName: "DeepSeek V4.1 Flash (OpenRouter)",
+                summary: "Low-cost formatting via OpenRouter.",
+                latencyTier: .fast,
+                isRecommended: false,
+                tags: ["⚡ Fast", "Cheap"],
+                inputPricePerMTok: 0.15,
+                outputPricePerMTok: 0.6,
+                figuresSource: "Read 2026-12-21: price from openrouter.ai model page. OpenRouter prices vary by upstream provider; this is the default route. No speed figure published."
             )
         ]
     )
@@ -1085,4 +1220,16 @@ public enum CloudProviderCatalog {
         guard let p = provider(for: providerId) else { return nil }
         return p.cleanupModels.first { $0.id.lowercased() == modelId.lowercased() }
     }
+
+    /// Cleanup model ids the provider has retired or announced for shutdown, and what replaces them.
+    public static let retiredCleanupModelReplacements: [String: String] = [
+        "llama-3.1-8b-instant": "openai/gpt-oss-20b",
+        "llama-3.3-70b-versatile": "openai/gpt-oss-120b",
+        "mixtral-8x7b-32768": "openai/gpt-oss-20b",
+        "deepseek-chat": "deepseek-flash",
+        "deepseek-reasoner": "deepseek-flash",
+        "grok-2-latest": "grok-4.20-0309-non-reasoning",
+        "claude-3-5-haiku-latest": "claude-haiku-5-5",
+        "claude-3-5-sonnet-latest": "claude-sonnet-5-6",
+    ]
 }
