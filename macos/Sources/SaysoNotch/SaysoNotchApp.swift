@@ -7601,6 +7601,7 @@ private struct SaysoCloudModelRowCard: View {
             )
         }
         .buttonStyle(.plain)
+        .help(model.figuresSource ?? "")
     }
 }
 
@@ -7766,6 +7767,7 @@ private struct AICleanupWorkspace: View {
                         }
                     }
                     .labelsHidden()
+                    .help(currentProvider.cleanupModels.first { $0.id == model.settings.selectedCloudCleanupModelId }?.figuresSource ?? "")
                 }
 
                 if currentProvider.id == "custom" {
