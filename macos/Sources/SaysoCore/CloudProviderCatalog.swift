@@ -89,11 +89,14 @@ public struct CloudModelOption: Identifiable, Codable, Equatable, Sendable {
         self.figuresSource = figuresSource
     }
 
-    /// "$0.05 in / $0.08 out per 1M tokens", or nil when the provider publishes no price.
+    /// When the price and speed figures were last read from provider docs. Update with them.
+    public static let figuresDateLabel = "Dec 2026"
+
+    /// "$0.05 in / $0.08 out per 1M tokens, est. Dec 2026", or nil when the provider publishes no price.
     public var costBadge: String? {
         guard let input = inputPricePerMTok, let output = outputPricePerMTok else { return nil }
         if input == 0, output == 0 { return "Free (runs locally)" }
-        return "$\(Self.formatPrice(input)) in / $\(Self.formatPrice(output)) out per 1M tokens"
+        return "$\(Self.formatPrice(input)) in / $\(Self.formatPrice(output)) out per 1M tokens, est. \(Self.figuresDateLabel)"
     }
 
     /// One line for a popup menu: name, speed, then cost.
@@ -192,6 +195,12 @@ public struct CloudProvider: Identifiable, Codable, Equatable, Sendable {
     /// Cleanup models fastest first, so pickers list the quickest option at the top.
     public var cleanupModelsBySpeed: [CloudModelOption] {
         cleanupModels.sorted { CloudModelOption.isFaster($0, than: $1) }
+    }
+
+    /// True when the app offers a fixed list of cleanup models for this provider, so an id outside
+    /// the list is a stale one. Custom endpoints and local servers accept any model name.
+    public var hasFixedCleanupModelList: Bool {
+        !cleanupModels.isEmpty && id != "custom" && id != "ollama"
     }
 
     /// The model chosen when the user switches to this provider: the recommended one,
@@ -1228,15 +1237,40 @@ public enum CloudProviderCatalog {
         return p.cleanupModels.first { $0.id.lowercased() == modelId.lowercased() }
     }
 
-    /// Cleanup model ids the provider has retired or announced for shutdown, and what replaces them.
-    public static let retiredCleanupModelReplacements: [String: String] = [
-        "llama-3.1-8b-instant": "openai/gpt-oss-20b",
-        "llama-3.3-70b-versatile": "openai/gpt-oss-120b",
-        "mixtral-8x7b-32768": "openai/gpt-oss-20b",
-        "deepseek-chat": "deepseek-flash",
-        "deepseek-reasoner": "deepseek-flash",
-        "grok-2-latest": "grok-4.20-0309-non-reasoning",
-        "claude-3-5-haiku-latest": "claude-haiku-5-5",
-        "claude-3-5-sonnet-latest": "claude-sonnet-5-6",
+    /// Cleanup model ids a provider has retired or announced for shutdown, keyed by provider id,
+    /// and what replaces each. Keyed by provider so a custom endpoint that reuses a model name is left alone.
+    public static let retiredCleanupModelReplacements: [String: [String: String]] = [
+        "groq": [
+            "llama-3.1-8b-instant": "openai/gpt-oss-20b",
+            "llama-3.3-70b-versatile": "openai/gpt-oss-120b",
+            "mixtral-8x7b-32768": "openai/gpt-oss-20b",
+        ],
+        "openai": [
+            "gpt-4o-mini": "gpt-6-luna",
+            "gpt-4.1-mini": "gpt-6-luna",
+            "gpt-4o": "gpt-6.1-terra",
+        ],
+        "anthropic": [
+            "claude-3-5-haiku-latest": "claude-haiku-5-5",
+            "claude-3-5-sonnet-latest": "claude-sonnet-5-6",
+        ],
+        "google": ["gemini-2.0-flash": "gemini-3.5-flash-lite"],
+        "deepseek": [
+            "deepseek-chat": "deepseek-flash",
+            "deepseek-reasoner": "deepseek-flash",
+        ],
+        "xai": ["grok-2-latest": "grok-4.20-0309-non-reasoning"],
+        "openrouter": ["anthropic/claude-3.5-haiku": "anthropic/claude-haiku-5.5"],
     ]
+
+    /// The replacement for a retired cleanup model of `providerId`, if that model was retired.
+    public static func retiredCleanupModelReplacement(for modelId: String, providerId: String) -> String? {
+        retiredCleanupModelReplacements[providerId]?[modelId]
+    }
+
+    /// Like `retiredCleanupModelReplacement` when the provider is not known, such as a dictation
+    /// profile's model override. Retired ids are unique across providers, so the first match is it.
+    public static func retiredCleanupModelReplacement(for modelId: String) -> String? {
+        retiredCleanupModelReplacements.values.lazy.compactMap { $0[modelId] }.first
+    }
 }

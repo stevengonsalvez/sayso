@@ -42,7 +42,7 @@ import Testing
     #expect(settings.autoCorrectionsPromotionThreshold == 3)
     #expect(!settings.cleanupEnabled)
     #expect(!settings.cloudCleanupEnabled)
-    #expect(settings.byokCleanupModel == "gpt-4.1-mini")
+    #expect(settings.byokCleanupModel == "openai/gpt-oss-20b")
     #expect(settings.speechLanguage == .english)
     #expect(settings.speechVoiceIdentifier == nil)
     #expect(settings.speechRate == 0.5)

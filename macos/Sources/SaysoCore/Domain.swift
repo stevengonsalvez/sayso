@@ -332,7 +332,7 @@ public struct SaysoSettings: Codable, Equatable, Sendable {
     public var formatSpokenNumbers = true
     public var cloudCleanupEnabled = false
     public var byokCleanupBaseURL = "https://api.groq.com/openai/v1"
-    public var byokCleanupModel = "gpt-4.1-mini"
+    public var byokCleanupModel = "openai/gpt-oss-20b"
     public var lexicon: [String: String] = [:]
     public var legacyLexiconMigrated = false
     public var autoCorrectionsEnabled = false
@@ -406,12 +406,34 @@ public struct SaysoSettings: Codable, Equatable, Sendable {
         language = .english
     }
 
-    /// Swaps a saved cleanup model the provider has retired for its replacement, so a returning
-    /// user is not left on a model that no longer answers. Custom ids are left alone.
+    /// Moves a saved cleanup model the provider has retired onto its replacement, and any model
+    /// the app no longer lists for a fixed-list provider onto that provider's default, so a returning
+    /// user is not left on a model that no longer answers. Custom endpoints are left alone.
     public mutating func migrateRetiredCleanupModels() {
-        let replacements = CloudProviderCatalog.retiredCleanupModelReplacements
-        if let replacement = replacements[selectedCloudCleanupModelId] { selectedCloudCleanupModelId = replacement }
-        if let replacement = replacements[byokCleanupModel] { byokCleanupModel = replacement }
+        let providerId = selectedCloudCleanupProviderId
+        if let provider = CloudProviderCatalog.provider(for: providerId), provider.hasFixedCleanupModelList {
+            if let replacement = CloudProviderCatalog.retiredCleanupModelReplacement(for: selectedCloudCleanupModelId, providerId: providerId) {
+                selectedCloudCleanupModelId = replacement
+            } else if !provider.cleanupModels.contains(where: { $0.id == selectedCloudCleanupModelId }),
+                      let fallback = provider.defaultCleanupModel {
+                selectedCloudCleanupModelId = fallback.id
+            }
+            // The model sent to the provider follows the picker when this config is the provider's own endpoint.
+            if byokCleanupBaseURL == provider.defaultBaseURL, !provider.cleanupModels.contains(where: { $0.id == byokCleanupModel }) {
+                byokCleanupModel = CloudProviderCatalog.retiredCleanupModelReplacement(for: byokCleanupModel, providerId: providerId)
+                    ?? selectedCloudCleanupModelId
+            }
+        }
+        migrateRetiredCleanupModelOverride(in: &dictationProfile)
+        for index in dictationProfileOverrides.indices {
+            migrateRetiredCleanupModelOverride(in: &dictationProfileOverrides[index].profile)
+        }
+    }
+
+    private func migrateRetiredCleanupModelOverride(in profile: inout DictationProfile) {
+        guard let model = profile.cleanupModelOverride,
+              let replacement = CloudProviderCatalog.retiredCleanupModelReplacement(for: model) else { return }
+        profile.cleanupModelOverride = replacement
     }
 
     private enum CodingKeys: String, CodingKey {

@@ -47,7 +47,7 @@ private func provider(_ models: [CloudModelOption]) -> CloudProvider {
 @Test func speedAndCostBadgesShowTheFigures() {
     let model = option("m", tps: 480, input: 0.05, output: 0.08)
     #expect(model.speedBadge == "⚡ 480 tok/s")
-    #expect(model.costBadge == "$0.05 in / $0.08 out per 1M tokens")
+    #expect(model.costBadge == "$0.05 in / $0.08 out per 1M tokens, est. Dec 2026")
     #expect(option("n", tps: 90, input: 3, output: 15).speedBadge == "90 tok/s")
     #expect(option("none").costBadge == nil)
 }
@@ -72,32 +72,85 @@ private func provider(_ models: [CloudModelOption]) -> CloudProvider {
 }
 
 @Test func noListedCleanupModelIsOneThatWasRetired() {
-    let retired = Set(CloudProviderCatalog.retiredCleanupModelReplacements.keys)
-    for provider in CloudProviderCatalog.all {
-        for model in provider.cleanupModels {
-            #expect(!retired.contains(model.id), "\(provider.id)/\(model.id) is retired")
+    for (providerId, replacements) in CloudProviderCatalog.retiredCleanupModelReplacements {
+        let listed = CloudProviderCatalog.provider(for: providerId)?.cleanupModels.map(\.id) ?? []
+        for (retired, replacement) in replacements {
+            #expect(!listed.contains(retired), "\(providerId)/\(retired) is retired but still listed")
+            #expect(listed.contains(replacement), "\(providerId)/\(replacement) is not listed")
         }
     }
-    for replacement in CloudProviderCatalog.retiredCleanupModelReplacements.values {
-        #expect(CloudProviderCatalog.all.contains { $0.cleanupModels.contains { $0.id == replacement } }, "\(replacement) is not listed")
+}
+
+@Test func everyCleanupModelTheOldCatalogListedIsMappedOrStillListed() {
+    let oldCatalog: [String: [String]] = [
+        "groq": ["llama-3.1-8b-instant", "llama-3.3-70b-versatile", "mixtral-8x7b-32768"],
+        "openai": ["gpt-4o-mini", "gpt-4.1-mini", "gpt-4o"],
+        "anthropic": ["claude-3-5-haiku-latest", "claude-3-5-sonnet-latest"],
+        "deepseek": ["deepseek-chat", "deepseek-reasoner"],
+        "google": ["gemini-2.0-flash"],
+        "xai": ["grok-2-latest"],
+        "openrouter": ["anthropic/claude-3.5-haiku"],
+        "mistral": ["mistral-small-latest"],
+    ]
+    for (providerId, ids) in oldCatalog {
+        let provider = CloudProviderCatalog.provider(for: providerId)
+        for id in ids {
+            let listed = provider?.cleanupModels.contains { $0.id == id } ?? false
+            let mapped = CloudProviderCatalog.retiredCleanupModelReplacement(for: id, providerId: providerId) != nil
+            #expect(listed || mapped, "\(providerId)/\(id) would keep being sent")
+        }
     }
 }
 
 @Test func aSavedRetiredCleanupModelMovesToItsReplacement() {
     var settings = SaysoSettings()
     settings.selectedCloudCleanupModelId = "llama-3.1-8b-instant"
-    settings.byokCleanupModel = "my-own-model"
     settings.migrateRetiredCleanupModels()
     #expect(settings.selectedCloudCleanupModelId == "openai/gpt-oss-20b")
-    #expect(settings.byokCleanupModel == "my-own-model")
+    #expect(settings.byokCleanupModel == "openai/gpt-oss-20b")
+}
+
+@Test func theMappingIsPerProviderSoACustomEndpointKeepsItsModelName() {
+    var settings = SaysoSettings()
+    settings.selectedCloudCleanupProviderId = "custom"
+    settings.selectedCloudCleanupModelId = "deepseek-chat"
+    settings.byokCleanupBaseURL = "https://llm.internal.example/v1"
+    settings.byokCleanupModel = "deepseek-chat"
+    settings.migrateRetiredCleanupModels()
+    #expect(settings.selectedCloudCleanupModelId == "deepseek-chat")
+    #expect(settings.byokCleanupModel == "deepseek-chat")
+}
+
+@Test func anUnlistedModelOfAFixedListProviderFallsBackToItsDefault() {
+    var settings = SaysoSettings()
+    settings.selectedCloudCleanupProviderId = "anthropic"
+    settings.selectedCloudCleanupModelId = "claude-3-5-haiku-20241022"
+    settings.byokCleanupBaseURL = CloudProviderCatalog.anthropic.defaultBaseURL
+    settings.byokCleanupModel = "claude-3-5-haiku-20241022"
+    settings.migrateRetiredCleanupModels()
+    #expect(settings.selectedCloudCleanupModelId == "claude-haiku-5-5")
+    #expect(settings.byokCleanupModel == "claude-haiku-5-5")
+}
+
+@Test func aProfileOverrideOfARetiredModelIsMigrated() {
+    var settings = SaysoSettings()
+    settings.dictationProfile = DictationProfile(name: "Mail", cleanupModelOverride: "gpt-4o")
+    settings.dictationProfileOverrides = [
+        .init(bundleIdentifier: "com.example.app", profile: DictationProfile(name: "App", cleanupModelOverride: "grok-2-latest")),
+        .init(bundleIdentifier: "com.example.other", profile: DictationProfile(name: "Other", cleanupModelOverride: "my-own-model")),
+    ]
+    settings.migrateRetiredCleanupModels()
+    #expect(settings.dictationProfile.cleanupModelOverride == "gpt-6.1-terra")
+    #expect(settings.dictationProfileOverrides[0].profile.cleanupModelOverride == "grok-4.20-0309-non-reasoning")
+    #expect(settings.dictationProfileOverrides[1].profile.cleanupModelOverride == "my-own-model")
 }
 
 @Test func thePickerLabelCarriesNameSpeedAndCostInOneLine() throws {
     let model = try #require(CloudProviderCatalog.groq.cleanupModelsBySpeed.first)
-    #expect(model.pickerLabel == "GPT OSS 20B  ·  ⚡ 1000 tok/s  ·  $0.17 in / $0.36 out per 1M tokens")
+    #expect(model.pickerLabel == "GPT OSS 20B  ·  ⚡ 1000 tok/s  ·  $0.17 in / $0.36 out per 1M tokens, est. Dec 2026")
 }
 
 @Test func pricesShowTwoDecimalsUnlessMoreAreNeeded() {
-    #expect(option("a", input: 0.8, output: 4).costBadge == "$0.80 in / $4.00 out per 1M tokens")
-    #expect(option("b", input: 0.075, output: 1.32).costBadge == "$0.075 in / $1.32 out per 1M tokens")
+    #expect(option("a", input: 0.8, output: 4).costBadge == "$0.80 in / $4.00 out per 1M tokens, est. Dec 2026")
+    #expect(option("b", input: 0.075, output: 1.32).costBadge == "$0.075 in / $1.32 out per 1M tokens, est. Dec 2026")
 }
