@@ -91,3 +91,13 @@ private func provider(_ models: [CloudModelOption]) -> CloudProvider {
     #expect(settings.selectedCloudCleanupModelId == "openai/gpt-oss-20b")
     #expect(settings.byokCleanupModel == "my-own-model")
 }
+
+@Test func thePickerLabelCarriesNameSpeedAndCostInOneLine() throws {
+    let model = try #require(CloudProviderCatalog.groq.cleanupModelsBySpeed.first)
+    #expect(model.pickerLabel == "GPT OSS 20B  ·  ⚡ 1000 tok/s  ·  $0.17 in / $0.36 out per 1M tokens")
+}
+
+@Test func pricesShowTwoDecimalsUnlessMoreAreNeeded() {
+    #expect(option("a", input: 0.8, output: 4).costBadge == "$0.80 in / $4.00 out per 1M tokens")
+    #expect(option("b", input: 0.075, output: 1.32).costBadge == "$0.075 in / $1.32 out per 1M tokens")
+}

@@ -96,14 +96,21 @@ public struct CloudModelOption: Identifiable, Codable, Equatable, Sendable {
         return "$\(Self.formatPrice(input)) in / $\(Self.formatPrice(output)) out per 1M tokens"
     }
 
+    /// One line for a popup menu: name, speed, then cost.
+    public var pickerLabel: String {
+        ([displayName, speedBadge, costBadge].compactMap { $0 }).joined(separator: "  ·  ")
+    }
+
     /// Average of input and output price, used only to break speed ties.
     public var blendedPricePerMTok: Double? {
         guard let input = inputPricePerMTok, let output = outputPricePerMTok else { return nil }
         return (input + output) / 2
     }
 
+    /// Two decimals ("$0.80", "$4.00"); a price that needs more ("$0.075") keeps them.
     static func formatPrice(_ value: Double) -> String {
-        String(format: "%g", value)
+        let cents = String(format: "%.2f", value)
+        return Double(cents) == value ? cents : String(format: "%g", value)
     }
 
     /// Fastest first: documented tokens per second, then the latency tier, then latency, then

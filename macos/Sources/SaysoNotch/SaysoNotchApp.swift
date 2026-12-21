@@ -7759,13 +7759,10 @@ private struct AICleanupWorkspace: View {
                             model.save()
                         }
                     )) {
+                        // A macOS popup menu keeps only the first Text of a row, so build one string.
                         ForEach(currentProvider.cleanupModelsBySpeed) { opt in
-                            HStack {
-                                Text(opt.displayName)
-                                Spacer()
-                                Text([opt.speedBadge, opt.costBadge].compactMap { $0 }.joined(separator: " · "))
-                            }
-                            .tag(opt.id)
+                            Text(opt.pickerLabel)
+                                .tag(opt.id)
                         }
                     }
                     .labelsHidden()
