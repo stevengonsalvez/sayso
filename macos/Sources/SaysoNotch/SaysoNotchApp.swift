@@ -420,6 +420,7 @@ final class SaysoAppModel: ObservableObject {
         var saved = settingsStore.load()
         let persistedSettings = saved
         saved.applyFirstRunDefaults()
+        saved.migrateRetiredCleanupModels()
         if !saved.route.supportsDictation { saved.route = .local }
         if saved != persistedSettings { settingsStore.save(saved) }
         if CommandLine.arguments.contains("--automation-server") {
@@ -7545,6 +7546,12 @@ private struct SaysoCloudModelRowCard: View {
                         .foregroundStyle(SaysoPalette.muted)
                         .fixedSize(horizontal: false, vertical: true)
 
+                    if let cost = model.costBadge {
+                        Text(cost)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(SaysoPalette.brandAmber)
+                    }
+
                     if !model.tags.isEmpty {
                         HStack(spacing: 4) {
                             ForEach(model.tags, id: \.self) { tag in
@@ -7725,7 +7732,7 @@ private struct AICleanupWorkspace: View {
                         model.settings.selectedCloudCleanupProviderId = newId
                         if let p = CloudProviderCatalog.provider(for: newId) {
                             model.settings.byokCleanupBaseURL = p.defaultBaseURL
-                            if let firstModel = p.cleanupModels.first {
+                            if let firstModel = p.defaultCleanupModel {
                                 model.settings.selectedCloudCleanupModelId = firstModel.id
                                 model.settings.byokCleanupModel = firstModel.id
                             }
@@ -7752,11 +7759,11 @@ private struct AICleanupWorkspace: View {
                             model.save()
                         }
                     )) {
-                        ForEach(currentProvider.cleanupModels) { opt in
+                        ForEach(currentProvider.cleanupModelsBySpeed) { opt in
                             HStack {
                                 Text(opt.displayName)
                                 Spacer()
-                                Text(opt.speedBadge)
+                                Text([opt.speedBadge, opt.costBadge].compactMap { $0 }.joined(separator: " · "))
                             }
                             .tag(opt.id)
                         }
@@ -9532,7 +9539,7 @@ private struct ModelsWorkspace: View {
                             ) {
                                 model.settings.selectedCloudCleanupProviderId = p.id
                                 model.settings.byokCleanupBaseURL = p.defaultBaseURL
-                                if let first = p.cleanupModels.first {
+                                if let first = p.defaultCleanupModel {
                                     model.settings.selectedCloudCleanupModelId = first.id
                                     model.settings.byokCleanupModel = first.id
                                 }
@@ -9650,7 +9657,7 @@ private struct ModelsWorkspace: View {
 
         if !currentCleanupProvider.cleanupModels.isEmpty {
             VStack(spacing: 8) {
-                ForEach(currentCleanupProvider.cleanupModels) { opt in
+                ForEach(currentCleanupProvider.cleanupModelsBySpeed) { opt in
                     SaysoCloudModelRowCard(
                         model: opt,
                         isSelected: model.settings.selectedCloudCleanupModelId == opt.id
