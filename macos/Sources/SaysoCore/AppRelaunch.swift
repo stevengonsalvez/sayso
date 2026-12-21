@@ -39,6 +39,9 @@ public enum AppRelaunch {
             return false
         }
         NSApplication.shared.terminate(nil)
+        // terminate(nil) alone can leave this app running (seen on a packaged build), which
+        // would leave the helper waiting; the helper reopens the bundle once this exits.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { exit(0) }
         return true
     }
 }
