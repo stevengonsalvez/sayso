@@ -1,0 +1,197 @@
+name: macOS release
+
+# Tag `macos-vX.Y.Z` builds Sayso Notch, wraps it in a DMG and publishes a GitHub release.
+#
+#   adhoc   no environment, no secrets. Runs on every dispatch and, until the repository
+#           variable SAYSO_MACOS_SIGN_IDENTITY exists, on every tag. Ad hoc signed, NOT notarised.
+#   signed  environment `macos-release` (holds the SAYSO_MACOS_* secrets, see
+#           docs/macos-release-plan.md). Runs only for tag pushes once the variable is set.
+#
+# workflow_dispatch builds the files as a run artifact and publishes nothing.
+
+on:
+  push:
+    tags: ["macos-v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  adhoc:
+    name: Ad hoc DMG
+    if: ${{ !(github.event_name == 'push' && vars.SAYSO_MACOS_SIGN_IDENTITY != '') }}
+    runs-on: macos-latest
+    timeout-minutes: 40
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+        working-directory: macos
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Resolve version and file names
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
+            version="${GITHUB_REF_NAME#macos-v}"
+          else
+            version="0.0.0"
+          fi
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "bad version: $version"; exit 1; }
+          {
+            echo "SAYSO_VERSION=$version"
+            echo "BASE=Sayso-Notch-${version}-adhoc"
+            echo "OUT=$RUNNER_TEMP/release"
+          } >> "$GITHUB_ENV"
+
+      - name: Install icon tooling
+        run: command -v rsvg-convert >/dev/null || brew install librsvg
+
+      - name: Package app (ad hoc)
+        env:
+          SAYSO_CODESIGN_IDENTITY: "-"
+        run: ./Scripts/package-app.sh
+
+      - name: Verify app bundle
+        run: |
+          app='.artifacts/Sayso Notch.app'
+          codesign --verify --deep --strict --verbose=2 "$app"
+          [[ "$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" == "$SAYSO_VERSION" ]]
+          codesign -d --entitlements :- "$app" 2>&1 | grep -q 'com.apple.security.device.audio-input'
+
+      - name: Build DMG, zip and checksums
+        run: |
+          mkdir -p "$OUT"
+          ./Scripts/make-dmg.sh "$OUT/$BASE.dmg"
+          ./Scripts/release-files.sh "$OUT" "$BASE"
+          sed "s/@BASE@/$BASE/g" ../.github/release-notes/adhoc.md > "$RUNNER_TEMP/notes.md"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: github.event_name != 'push'
+        with:
+          name: sayso-notch-release-files
+          path: ${{ runner.temp }}/release/*
+          retention-days: 7
+
+      - name: Publish GitHub release
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          # --latest=false keeps the Android release as "Latest".
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || \
+            gh release create "$GITHUB_REF_NAME" --verify-tag --latest=false \
+              --title "Sayso Notch for macOS $SAYSO_VERSION" --notes-file "$RUNNER_TEMP/notes.md"
+          gh release upload "$GITHUB_REF_NAME" "$OUT"/* --clobber
+
+  signed:
+    name: Developer ID DMG (notarised)
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/macos-v') && vars.SAYSO_MACOS_SIGN_IDENTITY != '' }}
+    runs-on: macos-latest
+    timeout-minutes: 60
+    environment: macos-release
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+        working-directory: macos
+    env:
+      SAYSO_MACOS_SIGN_IDENTITY: ${{ vars.SAYSO_MACOS_SIGN_IDENTITY }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Resolve version and file names
+        run: |
+          version="${GITHUB_REF_NAME#macos-v}"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "bad version: $version"; exit 1; }
+          {
+            echo "SAYSO_VERSION=$version"
+            echo "BASE=Sayso-Notch-${version}"
+            echo "OUT=$RUNNER_TEMP/release"
+          } >> "$GITHUB_ENV"
+
+      - name: Install icon tooling
+        run: command -v rsvg-convert >/dev/null || brew install librsvg
+
+      - name: Import Developer ID certificate
+        env:
+          CERT_B64: ${{ secrets.SAYSO_MACOS_CERT_P12_B64 }}
+          CERT_PASSWORD: ${{ secrets.SAYSO_MACOS_CERT_PASSWORD }}
+        run: |
+          kc="$RUNNER_TEMP/sayso-release.keychain-db"
+          kc_pass=$(uuidgen)
+          echo "SAYSO_KEYCHAIN=$kc" >> "$GITHUB_ENV"
+          security create-keychain -p "$kc_pass" "$kc"
+          security set-keychain-settings -lut 3600 "$kc"
+          security unlock-keychain -p "$kc_pass" "$kc"
+          echo "$CERT_B64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$kc" -P "$CERT_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$kc_pass" "$kc" >/dev/null
+          existing=$(security list-keychains -d user | tr -d '"')
+          # shellcheck disable=SC2086
+          security list-keychains -d user -s "$kc" $existing
+
+      - name: Package app (Developer ID)
+        env:
+          SAYSO_CODESIGN_IDENTITY: ${{ vars.SAYSO_MACOS_SIGN_IDENTITY }}
+        run: ./Scripts/package-app.sh
+
+      - name: Notarise and staple app
+        env:
+          KEY_B64: ${{ secrets.SAYSO_MACOS_NOTARY_KEY_P8_B64 }}
+          KEY_ID: ${{ secrets.SAYSO_MACOS_NOTARY_KEY_ID }}
+          ISSUER_ID: ${{ secrets.SAYSO_MACOS_NOTARY_ISSUER_ID }}
+        run: |
+          echo "$KEY_B64" | base64 --decode > "$RUNNER_TEMP/notary.p8"
+          ditto -c -k --keepParent '.artifacts/Sayso Notch.app' "$RUNNER_TEMP/notarise.zip"
+          xcrun notarytool submit "$RUNNER_TEMP/notarise.zip" --key "$RUNNER_TEMP/notary.p8" --key-id "$KEY_ID" --issuer "$ISSUER_ID" --wait
+          xcrun stapler staple '.artifacts/Sayso Notch.app'
+          spctl --assess --type execute -vv '.artifacts/Sayso Notch.app'
+
+      - name: Verify app bundle
+        run: |
+          app='.artifacts/Sayso Notch.app'
+          codesign --verify --deep --strict --verbose=2 "$app"
+          [[ "$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" == "$SAYSO_VERSION" ]]
+          codesign -d --entitlements :- "$app" 2>&1 | grep -q 'com.apple.security.device.audio-input'
+
+      - name: Build, notarise and staple DMG, then zip and checksums
+        env:
+          SAYSO_DMG_SIGN_IDENTITY: ${{ vars.SAYSO_MACOS_SIGN_IDENTITY }}
+          KEY_ID: ${{ secrets.SAYSO_MACOS_NOTARY_KEY_ID }}
+          ISSUER_ID: ${{ secrets.SAYSO_MACOS_NOTARY_ISSUER_ID }}
+        run: |
+          mkdir -p "$OUT"
+          ./Scripts/make-dmg.sh "$OUT/$BASE.dmg"
+          xcrun notarytool submit "$OUT/$BASE.dmg" --key "$RUNNER_TEMP/notary.p8" --key-id "$KEY_ID" --issuer "$ISSUER_ID" --wait
+          xcrun stapler staple "$OUT/$BASE.dmg"
+          ./Scripts/release-files.sh "$OUT" "$BASE"
+          sed "s/@BASE@/$BASE/g" ../.github/release-notes/signed.md > "$RUNNER_TEMP/notes.md"
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || \
+            gh release create "$GITHUB_REF_NAME" --verify-tag --latest=false \
+              --title "Sayso Notch for macOS $SAYSO_VERSION" --notes-file "$RUNNER_TEMP/notes.md"
+          gh release upload "$GITHUB_REF_NAME" "$OUT"/* --clobber
+
+      - name: Remove signing material
+        if: always()
+        run: |
+          [[ -z "${SAYSO_KEYCHAIN:-}" ]] || security delete-keychain "$SAYSO_KEYCHAIN"
+          rm -f "$RUNNER_TEMP/cert.p12" "$RUNNER_TEMP/notary.p8"
