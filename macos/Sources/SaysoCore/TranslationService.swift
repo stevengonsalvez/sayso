@@ -110,6 +110,26 @@ public struct OpenAICompatibleTranscriptCleaner: Sendable {
     }
 }
 
+/// Request parameters that current-generation OpenAI and Anthropic chat endpoints reject or that
+/// slow a short cleanup call. Other providers and older models keep the fixed temperature of 0.
+enum ChatRequestPolicy {
+    /// Claude 4.7 and later reject a temperature below 1 on the OpenAI-compatible endpoint, and
+    /// GPT-6 reasoning models are not guaranteed to accept one, so omit it for those.
+    static func temperature(baseURL: URL, model: String) -> Int? {
+        isAnthropic(baseURL) || isGPT6(baseURL, model) ? nil : 0
+    }
+
+    /// GPT-6 reasons at medium effort by default, which can outlast the cleanup timeout.
+    static func reasoningEffort(baseURL: URL, model: String) -> String? {
+        isGPT6(baseURL, model) ? "none" : nil
+    }
+
+    private static func isAnthropic(_ url: URL) -> Bool { url.host() == "api.anthropic.com" }
+    private static func isGPT6(_ url: URL, _ model: String) -> Bool {
+        url.host() == "api.openai.com" && model.hasPrefix("gpt-6")
+    }
+}
+
 private struct OpenAICompatibleChatClient: Sendable {
     private let baseURL: URL
     private let apiKey: String
@@ -130,7 +150,8 @@ private struct OpenAICompatibleChatClient: Sendable {
         let body = ChatRequest(
             model: model,
             messages: [.init(role: "system", content: systemPrompt), .init(role: "user", content: userPrompt)],
-            temperature: 0
+            temperature: ChatRequestPolicy.temperature(baseURL: baseURL, model: model),
+            reasoningEffort: ChatRequestPolicy.reasoningEffort(baseURL: baseURL, model: model)
         )
         var request = URLRequest(url: baseURL.appending(path: "chat/completions"))
         request.httpMethod = "POST"
@@ -152,7 +173,13 @@ private struct OpenAICompatibleChatClient: Sendable {
         struct Message: Encodable { let role: String; let content: String }
         let model: String
         let messages: [Message]
-        let temperature: Int
+        let temperature: Int?
+        let reasoningEffort: String?
+
+        private enum CodingKeys: String, CodingKey {
+            case model, messages, temperature
+            case reasoningEffort = "reasoning_effort"
+        }
     }
 
     private struct ChatResponse: Decodable {
