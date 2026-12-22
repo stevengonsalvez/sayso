@@ -61,8 +61,94 @@ struct ControlRunEngineTests {
         #expect(desktop.audit.count == 1)
     }
 
-    @Test func safetyDeniesInstantCommandWithoutModelOrDispatch() async throws {
+    private let systemCalculator = InstalledDesktopApplication(
+        name: "Calculator", bundleIdentifier: "com.apple.calculator",
+        applicationURL: URL(fileURLWithPath: "/System/Applications/Calculator.app")
+    )
+
+    @Test(arguments: ["Open Calculator", "open calculator."])
+    func trustedInstantCalculatorLaunchesOnceWithoutReview(command: String) async throws {
         let desktop = Desktop()
+        desktop.applications = [systemCalculator]
+        let run = try desktop.engine(goal: command, useStream: true)
+
+        #expect(await run.run() == .finished(.completed, message: "Control completed"))
+        #expect(run.pendingReviewID == nil)
+        #expect(desktop.requests.isEmpty)
+        #expect(desktop.streamRequests == 0)
+        #expect(desktop.executed.count == 1)
+        let dispatched = try #require(desktop.executed.first)
+        #expect(dispatched.step.action == .activateApplication(
+            bundleIdentifier: systemCalculator.bundleIdentifier, applicationURL: systemCalculator.applicationURL
+        ))
+        #expect(dispatched.step.planningSource == .deterministic)
+        #expect(ControlPolicy.evaluate(dispatched.step, mode: .drive).verdict == .allow)
+        #expect(!dispatched.approved)
+    }
+
+    @Test(arguments: ["other path", "other identity", "duplicate identity", "explicit filename", "local review"])
+    func calculatorLaunchOutsideInstantExceptionKeepsReview(scenario: String) async throws {
+        let desktop = Desktop()
+        let copy = InstalledDesktopApplication(
+            name: "Calculator", bundleIdentifier: systemCalculator.bundleIdentifier,
+            applicationURL: URL(fileURLWithPath: "/Users/Shared/Calculator.app")
+        )
+        desktop.applications = [systemCalculator]
+        switch scenario {
+        case "other path": desktop.applications = [copy]
+        case "other identity":
+            desktop.applications = [.init(name: "Calculator", bundleIdentifier: "test.calculator",
+                                          applicationURL: systemCalculator.applicationURL)]
+        case "duplicate identity": desktop.applications.append(copy)
+        default: break
+        }
+        let run = try desktop.engine(
+            goal: scenario == "explicit filename" ? "Open Calculator.app" : "Open Calculator",
+            requiresLocalReview: scenario == "local review"
+        )
+
+        guard case let .review(step) = await run.run() else { Issue.record("Expected review"); return }
+        #expect(step.requiresConfirmation)
+        #expect(desktop.requests.isEmpty)
+        #expect(desktop.executed.isEmpty)
+    }
+
+    @Test(arguments: [ControlExecutionMode.dryRun, .guide, .background])
+    func trustedCalculatorNeverDispatchesOutsideDrive(mode: ControlExecutionMode) async throws {
+        let desktop = Desktop()
+        desktop.applications = [systemCalculator]
+        let run = try desktop.engine(goal: "Open Calculator", mode: mode)
+
+        guard case let .finished(outcome, _) = await run.run() else { Issue.record("Expected terminal result"); return }
+        #expect(outcome == (mode == .background ? .failed : .completed))
+        #expect(desktop.requests.isEmpty)
+        #expect(desktop.executed.isEmpty)
+    }
+
+    @Test func plannedCalculatorLaunchAndClickStillRequireReview() async throws {
+        let desktop = Desktop()
+        desktop.applications = [systemCalculator]
+        desktop.read = { (Desktop.snapshot(elements: [.init(id: "continue", role: "AXButton", title: "Continue")]), nil) }
+        let run = try desktop.engine(
+            goal: "Open Calculator then click Continue", useStream: true,
+            streamLines: [#"{"command":"open Calculator","confidence":0.95}"#,
+                          #"{"command":"click Continue","confidence":0.95}"#]
+        )
+
+        guard case let .review(launch) = await run.run(),
+              case let .review(click) = await run.run(approving: launch.id) else {
+            Issue.record("Expected launch and click reviews")
+            return
+        }
+        #expect(launch.planningSource == .model)
+        #expect(click.candidateTitle == "Continue")
+        #expect(desktop.executed.map(\.step.id) == [launch.id])
+    }
+
+    @Test(arguments: ["scroll down", "Open Calculator"])
+    func safetyDeniesInstantCommandWithoutModelOrDispatch(command: String) async throws {
+        let desktop = Desktop()
+        desktop.applications = [systemCalculator]
         var captures = 0
         desktop.read = {
             captures += 1
@@ -70,7 +156,7 @@ struct ControlRunEngineTests {
                           focusedRole: "", focusedValue: "", isProtected: captures > 1, observations: [], elements: []), nil)
         }
         let store = ControlAuditStore(fileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
-        let run = try desktop.engine(goal: "scroll down", audit: store)
+        let run = try desktop.engine(goal: command, audit: store)
         #expect(await run.run() == .finished(.failed, message: SaysoError.protectedTarget.localizedDescription))
         #expect(desktop.requests.isEmpty)
         #expect(desktop.executed.isEmpty)
@@ -764,16 +850,24 @@ private final class Desktop {
               focusedRole: "", focusedValue: "", isProtected: false, observations: observations, elements: elements)
     }
 
-    func engine(goal: String, isTryNow: Bool = false, mode: ControlExecutionMode = .drive, useStream: Bool = false, audit store: ControlAuditStore? = nil) throws -> ControlRunEngine {
+    func engine(
+        goal: String, isTryNow: Bool = false, mode: ControlExecutionMode = .drive,
+        requiresLocalReview: Bool = false, useStream: Bool = false, streamLines: [String] = [],
+        audit store: ControlAuditStore? = nil
+    ) throws -> ControlRunEngine {
         try .init(
             cycle: .init(goal: goal), installedApplications: applications, isTryNow: isTryNow, mode: mode,
+            requiresLocalReview: requiresLocalReview,
             plan: { request in
                 self.requests.append(request)
                 return try await self.decide(request)
             },
             streamPlan: useStream ? { _ in
                 self.streamRequests += 1
-                return AsyncThrowingStream { $0.finish() }
+                return AsyncThrowingStream { continuation in
+                    for line in streamLines { continuation.yield(line) }
+                    continuation.finish()
+                }
             } : nil,
             capture: { try self.read() },
             execute: { step, approved, checkDispatch in
