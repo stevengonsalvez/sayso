@@ -307,7 +307,7 @@ public final class ControlRunEngine {
                         case let .execute(candidate, completesGoal):
                             plannedFingerprint = result.fingerprint
                             step = candidate
-                            finishes = completesGoal && calculatorTask == nil
+                            finishes = (completesGoal || isTryNow) && calculatorTask == nil
                         }
                         planned(step.reason)
                         try checkCancellation()

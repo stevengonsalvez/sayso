@@ -25,29 +25,36 @@ struct ControlPlannerRouteTests {
         #expect(desktop.executed.isEmpty)
     }
 
-    @Test func tryNowSelectedPlannerStillRequiresCalculatorReview() async throws {
+    @Test(arguments: [ControlEffect.observed, .alreadySatisfied])
+    func tryNowSelectedPlannerStillRequiresCalculatorReview(effect: ControlEffect) async throws {
         let desktop = Desktop()
         let calculator = InstalledDesktopApplication(name: "Calculator", bundleIdentifier: "com.apple.calculator",
             applicationURL: URL(fileURLWithPath: "/System/Applications/Calculator.app"))
+        var starts = 0
+        var targetChanged = false
         let route = SaysoAppModel.controlStreamPlanner(for: try ControlPlannerModel(parsing: "ollama:fixture"),
             settings: { .init() }) { _, _ in
-            Self.lines(#"{"command":"open Calculator","confidence":0.99}"#, Self.done)
+            starts += 1
+            return starts == 1 ? Self.lines(#"{"command":"open Calculator","confidence":0.99}"#, Self.done)
+                : Self.lines(Self.scroll)
         }
         let engine = try ControlRunEngine(cycle: .init(goal: "Open Calculator"), installedApplications: [calculator],
             isTryNow: true, mode: .drive, plan: { _ in Issue.record("Unexpected Jev fallback"); return (.blocked, []) },
-            streamPlan: route, capture: { (desktop.snapshot, nil) },
+            streamPlan: route, capture: { (desktop.snapshot, targetChanged ? "com.apple.calculator" : nil) },
             execute: { step, _, checkDispatch in
                 try checkDispatch()
                 desktop.executed.append(step)
-                return .init(step: step, effect: .observed, result: "Fixture action")
+                targetChanged = true
+                return .init(step: step, effect: effect, result: "Fixture action")
             })
         guard case let .review(step) = await engine.run() else {
             Issue.record("Expected Calculator review")
             return
         }
         #expect(desktop.executed.isEmpty)
-        _ = await engine.run(approving: step.id)
+        #expect(await engine.run(approving: step.id) == .finished(.completed, message: "Control completed"))
         #expect(desktop.executed.count == 1)
+        #expect(starts == 1)
     }
 
     @Test func staleCaptureAtAppRouteCannotDispatch() async throws {
