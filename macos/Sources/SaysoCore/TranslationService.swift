@@ -110,6 +110,43 @@ public struct OpenAICompatibleTranscriptCleaner: Sendable {
     }
 }
 
+/// Request parameters that current-generation OpenAI and Anthropic chat endpoints reject or that
+/// slow a short cleanup call. Decided by model id, since the same model is reachable through
+/// OpenRouter and other hosts. Other models keep the fixed temperature of 0.
+enum ChatRequestPolicy {
+    /// Claude 4.7 and later reject a temperature below 1 on the OpenAI-compatible endpoint, and
+    /// GPT-6 reasoning models are not guaranteed to accept one, so omit it for those.
+    static func temperature(model: String) -> Int? {
+        let name = bareName(model)
+        return name.hasPrefix("claude-") || name.hasPrefix("gpt-6") ? nil : 0
+    }
+
+    /// GPT-6 reasons at medium effort by default, which can outlast the cleanup timeout. Only
+    /// OpenAI's own endpoint takes `reasoning_effort` under that name.
+    static func reasoningEffort(baseURL: URL, model: String) -> String? {
+        baseURL.host() == "api.openai.com" && bareName(model).hasPrefix("gpt-6") ? "none" : nil
+    }
+
+    /// "anthropic/claude-haiku-5.5" becomes "claude-haiku-5.5".
+    private static func bareName(_ model: String) -> String {
+        (model.split(separator: "/").last.map(String.init) ?? model).lowercased()
+    }
+}
+
+/// Body of an OpenAI-compatible chat completion request. Nil fields are left out.
+struct ChatCompletionRequest: Encodable {
+    struct Message: Encodable { let role: String; let content: String }
+    let model: String
+    let messages: [Message]
+    let temperature: Int?
+    let reasoningEffort: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case model, messages, temperature
+        case reasoningEffort = "reasoning_effort"
+    }
+}
+
 private struct OpenAICompatibleChatClient: Sendable {
     private let baseURL: URL
     private let apiKey: String
@@ -127,10 +164,11 @@ private struct OpenAICompatibleChatClient: Sendable {
         guard ProviderEndpointPolicy.allows(baseURL) else {
             throw SaysoError.unavailable("\(failureLabel) provider must use HTTPS")
         }
-        let body = ChatRequest(
+        let body = ChatCompletionRequest(
             model: model,
             messages: [.init(role: "system", content: systemPrompt), .init(role: "user", content: userPrompt)],
-            temperature: 0
+            temperature: ChatRequestPolicy.temperature(model: model),
+            reasoningEffort: ChatRequestPolicy.reasoningEffort(baseURL: baseURL, model: model)
         )
         var request = URLRequest(url: baseURL.appending(path: "chat/completions"))
         request.httpMethod = "POST"
@@ -146,13 +184,6 @@ private struct OpenAICompatibleChatClient: Sendable {
             throw SaysoError.unavailable("\(failureLabel) response")
         }
         return result
-    }
-
-    private struct ChatRequest: Encodable {
-        struct Message: Encodable { let role: String; let content: String }
-        let model: String
-        let messages: [Message]
-        let temperature: Int
     }
 
     private struct ChatResponse: Decodable {

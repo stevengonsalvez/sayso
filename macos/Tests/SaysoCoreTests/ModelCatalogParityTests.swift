@@ -131,7 +131,7 @@ struct ModelCatalogParityTests {
         #expect(decoded.selectedCloudProviderId == "groq")
         #expect(decoded.selectedCloudModelId == "distil-whisper-large-v3-en")
         #expect(decoded.selectedCloudCleanupProviderId == "groq")
-        #expect(decoded.selectedCloudCleanupModelId == "llama-3.1-8b-instant")
+        #expect(decoded.selectedCloudCleanupModelId == "openai/gpt-oss-20b")
         #expect(decoded.selectedLocalSlmModelId == "local-slm/qwen2.5-0.5b")
         #expect(decoded.selectedLocalAsrModelId == "sherpa-onnx-nemo-parakeet_tdt_ctc_110m-en-36000-int8")
     }
