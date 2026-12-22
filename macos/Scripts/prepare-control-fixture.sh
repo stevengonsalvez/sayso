@@ -36,7 +36,7 @@ control_swift() {
     swift "$operation" --scratch-path "$root/build" -j 3 "$@"
 }
 
-suites='DesktopControlSettingTests|JevCycleConfidenceTests|ControlAXMessagingTests|ControlRunEngineTests|FixtureDemoPlannerTests|FixtureEngineTests|FixtureApplicationTests'
+suites='DesktopControlSettingTests|JevCycleConfidenceTests|ControlAXMessagingTests|ControlRunEngineTests|FixtureDemoPlannerTests|FixtureEngineTests|FixtureApplicationTests|ControlScenarioTests'
 control_swift test --filter "$suites" > "$proof/tests.log" 2>&1 || {
     tail -50 "$proof/tests.log" >&2
     exit 1
@@ -49,7 +49,7 @@ control_swift build --product SaysoControlFixture >&2
 control_swift build --product sayso-control-demo >&2
 bin=$(control_swift build --show-bin-path)
 # SwiftPM's native build description ties these binaries to this checkout.
-for source in SaysoControlFixture/SaysoControlFixtureApp.swift SaysoControlDemoRunner/SaysoControlDemoRunner.swift; do
+for source in SaysoControlFixture/SaysoControlFixtureApp.swift SaysoControlDemoRunner/SaysoControlDemoRunner.swift SaysoControlDemoRunner/ScenarioCommand.swift SaysoControlDemo/ControlScenarios.swift; do
     grep -Fq "$(pwd -P)/Sources/$source" "$bin/description.json" || {
         echo "Cannot verify $source. Check the worktree and SwiftPM build description." >&2
         exit 1

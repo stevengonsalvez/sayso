@@ -1,0 +1,133 @@
+import Carbon.HIToolbox
+import CoreGraphics
+import Foundation
+import SaysoControlDemo
+import Testing
+@testable import SaysoCore
+
+@MainActor
+struct ControlScenarioTests {
+    @Test(arguments: ControlScenario.allCases)
+    func runsAcrossTwoApps(_ scenario: ControlScenario) async throws {
+        let desktop = Desktop()
+        let report = try await ControlScenarios.run(
+            scenario, primary: desktop.primary, secondary: desktop.secondary,
+            capture: { (desktop.snapshot(desktop.front), desktop.front) }, read: { desktop.snapshot($0).observations },
+            execute: desktop.dispatch, decide: { _, options in options[0] },
+            switchApp: { desktop.front = desktop.secondary.bundleIdentifier },
+            replaceElement: { desktop.replaced = true },
+            doubleEscape: { engine in
+                var classifier = ControlInputClassifier()
+                let first = try Self.escape(at: 1)
+                let second = try Self.escape(at: 900_000_001)
+                try #require(classifier.observe(first) == .takeover)
+                try #require(engine.pauseForUserTakeover())
+                #expect(await engine.run() == .paused)
+                #expect(desktop.dispatches.count == 4)
+                try #require(classifier.observe(second) == .emergencyCancel)
+                return await engine.cancel(message: "Scenario emergency cancelled.")
+            }
+        )
+        let common = ["Stage scenario", "Activate second app", "Second fixture action", "Return to primary app"]
+        let evidence = ["Primary: staged", "Activated second app", "Secondary: used", "Returned to primary app"]
+        switch scenario {
+        case .happy, .takeover:
+            #expect(report.terminal == "completed")
+            #expect(desktop.dispatches == common + ["Finish scenario"])
+            #expect(report.effects == evidence + ["Scenario result: finished"])
+        case .clarification:
+            #expect(report.terminal == "completed")
+            #expect(desktop.dispatches == common + ["Finish alternate"])
+            #expect(report.effects == evidence + ["Scenario result: alternate"])
+        case .deny, .cancel, .doubleEscape:
+            #expect(report.terminal == "cancelled")
+            #expect(desktop.dispatches == common)
+            #expect(report.effects == evidence)
+        case .appSwitch, .staleElement:
+            #expect(report.terminal == "failed")
+            #expect(desktop.dispatches == common)
+            #expect(report.effects == evidence)
+        }
+        #expect(report.dispatchCount == desktop.dispatches.count)
+    }
+
+    @Test func successfulAuditWithoutVisibleEffectFails() async throws {
+        let desktop = Desktop()
+        desktop.suppressSecondaryEffect = true
+        do {
+            _ = try await ControlScenarios.run(
+                .happy, primary: desktop.primary, secondary: desktop.secondary,
+                capture: { (desktop.snapshot(desktop.front), desktop.front) }, read: { desktop.snapshot($0).observations },
+                execute: desktop.dispatch, decide: { _, options in options[0] },
+                switchApp: {}, replaceElement: {}, doubleEscape: { _ in .unchanged }
+            )
+            Issue.record("Observed audit without visible effect incorrectly passed")
+        } catch SaysoError.invalidAction(let message) {
+            #expect(message.contains("Unverified effect: Secondary: used"))
+        }
+        #expect(desktop.dispatches == ["Stage scenario", "Activate second app", "Second fixture action"])
+    }
+
+    private static func escape(at timestamp: CGEventTimestamp) throws -> ControlInputSample {
+        let event = try #require(CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_Escape), keyDown: true))
+        event.timestamp = timestamp
+        event.setIntegerValueField(.eventSourceUnixProcessID, value: 0)
+        event.setIntegerValueField(.eventSourceStateID, value: Int64(CGEventSourceStateID.hidSystemState.rawValue))
+        return ControlInputSample(.keyDown, event: event)
+    }
+
+    @MainActor
+    private final class Desktop {
+        let primary = ControlScenarios.Surface(
+            bundleIdentifier: "ai.sayso.scenario.primary", pressTitle: "Stage scenario",
+            initialObservation: "Primary: ready", effectObservation: "Primary: staged"
+        )
+        let secondary = ControlScenarios.Surface(
+            bundleIdentifier: "ai.sayso.scenario.secondary", pressTitle: "Second fixture action",
+            initialObservation: "Secondary: ready", effectObservation: "Secondary: used"
+        )
+        var front = "ai.sayso.scenario.primary"
+        var primaryValue = "Primary: ready"
+        var secondaryValue = "Secondary: ready"
+        var replaced = false
+        var suppressSecondaryEffect = false
+        var dispatches: [String] = []
+
+        func snapshot(_ bundle: String) -> DesktopSnapshot {
+            let isPrimary = bundle == primary.bundleIdentifier
+            let labels = isPrimary ? ["Stage scenario", replaced ? "Replacement" : "Finish scenario", "Finish alternate"] :
+                ["Second fixture action"]
+            return .init(
+                processIdentifier: isPrimary ? 501 : 502, applicationName: bundle,
+                windowTitle: "Test window", focusedRole: "", focusedValue: "", isProtected: false,
+                observations: [isPrimary ? primaryValue : secondaryValue],
+                elements: labels.map { .init(id: $0, role: "AXButton", title: $0) }
+            )
+        }
+
+        func dispatch(_ step: ControlPlanStep, _ approved: Bool, _ checkDispatch: ControlRunEngine.DispatchCheck)
+            throws -> ControlAuditEntry {
+            try #require(approved)
+            try checkDispatch()
+            let title = try #require(step.candidateTitle)
+            switch step.action {
+            case let .press(id, fingerprint):
+                try #require(snapshot(front).fingerprint == fingerprint && id == title)
+                switch (front, id) {
+                case (primary.bundleIdentifier, "Stage scenario"): primaryValue = "Primary: staged"
+                case (primary.bundleIdentifier, "Finish scenario"): primaryValue = "Scenario result: finished"
+                case (primary.bundleIdentifier, "Finish alternate"): primaryValue = "Scenario result: alternate"
+                case (secondary.bundleIdentifier, "Second fixture action"):
+                    if !suppressSecondaryEffect { secondaryValue = "Secondary: used" }
+                default: throw SaysoError.staleTarget
+                }
+            case let .activate(bundle):
+                try #require(bundle != front)
+                front = bundle
+            default: throw SaysoError.invalidAction("Unexpected action")
+            }
+            dispatches.append(title)
+            return .init(step: step, effect: .observed, result: "Fixture audit")
+        }
+    }
+}

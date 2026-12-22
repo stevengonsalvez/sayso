@@ -19,6 +19,16 @@ struct SaysoControlDemoRunner {
 
     @MainActor
     private static func run() async throws {
+        let arguments = Array(CommandLine.arguments.dropFirst())
+        if arguments.first == "scenario" {
+            guard arguments.count == 3 || (arguments.count == 4 && arguments[3] == "--physical-escape") else {
+                throw SaysoError.invalidAction("Usage: sayso-control-demo scenario NAME DIRECTORY [--physical-escape]")
+            }
+            return try await ScenarioCommand.run(
+                name: arguments[1], output: URL(fileURLWithPath: arguments[2], isDirectory: true),
+                physicalEscape: arguments.count == 4
+            )
+        }
         guard CommandLine.arguments.count == 2 else {
             throw SaysoError.invalidAction("Pass an existing directory for fixture screenshots.")
         }
@@ -115,7 +125,7 @@ struct SaysoControlDemoRunner {
         }
     }
 
-    private static func screenshot(pid: pid_t, to url: URL) throws {
+    static func screenshot(pid: pid_t, to url: URL) throws {
         guard let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
             throw SaysoError.unavailable("Fixture window")
         }
