@@ -49,6 +49,9 @@ struct ControlScenarioTests {
             #expect(report.effects == evidence)
         }
         #expect(report.dispatchCount == desktop.dispatches.count)
+        let interrupted = scenario == .cancel || scenario == .doubleEscape
+        #expect(report.cancelledDispatchRejected == interrupted)
+        #expect(desktop.attempts == (interrupted ? common + ["Finish scenario"] : desktop.dispatches))
     }
 
     @Test func successfulAuditWithoutVisibleEffectFails() async throws {
@@ -66,6 +69,48 @@ struct ControlScenarioTests {
             #expect(message.contains("Unverified effect: Secondary: used"))
         }
         #expect(desktop.dispatches == ["Stage scenario", "Activate second app", "Second fixture action"])
+    }
+
+    @Test(arguments: [true, false])
+    func rejectsEffectAlreadyPresent(onPrimary: Bool) async throws {
+        let desktop = Desktop()
+        let staleSurface = onPrimary ? desktop.primary : desktop.secondary
+        do {
+            _ = try await ControlScenarios.run(
+                .happy, primary: desktop.primary, secondary: desktop.secondary,
+                capture: { (desktop.snapshot(desktop.front), desktop.front) },
+                read: { bundle in
+                    desktop.snapshot(bundle).observations + (bundle == staleSurface.bundleIdentifier ? [staleSurface.effectObservation] : [])
+                },
+                execute: desktop.dispatch, decide: { _, options in options[0] },
+                switchApp: {}, replaceElement: {}, doubleEscape: { _ in .unchanged }
+            )
+            Issue.record("Pre-existing effect incorrectly passed")
+        } catch SaysoError.invalidAction(let message) {
+            #expect(message == "App is not fresh: \(staleSurface.bundleIdentifier)")
+        }
+        #expect(desktop.attempts.isEmpty)
+    }
+
+    @Test func cancelledRunFailsIfExecutorDoesNotCheckDispatch() async throws {
+        let desktop = Desktop()
+        do {
+            _ = try await ControlScenarios.run(
+                .cancel, primary: desktop.primary, secondary: desktop.secondary,
+                capture: { (desktop.snapshot(desktop.front), desktop.front) }, read: { desktop.snapshot($0).observations },
+                execute: { step, approved, checkDispatch in
+                    if step.candidateTitle == "Finish scenario" {
+                        throw SaysoError.staleTarget
+                    }
+                    return try desktop.dispatch(step, approved, checkDispatch)
+                },
+                decide: { _, options in options[0] }, switchApp: {}, replaceElement: {}, doubleEscape: { _ in .unchanged }
+            )
+            Issue.record("Cancellation incorrectly passed without checking the dispatch guard")
+        } catch SaysoError.invalidAction(let message) {
+            #expect(message == "Executor did not reject the cancelled dispatch")
+        }
+        #expect(desktop.dispatches.count == 4)
     }
 
     private static func escape(at timestamp: CGEventTimestamp) throws -> ControlInputSample {
@@ -91,6 +136,7 @@ struct ControlScenarioTests {
         var secondaryValue = "Secondary: ready"
         var replaced = false
         var suppressSecondaryEffect = false
+        var attempts: [String] = []
         var dispatches: [String] = []
 
         func snapshot(_ bundle: String) -> DesktopSnapshot {
@@ -108,8 +154,9 @@ struct ControlScenarioTests {
         func dispatch(_ step: ControlPlanStep, _ approved: Bool, _ checkDispatch: ControlRunEngine.DispatchCheck)
             throws -> ControlAuditEntry {
             try #require(approved)
-            try checkDispatch()
             let title = try #require(step.candidateTitle)
+            attempts.append(title)
+            try checkDispatch()
             switch step.action {
             case let .press(id, fingerprint):
                 try #require(snapshot(front).fingerprint == fingerprint && id == title)

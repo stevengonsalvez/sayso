@@ -42,7 +42,7 @@ control_swift test --filter "$suites" > "$proof/tests.log" 2>&1 || {
     exit 1
 }
 tail -6 "$proof/tests.log" >&2
-for check in approvalExecutesOnceAndObservesResult denialDoesNotExecute bindsOnlyLiveExpectedPIDAndApplicationPaths; do
+for check in approvalExecutesOnceAndObservesResult denialDoesNotExecute bindsOnlyLiveExpectedPIDAndApplicationPaths runsAcrossTwoApps successfulAuditWithoutVisibleEffectFails rejectsEffectAlreadyPresent cancelledRunFailsIfExecutorDoesNotCheckDispatch; do
     grep -q "$check.*passed" "$proof/tests.log" || { echo "Missing pass for $check" >&2; exit 1; }
 done
 control_swift build --product SaysoControlFixture >&2

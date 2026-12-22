@@ -31,6 +31,7 @@ public enum ControlScenarios {
         public let message: String
         public let effects: [String]
         public let dispatchCount: Int
+        public let cancelledDispatchRejected: Bool
         public let primaryBundle: String
         public let secondaryBundle: String
         public let elapsedMilliseconds: Int64
@@ -62,15 +63,19 @@ public enum ControlScenarios {
         let started = ContinuousClock.now
         try require(primary.bundleIdentifier != secondary.bundleIdentifier, "Scenario needs two distinct app identities")
         try require(try capture().bundleIdentifier == primary.bundleIdentifier, "Primary app is not active")
-        try require(try read(primary.bundleIdentifier).contains(primary.initialObservation), "Primary fixture is not fresh")
-        try require(try read(secondary.bundleIdentifier).contains(secondary.initialObservation), "Second app is not fresh")
+        for surface in [primary, secondary] {
+            let observations = try read(surface.bundleIdentifier)
+            try require(observations.contains(surface.initialObservation) && !observations.contains(surface.effectObservation),
+                        "App is not fresh: \(surface.bundleIdentifier)")
+        }
 
         let titles = [primary.pressTitle, "Activate second app", secondary.pressTitle, "Return to primary app"]
         let targetBundles = [primary.bundleIdentifier, primary.bundleIdentifier,
                              secondary.bundleIdentifier, secondary.bundleIdentifier]
         var effects: [String] = []
         var dispatchCount = 0
-        var cancelAtDispatch = false
+        var cancelledDispatchRejected = false
+        let interruptsDispatch = scenario == .cancel || scenario == .doubleEscape
         weak var currentEngine: ControlRunEngine?
         let engine = try ControlRunEngine(
             cycle: JevControlRunState(goal: "Run the offline desktop sequence"), mode: .drive,
@@ -100,33 +105,46 @@ public enum ControlScenarios {
             capture: capture,
             execute: { step, approved, checkDispatch in
                 try require(approved, "Engine dispatched without explicit approval")
-                if cancelAtDispatch, let currentEngine {
-                    _ = await currentEngine.cancel(message: "Scenario cancelled before dispatch.")
-                }
-                if scenario == .doubleEscape, dispatchCount == 4, let currentEngine {
-                    guard case .finished(.cancelled, _) = try await doubleEscape(currentEngine) else {
-                        throw SaysoError.invalidAction("Double Escape did not cancel the in-flight command")
-                    }
-                }
-                try checkDispatch()
-                let entry = try await execute(step, approved, checkDispatch)
-                dispatchCount += 1
+                try require(dispatchCount < 5, "Unexpected extra dispatch")
                 let observed: String
                 switch dispatchCount {
-                case 1: observed = primary.effectObservation
-                case 2:
-                    try require(try capture().bundleIdentifier == secondary.bundleIdentifier, "Second app did not become active")
-                    observed = "Activated second app"
-                case 3: observed = secondary.effectObservation
-                case 4:
-                    try require(try capture().bundleIdentifier == primary.bundleIdentifier, "Primary app did not become active")
-                    observed = "Returned to primary app"
-                case 5: observed = scenario == .clarification ? alternateObservation : finalObservation
-                default: throw SaysoError.invalidAction("Unexpected extra dispatch")
+                case 0: observed = primary.effectObservation
+                case 1: observed = "Activated second app"
+                case 2: observed = secondary.effectObservation
+                case 3: observed = "Returned to primary app"
+                default: observed = scenario == .clarification ? alternateObservation : finalObservation
                 }
-                if [1, 3, 5].contains(dispatchCount) {
-                    let bundle = dispatchCount == 3 ? secondary.bundleIdentifier : primary.bundleIdentifier
-                    try require(try read(bundle).contains(observed), "Unverified effect: \(observed)")
+                let pressedBundle: String? = switch dispatchCount {
+                case 0, 4: primary.bundleIdentifier
+                case 2: secondary.bundleIdentifier
+                default: nil
+                }
+                if let pressedBundle {
+                    try require(try !read(pressedBundle).contains(observed), "Effect preceded dispatch: \(observed)")
+                }
+                let interruption = interruptsDispatch && dispatchCount == 4
+                if interruption, let currentEngine {
+                    if scenario == .cancel {
+                        _ = await currentEngine.cancel(message: "Scenario cancelled before dispatch.")
+                    } else {
+                        guard case .finished(.cancelled, _) = try await doubleEscape(currentEngine) else {
+                            throw SaysoError.invalidAction("Double Escape did not cancel the in-flight command")
+                        }
+                    }
+                }
+                let entry = try await execute(step, approved) {
+                    do { try checkDispatch() }
+                    catch {
+                        if interruption { cancelledDispatchRejected = true }
+                        throw error
+                    }
+                }
+                dispatchCount += 1
+                if let pressedBundle {
+                    try require(try read(pressedBundle).contains(observed), "Unverified effect: \(observed)")
+                } else {
+                    let target = dispatchCount == 2 ? secondary.bundleIdentifier : primary.bundleIdentifier
+                    try require(try capture().bundleIdentifier == target, "Activation was not observed: \(observed)")
                 }
                 effects.append(observed)
                 return entry
@@ -189,8 +207,7 @@ public enum ControlScenarios {
                 outcome = await engine.cancel(message: "Scenario approval denied.")
                 expected = .cancelled
                 expectedCount = 4
-            case .cancel:
-                cancelAtDispatch = true
+            case .cancel, .doubleEscape:
                 outcome = try await approve(pending)
                 expected = .cancelled
                 expectedCount = 4
@@ -207,10 +224,6 @@ public enum ControlScenarios {
                 outcome = try await approve(fresh)
                 expected = .completed
                 expectedCount = 5
-            case .doubleEscape:
-                outcome = try await approve(pending)
-                expected = .cancelled
-                expectedCount = 4
             case .appSwitch, .staleElement:
                 if scenario == .appSwitch { try await switchApp() } else { try await replaceElement() }
                 outcome = try await approve(pending)
@@ -229,6 +242,7 @@ public enum ControlScenarios {
         if scenario == .appSwitch || scenario == .staleElement {
             try require(message == SaysoError.staleTarget.localizedDescription, "Expected stale target failure")
         }
+        try require(!interruptsDispatch || cancelledDispatchRejected, "Executor did not reject the cancelled dispatch")
         let session = await engine.sessionState()
         try require(session.phase == .finished && session.result?.rawValue == String(describing: terminal),
                     "Engine session did not reach the reported terminal state")
@@ -245,7 +259,8 @@ public enum ControlScenarios {
         }
         let elapsed = started.duration(to: .now).components
         return .init(scenario: scenario, terminal: String(describing: terminal), message: message, effects: effects,
-                     dispatchCount: dispatchCount, primaryBundle: primary.bundleIdentifier,
+                     dispatchCount: dispatchCount, cancelledDispatchRejected: cancelledDispatchRejected,
+                     primaryBundle: primary.bundleIdentifier,
                      secondaryBundle: secondary.bundleIdentifier,
                      elapsedMilliseconds: elapsed.seconds * 1_000 + elapsed.attoseconds / 1_000_000_000_000_000)
     }

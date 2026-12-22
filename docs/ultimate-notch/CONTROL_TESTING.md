@@ -147,7 +147,7 @@ The production Control engine stages the first fixture, switches to a second app
 |---|---|
 | `happy` | Five dispatches. Final fixture shows finished. |
 | `deny` | Deny the final review. Four dispatches. Fixture stays staged. |
-| `cancel` | Approve the final review. Cancellation during dispatch preparation prevents the write. |
+| `cancel` | Approve the final review. The production executor rejects the cancelled dispatch at entry. |
 | `takeover` | Enter `takeover`. Old approval fails before and after resume. Fresh review can finish. |
 | `double-escape` | Approve the final review, then enter `escape escape` to deliver scripted pause and emergency cancellation. Four dispatches. |
 | `app-switch` | The second owned app takes focus before final approval. Old target is rejected. |
@@ -160,7 +160,8 @@ For physical Escape evidence run the command below with Input Monitoring enabled
 printf '%s\n' approve approve approve approve approve |
   macos/Scripts/run-control-scenario.sh double-escape --physical-escape
 ```
- When the fixture shows **Press Esc twice now**, press Esc twice within one second. The approved action is preparing and the cue expires after 90 seconds. The production input monitor confirms the pair. The packaged-app proof for #149 remains a separate run.
+
+When the fixture shows **Press Esc twice now**, press Esc twice within one second. The approved action is preparing and the cue expires after 90 seconds. The production input monitor confirms the pair. The packaged-app proof for #149 remains a separate run.
 
 For CI and offscreen regression tests, run `cd macos && swift test --filter ControlScenarioTests`. The macOS workflow already includes the suite in its full package test step. The suite uses the production engine with a simulated desktop, independently verifies effects and terminal states, and passes offscreen key samples through the production Escape classifier. Live AX, real hardware, and voice each require their own evidence.
 
