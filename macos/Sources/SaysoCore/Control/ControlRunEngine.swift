@@ -289,6 +289,9 @@ public final class ControlRunEngine {
                         guard let result, generation == takeoverGeneration else { continue nextStep }
                         switch result.plan {
                         case .done:
+                            if isTryNow {
+                                throw SaysoError.invalidAction("Try now could not verify Calculator opened.")
+                            }
                             switch mode {
                             case .dryRun, .guide: return await complete("No further action suggested.")
                             case .background, .drive: return await complete("Control completed")
@@ -461,6 +464,10 @@ public final class ControlRunEngine {
                 if case .drag = step.action, entry.effect == .unknown || entry.effect == .notObserved {
                     await session.fail()
                     return finish(.failed, "Drag sent. Effect unconfirmed.")
+                }
+                if isTryNow, entry.effect == .unknown || entry.effect == .notObserved {
+                    await session.fail()
+                    return finish(.failed, "App launch could not be verified.")
                 }
                 if isInstant, entry.effect == .unknown || entry.effect == .notObserved {
                     if case .activateApplication = step.action {

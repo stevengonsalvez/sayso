@@ -57,6 +57,49 @@ struct ControlPlannerRouteTests {
         #expect(starts == 1)
     }
 
+    @Test(arguments: [ControlEffect.notObserved, .unknown])
+    func tryNowFailsWhenCalculatorLaunchIsUnverified(effect: ControlEffect) async throws {
+        let desktop = Desktop()
+        let calculator = InstalledDesktopApplication(name: "Calculator", bundleIdentifier: "com.apple.calculator",
+            applicationURL: URL(fileURLWithPath: "/System/Applications/Calculator.app"))
+        var starts = 0
+        let route = SaysoAppModel.controlStreamPlanner(for: try ControlPlannerModel(parsing: "ollama:fixture"),
+            settings: { .init() }) { _, _ in
+            starts += 1
+            return Self.lines(#"{"command":"open Calculator","confidence":0.99}"#, Self.done)
+        }
+        let engine = try ControlRunEngine(cycle: .init(goal: "Open Calculator"), installedApplications: [calculator],
+            isTryNow: true, mode: .drive, plan: { _ in Issue.record("Unexpected Jev fallback"); return (.blocked, []) },
+            streamPlan: route, capture: { (desktop.snapshot, nil) },
+            execute: { step, _, checkDispatch in
+                try checkDispatch()
+                desktop.executed.append(step)
+                return .init(step: step, effect: effect, result: "Unverified launch")
+            })
+        guard case let .review(step) = await engine.run() else {
+            Issue.record("Expected Calculator review")
+            return
+        }
+        #expect(await engine.run(approving: step.id) == .finished(.failed, message: "App launch could not be verified."))
+        #expect(desktop.executed.count == 1)
+        #expect(starts == 1)
+    }
+
+    @Test func tryNowRejectsDoneWithoutVerifiedLaunch() async throws {
+        let desktop = Desktop()
+        let route = SaysoAppModel.controlStreamPlanner(for: try ControlPlannerModel(parsing: "ollama:fixture"),
+            settings: { .init() }) { _, _ in Self.lines(Self.done) }
+        let engine = try ControlRunEngine(cycle: .init(goal: "Open Calculator"), isTryNow: true, mode: .drive,
+            plan: { _ in Issue.record("Unexpected Jev fallback"); return (.blocked, []) },
+            streamPlan: route, capture: { (desktop.snapshot, nil) },
+            execute: { step, _, _ in
+                desktop.executed.append(step)
+                return .init(step: step, effect: .observed, result: "Fixture action")
+            })
+        #expect(await engine.run() == .finished(.failed, message: SaysoError.invalidAction("Try now could not verify Calculator opened.").localizedDescription))
+        #expect(desktop.executed.isEmpty)
+    }
+
     @Test func staleCaptureAtAppRouteCannotDispatch() async throws {
         let desktop = Desktop()
         var starts = 0

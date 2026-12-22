@@ -149,7 +149,7 @@ struct ControlRunEngineTests {
     @Test func tryNowDoesNotUseInstantCommands() async throws {
         let desktop = Desktop()
         let run = try desktop.engine(goal: "scroll down", isTryNow: true)
-        #expect(await run.run() == .finished(.completed, message: "Control completed"))
+        #expect(await run.run() == .finished(.failed, message: SaysoError.invalidAction("Try now could not verify Calculator opened.").localizedDescription))
         #expect(desktop.requests.count == 1)
         #expect(desktop.executed.isEmpty)
     }
