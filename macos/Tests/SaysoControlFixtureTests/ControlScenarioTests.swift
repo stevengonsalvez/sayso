@@ -57,18 +57,47 @@ struct ControlScenarioTests {
     @Test func successfulAuditWithoutVisibleEffectFails() async throws {
         let desktop = Desktop()
         desktop.suppressSecondaryEffect = true
+        let failure = ControlScenarios.FailureEvidence(scenario: .happy)
+        failure.stage = .scenario
         do {
             _ = try await ControlScenarios.run(
                 .happy, primary: desktop.primary, secondary: desktop.secondary,
                 capture: { (desktop.snapshot(desktop.front), desktop.front) }, read: { desktop.snapshot($0).observations },
                 execute: desktop.dispatch, decide: { _, options in options[0] },
-                switchApp: {}, replaceElement: {}, doubleEscape: { _ in .unchanged }
+                switchApp: {}, replaceElement: {}, doubleEscape: { _ in .unchanged }, failureEvidence: failure
             )
             Issue.record("Observed audit without visible effect incorrectly passed")
         } catch SaysoError.invalidAction(let message) {
             #expect(message.contains("Unverified effect: Secondary: used"))
+            let record = try failureRecord(failure, error: SaysoError.invalidAction(message))
+            #expect(record["stage"] as? String == "scenario")
+            #expect(record["dispatchCount"] as? Int == 3)
+            #expect(record["verifiedEffects"] as? [String] == ["primaryStaged", "secondaryActivated"])
+            #expect(!record.values.contains { ($0 as? String)?.contains("Secondary: used") == true })
         }
         #expect(desktop.dispatches == ["Stage scenario", "Activate second app", "Second fixture action"])
+    }
+
+    @Test func setupFailureRecordContainsOnlySafeFields() throws {
+        let failure = ControlScenarios.FailureEvidence(scenario: .deny)
+        failure.stage = .secondaryReadiness
+        let record = try failureRecord(failure, error: SaysoError.unavailable("private AX value"))
+        #expect(record["scenario"] as? String == "deny")
+        #expect(record["outcome"] as? String == "failed")
+        #expect(record["stage"] as? String == "secondaryReadiness")
+        #expect(record["errorCode"] as? String == "unavailable")
+        #expect(record["dispatchCount"] as? Int == 0)
+        #expect(record["verifiedEffects"] as? [String] == [])
+        #expect(!record.values.contains { ($0 as? String)?.contains("private AX value") == true })
+    }
+
+    private func failureRecord(_ failure: ControlScenarios.FailureEvidence, error: Error) throws -> [String: Any] {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        _ = try failure.write(error: error, to: directory)
+        let data = try Data(contentsOf: directory.appendingPathComponent("failure.json"))
+        return try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
     }
 
     @Test(arguments: [true, false])

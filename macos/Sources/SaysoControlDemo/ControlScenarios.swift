@@ -37,6 +37,57 @@ public enum ControlScenarios {
         public let elapsedMilliseconds: Int64
     }
 
+    @MainActor
+    public final class FailureEvidence {
+        public enum Stage: String, Encodable {
+            case permissions, setup, secondaryReadiness, primaryReadiness, beforeScreenshot, scenario, afterScreenshot, report
+        }
+
+        public var stage: Stage = .permissions
+        private let scenario: ControlScenario
+        private var dispatchCount = 0
+        private var verifiedEffectCount = 0
+
+        public init(scenario: ControlScenario) {
+            self.scenario = scenario
+        }
+
+        fileprivate func record(dispatchCount: Int, verifiedEffectCount: Int) {
+            self.dispatchCount = dispatchCount
+            self.verifiedEffectCount = verifiedEffectCount
+        }
+
+        public func write(error: Error, to directory: URL) throws -> String {
+            let code = switch error {
+            case SaysoError.permissionDenied: "permissionDenied"
+            case SaysoError.unavailable("Physical double Escape was not observed"): "physicalEscapeNotObserved"
+            case SaysoError.unavailable: "unavailable"
+            case SaysoError.protectedTarget: "protectedTarget"
+            case SaysoError.staleTarget: "staleTarget"
+            case SaysoError.invalidAction: "invalidAction"
+            case is CancellationError: "cancelled"
+            default: "unexpectedError"
+            }
+            let effects = ["primaryStaged", "secondaryActivated", "secondaryPressObserved", "primaryActivated",
+                           scenario == .clarification ? "primaryAlternateObserved" : "primaryFinishObserved"]
+            let record = Record(scenario: scenario, stage: stage, errorCode: code, dispatchCount: dispatchCount,
+                                verifiedEffects: Array(effects.prefix(verifiedEffectCount)))
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            try encoder.encode(record).write(to: directory.appendingPathComponent("failure.json"), options: .withoutOverwriting)
+            return code
+        }
+
+        private struct Record: Encodable {
+            let scenario: ControlScenario
+            let outcome = "failed"
+            let stage: Stage
+            let errorCode: String
+            let dispatchCount: Int
+            let verifiedEffects: [String]
+        }
+    }
+
     public static let firstButton = "Stage scenario"
     public static let finalButton = "Finish scenario"
     public static let alternateButton = "Finish alternate"
@@ -69,7 +120,8 @@ public enum ControlScenarios {
         decide: Decide,
         switchApp: () async throws -> Void,
         replaceElement: () async throws -> Void,
-        doubleEscape: @escaping Escape
+        doubleEscape: @escaping Escape,
+        failureEvidence: FailureEvidence? = nil
     ) async throws -> Report {
         let started = ContinuousClock.now
         try require(primary.bundleIdentifier != secondary.bundleIdentifier, "Scenario needs two distinct app identities")
@@ -158,6 +210,7 @@ public enum ControlScenarios {
                     }
                 }
                 dispatchCount += 1
+                failureEvidence?.record(dispatchCount: dispatchCount, verifiedEffectCount: effects.count)
                 if let pressedBundle {
                     try require(try read(pressedBundle).contains(observed), "Unverified effect: \(observed)")
                 } else {
@@ -165,6 +218,7 @@ public enum ControlScenarios {
                     try require(try capture().bundleIdentifier == target, "Activation was not observed: \(observed)")
                 }
                 effects.append(observed)
+                failureEvidence?.record(dispatchCount: dispatchCount, verifiedEffectCount: effects.count)
                 return entry
             }
         )

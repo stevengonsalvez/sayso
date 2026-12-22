@@ -10,17 +10,43 @@ enum ScenarioCommand {
         guard let scenario = ControlScenario(rawValue: name), !physicalEscape || scenario == .doubleEscape else {
             throw SaysoError.invalidAction("Unknown scenario or invalid physical Escape option")
         }
-        guard (try output.resourceValues(forKeys: [.isDirectoryKey])).isDirectory == true else {
+        guard (try? output.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else {
             throw SaysoError.invalidAction("Pass an existing evidence directory")
         }
+        let evidence = output.appendingPathComponent("\(name)-\(UUID().uuidString)", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: evidence, withIntermediateDirectories: false,
+                                                    attributes: [.posixPermissions: 0o700])
+        } catch {
+            throw SaysoError.invalidAction("Cannot create scenario evidence directory")
+        }
+        note("Evidence: \(evidence.path)")
+        let failure = ControlScenarios.FailureEvidence(scenario: scenario)
+        var ownedPrimary: OwnedApp?
+        defer { ownedPrimary?.stop() }
+        do {
+            try await runScenario(scenario, evidence: evidence, physicalEscape: physicalEscape, failure: failure) {
+                ownedPrimary = $0
+            }
+        } catch {
+            let code = try? failure.write(error: error, to: evidence)
+            if let ownedPrimary, (try? ownedPrimary.verify()) != nil {
+                try? SaysoControlDemoRunner.screenshot(pid: ownedPrimary.pid, to: evidence.appendingPathComponent("failure.png"))
+            }
+            throw SaysoError.invalidAction(code.map { "Scenario failed at \(failure.stage.rawValue): \($0) (see failure.json)." }
+                ?? "Scenario failed at \(failure.stage.rawValue) and the failure record could not be written.")
+        }
+    }
+
+    private static func runScenario(
+        _ scenario: ControlScenario, evidence: URL, physicalEscape: Bool, failure: ControlScenarios.FailureEvidence,
+        rememberPrimary: (OwnedApp) -> Void
+    ) async throws {
         guard AXIsProcessTrusted() else { throw SaysoError.permissionDenied("Accessibility") }
         if physicalEscape && !CGPreflightListenEventAccess() {
             throw SaysoError.permissionDenied("Input Monitoring")
         }
-
-        let evidence = output.appendingPathComponent("\(name)-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: evidence, withIntermediateDirectories: false,
-                                                attributes: [.posixPermissions: 0o700])
+        failure.stage = .setup
         let replacement = evidence.appendingPathComponent("replace-control")
         let fixture = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL
             .deletingLastPathComponent().appendingPathComponent("SaysoControlFixture")
@@ -30,7 +56,7 @@ enum ScenarioCommand {
         let controller = AXDesktopController()
 
         let primary = try await OwnedApp.launch(bundle: primaryBundle, arguments: ["--scenario-primary", replacement.path])
-        defer { primary.stop() }
+        rememberPrimary(primary)
         var second: OwnedApp?
         // A pre-existing Calculator belongs to the user. In that case use a separate disposable fixture.
         if NSRunningApplication.runningApplications(withBundleIdentifier: calculatorID).isEmpty,
@@ -51,7 +77,7 @@ enum ScenarioCommand {
                     throw error
                 }
             } catch {
-                note("Fresh Calculator unavailable: \(error.localizedDescription). Using second fixture.")
+                note("Fresh Calculator unavailable. Using second fixture.")
             }
         }
         if second == nil {
@@ -71,11 +97,14 @@ enum ScenarioCommand {
             initialObservation: isCalculator ? "0" : "Second fixture: ready",
             effectObservation: isCalculator ? "7" : "Second fixture: used"
         )
-        try await waitFor("Second app initial state") {
+        failure.stage = .secondaryReadiness
+        if !isCalculator { try await activate(secondary, timeout: .seconds(15)) }
+        try await waitFor("Second app initial state", timeout: .seconds(15)) {
             try secondary.read().contains(secondarySurface.initialObservation)
         }
-        try await activate(primary)
-        try await waitFor("Primary fixture ready") {
+        failure.stage = .primaryReadiness
+        try await activate(primary, timeout: .seconds(15))
+        try await waitFor("Primary fixture ready", timeout: .seconds(15)) {
             try primary.capture(controller).observations.contains(primarySurface.initialObservation)
         }
 
@@ -94,9 +123,10 @@ enum ScenarioCommand {
             throw SaysoError.staleTarget
         }
 
-        note("Evidence: \(evidence.path)")
         note("Apps: primary Control Fixture (PID \(primary.pid)), \(isCalculator ? "Calculator" : "second Control Fixture") (PID \(secondary.pid)).")
+        failure.stage = .beforeScreenshot
         try SaysoControlDemoRunner.screenshot(pid: primary.pid, to: evidence.appendingPathComponent("before.png"))
+        failure.stage = .scenario
         let report = try await ControlScenarios.run(
             scenario, primary: primarySurface, secondary: secondarySurface,
             capture: {
@@ -147,13 +177,16 @@ enum ScenarioCommand {
                     throw SaysoError.invalidAction("First Escape did not pause the run")
                 }
                 return await engine.cancel(message: "Scripted double Escape cancelled the run.")
-            }
+            },
+            failureEvidence: failure
         )
         if scenario == .doubleEscape {
             let expected = physicalEscape ? "Physical double Escape cancelled the run." : "Scripted double Escape cancelled the run."
             guard report.message == expected else { throw SaysoError.invalidAction("Double Escape trigger was not observed") }
         }
+        failure.stage = .afterScreenshot
         try SaysoControlDemoRunner.screenshot(pid: primary.pid, to: evidence.appendingPathComponent("after.png"))
+        failure.stage = .report
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         let json = try encoder.encode(report)
@@ -161,15 +194,22 @@ enum ScenarioCommand {
         FileHandle.standardOutput.write(json + Data([10]))
     }
 
-    private static func activate(_ app: OwnedApp) async throws {
+    private static func activate(_ app: OwnedApp, timeout: Duration = .seconds(5)) async throws {
         try app.verify()
-        guard app.application.activate() else { throw SaysoError.unavailable("Activate test app") }
-        try await waitFor("Activate test app") { NSWorkspace.shared.frontmostApplication?.processIdentifier == app.pid }
+        if NSWorkspace.shared.frontmostApplication?.processIdentifier == app.pid { return }
+        try await waitFor("Activate test app", timeout: timeout) {
+            try app.verify()
+            if NSWorkspace.shared.frontmostApplication?.processIdentifier == app.pid { return true }
+            _ = app.application.activate()
+            return false
+        }
     }
 
-    private static func waitFor(_ message: String, _ condition: () throws -> Bool) async throws {
+    private static func waitFor(
+        _ message: String, timeout: Duration = .seconds(5), _ condition: () throws -> Bool
+    ) async throws {
         let clock = ContinuousClock()
-        let deadline = clock.now.advanced(by: .seconds(5))
+        let deadline = clock.now.advanced(by: timeout)
         while clock.now < deadline {
             if (try? condition()) == true { return }
             try await clock.sleep(until: min(deadline, clock.now.advanced(by: .milliseconds(100))))
@@ -256,7 +296,7 @@ enum ScenarioCommand {
             try process.run()
             do {
                 var application: NSRunningApplication?
-                try await waitFor("Owned application process") {
+                try await waitFor("Owned application process", timeout: .seconds(15)) {
                     guard process.isRunning else { return false }
                     application = NSRunningApplication(processIdentifier: process.processIdentifier)
                     return application?.bundleURL != nil

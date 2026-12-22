@@ -1,9 +1,44 @@
 import AppKit
 import SwiftUI
 
+private enum ScenarioLaunch {
+    case primary(String)
+    case secondary
+
+    static var current: Self? {
+        let arguments = CommandLine.arguments.dropFirst()
+        switch arguments.first {
+        case "--scenario-primary":
+            return arguments.dropFirst().first.map(Self.primary)
+        case "--scenario-secondary":
+            return .secondary
+        default:
+            return nil
+        }
+    }
+
+    var replacementFile: String? {
+        if case let .primary(path) = self { return path }
+        return nil
+    }
+}
+
 final class FixtureAppDelegate: NSObject, NSApplicationDelegate {
+    private var fixtureWindow: NSWindow?
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 512, height: 272),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered, defer: false
+        )
+        window.title = "Control Fixture"
+        window.contentView = NSHostingView(rootView: FixtureContent(scenario: ScenarioLaunch.current))
+        window.isReleasedWhenClosed = false
+        window.center()
+        fixtureWindow = window
+        window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
 }
@@ -11,34 +46,34 @@ final class FixtureAppDelegate: NSObject, NSApplicationDelegate {
 @main
 struct SaysoControlFixtureApp: App {
     @NSApplicationDelegateAdaptor(FixtureAppDelegate.self) private var delegate
-    @State private var completed = false
 
-    var body: some Scene {
-        WindowGroup("Control Fixture") {
-            VStack(spacing: 24) {
-                Text("Offline Control Fixture")
-                    .font(.title)
-                switch CommandLine.arguments.dropFirst().first {
-                case "--scenario-primary":
-                    ScenarioFixture(replacementFile: CommandLine.arguments.dropFirst(2).first)
-                case "--scenario-secondary":
-                    ScenarioFixture(replacementFile: nil)
-                default:
-                    Text(completed ? "Result: completed" : "Result: ready")
-                        .accessibilityIdentifier("fixture-result")
-                    Button("Complete fixture task") {
-                        completed = true
-                    }
-                    .accessibilityIdentifier("fixture-complete")
-                }
-            }
-            .frame(width: 480, height: 240)
-            .padding()
-            .onAppear { NSApp.activate(ignoringOtherApps: true) }
-        }
-    }
+    // The delegate owns the window. Process-based launches need no implicit scene opening.
+    var body: some Scene { Settings { EmptyView() } }
 }
 
+private struct FixtureContent: View {
+    let scenario: ScenarioLaunch?
+    @State private var completed = false
+
+    var body: some View {
+        VStack(spacing: 24) {
+            Text("Offline Control Fixture")
+                .font(.title)
+            if let scenario {
+                ScenarioFixture(replacementFile: scenario.replacementFile)
+            } else {
+                Text(completed ? "Result: completed" : "Result: ready")
+                    .accessibilityIdentifier("fixture-result")
+                Button("Complete fixture task") {
+                    completed = true
+                }
+                .accessibilityIdentifier("fixture-complete")
+            }
+        }
+        .frame(width: 480, height: 240)
+        .padding()
+    }
+}
 
 private struct ScenarioFixture: View {
     let replacementFile: String?
