@@ -1,5 +1,7 @@
 # Testing macOS Control
 
+For spoken multi-app scenarios, see [local voice replay and physical Escape](CONTROL_VOICE_SCENARIOS.md).
+
 Start with the **offscreen check**. It runs the focused Swift tests and prepares two executables. Stop there for routine changes. Run the **live fixture** only in an available macOS GUI session. It brings a window to the front.
 
 ## What the rig tests
