@@ -13,7 +13,9 @@ This follows Freefall's [speech replay](https://github.com/walidboulanouar/freef
 
 ## Reproduce from repository root
 
-Use a remote terminal connected to the unlocked test Mac. Install Sayso's local English model for a repeatable baseline. Sayso's local route can also use authorized Apple on-device speech recognition. A pass establishes on-device recognition. Record the observed engine from the run log if available, otherwise mark it unknown.
+Use a remote terminal connected to the unlocked test Mac. Install Sayso's local English model first. The local route tries installed Parakeet v3 when selected, then an available FluidAudio English model. The Apple on-device fallback requires an existing Speech Recognition grant for the terminal host. The runner cannot request it. If recognition is unavailable, stop and check the installed model and permission.
+
+Keep the terminal output alongside `report.json`. The line `Local voice selected` identifies a successful voice selection. The report alone records desktop effects and cannot distinguish speech from a named scenario. A pass establishes on-device recognition. Record engine diagnostics only if present, otherwise mark the engine unknown. The runner deliberately omits raw transcripts because it accepts arbitrary audio paths.
 
 [Prepare the fixture](CONTROL_TESTING.md) once. Stop on setup errors. The following commands generate speech without using speakers.
 
@@ -54,8 +56,9 @@ For hardware proof run the following command, approve the same five expected ste
 
 Require exit status zero, matching scenario, expected terminal state and effect count in `report.json`. Expect `cancelledDispatchRejected` to be true for cancel and double Escape. For app switch and stale element, expect a failed terminal state with a changed-target message and four effects. Inspect fixture screenshots before sharing. Keep source revision, binary hashes, audio checksums and report together. A scripted Escape run cannot establish hardware input.
 
-To check speech independently, run from the same shell after generating the files. This uses the local route and opens no windows. Without `SAYSO_FIXTURE_SPEECH`, only text matching runs in this suite.
+To check speech independently after generating the files, use the same locked build and disk guard. This opens no windows. Without `SAYSO_FIXTURE_SPEECH`, only text matching runs in the voice suite.
 
 ```sh
-(cd macos && SAYSO_FIXTURE_SPEECH="$speech" swift test --filter FixtureVoiceCommandTests)
+check=$(SAYSO_FIXTURE_SPEECH="$speech" sh macos/Scripts/prepare-control-fixture.sh) &&
+grep 'localSpeechSelectsEachScenario.*passed' "$check/tests.log"
 ```
