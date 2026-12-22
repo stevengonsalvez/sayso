@@ -14,6 +14,9 @@ enum ScenarioCommand {
             throw SaysoError.invalidAction("Pass an existing evidence directory")
         }
         guard AXIsProcessTrusted() else { throw SaysoError.permissionDenied("Accessibility") }
+        if physicalEscape && !CGPreflightListenEventAccess() {
+            throw SaysoError.permissionDenied("Input Monitoring")
+        }
 
         let evidence = output.appendingPathComponent("\(name)-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: evidence, withIntermediateDirectories: false,
@@ -38,7 +41,8 @@ enum ScenarioCommand {
                     try await activate(calculator)
                     try await waitFor("Fresh Calculator showing zero and key 7") {
                         let snapshot = try calculator.capture(controller)
-                        return snapshot.observations.contains("0") &&
+                        let display = try calculator.read()
+                        return display.contains("0") && !display.contains("7") &&
                             snapshot.elements.contains { $0.title == "7" && $0.supportsPress }
                     }
                     second = calculator
@@ -313,7 +317,11 @@ enum ScenarioCommand {
                 let role: String? = attribute(kAXRoleAttribute, of: element)
                 if role == (kAXStaticTextRole as String) || role == (kAXUnknownRole as String),
                    let value: String = attribute(kAXValueAttribute, of: element) {
-                    observed.append(value.trimmingCharacters(in: .whitespacesAndNewlines))
+                    if id == "com.apple.calculator" {
+                        if let display = ControlScenarios.calculatorScenarioDisplay(value) { observed.append(display) }
+                    } else {
+                        observed.append(value.trimmingCharacters(in: .whitespacesAndNewlines))
+                    }
                 }
                 let children: [AXUIElement] = attribute(kAXChildrenAttribute, of: element) ?? []
                 pending.append(contentsOf: children.reversed())

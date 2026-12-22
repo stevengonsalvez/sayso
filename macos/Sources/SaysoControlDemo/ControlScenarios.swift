@@ -44,6 +44,17 @@ public enum ControlScenarios {
     public static let alternateObservation = "Scenario result: alternate"
     public static let choices = ["1: Finish scenario", "2: Finish alternate"]
 
+    public nonisolated static func calculatorScenarioDisplay(_ observation: String) -> String? {
+        let scalars = observation.unicodeScalars.filter { scalar in
+            switch scalar.value {
+            case 0x061C, 0x200E...0x200F, 0x202A...0x202E, 0x2066...0x2069: false
+            default: true
+            }
+        }
+        let display = String(String.UnicodeScalarView(scalars)).trimmingCharacters(in: CharacterSet(charactersIn: " \t\r\n"))
+        return display == "0" || display == "7" ? display : nil
+    }
+
     public typealias Read = (String) throws -> [String]
     public typealias Decide = (String, [String]) async throws -> String
     public typealias Escape = (ControlRunEngine) async throws -> ControlRunEngine.Outcome
@@ -75,6 +86,7 @@ public enum ControlScenarios {
         var effects: [String] = []
         var dispatchCount = 0
         var cancelledDispatchRejected = false
+        var escapeError: Error?
         let interruptsDispatch = scenario == .cancel || scenario == .doubleEscape
         weak var currentEngine: ControlRunEngine?
         let engine = try ControlRunEngine(
@@ -127,8 +139,14 @@ public enum ControlScenarios {
                     if scenario == .cancel {
                         _ = await currentEngine.cancel(message: "Scenario cancelled before dispatch.")
                     } else {
-                        guard case .finished(.cancelled, _) = try await doubleEscape(currentEngine) else {
-                            throw SaysoError.invalidAction("Double Escape did not cancel the in-flight command")
+                        do {
+                            guard case .finished(.cancelled, _) = try await doubleEscape(currentEngine) else {
+                                throw SaysoError.invalidAction("Double Escape did not cancel the in-flight command")
+                            }
+                        } catch {
+                            // A terminal cancellation takes precedence over executor errors in the engine.
+                            escapeError = error
+                            throw error
                         }
                     }
                 }
@@ -209,6 +227,7 @@ public enum ControlScenarios {
                 expectedCount = 4
             case .cancel, .doubleEscape:
                 outcome = try await approve(pending)
+                if let escapeError { throw escapeError }
                 expected = .cancelled
                 expectedCount = 4
             case .takeover:

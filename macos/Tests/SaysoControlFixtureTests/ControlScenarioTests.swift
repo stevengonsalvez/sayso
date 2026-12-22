@@ -113,6 +113,36 @@ struct ControlScenarioTests {
         #expect(desktop.dispatches.count == 4)
     }
 
+    @Test func preservesEscapeFailureWhenMonitorCancelsBeforeThrowing() async throws {
+        let desktop = Desktop()
+        do {
+            _ = try await ControlScenarios.run(
+                .doubleEscape, primary: desktop.primary, secondary: desktop.secondary,
+                capture: { (desktop.snapshot(desktop.front), desktop.front) }, read: { desktop.snapshot($0).observations },
+                execute: desktop.dispatch, decide: { _, options in options[0] },
+                switchApp: {}, replaceElement: {}, doubleEscape: { engine in
+                    _ = await engine.cancel()
+                    throw SaysoError.unavailable("Physical double Escape was not observed")
+                }
+            )
+            Issue.record("Monitor timeout was swallowed by cancellation")
+        } catch SaysoError.unavailable(let message) {
+            #expect(message == "Physical double Escape was not observed")
+        }
+        #expect(desktop.attempts.count == 4)
+        #expect(desktop.dispatches.count == 4)
+    }
+
+    @Test func calculatorDisplayAcceptsOnlyExactValuesWithDirectionalMarks() {
+        for value in ["0", "7"] {
+            #expect(ControlScenarios.calculatorScenarioDisplay(" \u{200E}\u{2067}\(value)\u{2069}\u{200F} ") == value)
+        }
+        for value in ["0.0", "-0", "−7", "+7", "70", "0,0", "7 0", "Display 7", "７", "\u{200B}0"] {
+            #expect(ControlScenarios.calculatorScenarioDisplay("\u{200E}\(value)") == nil,
+                    "Accepted scalar sequence: \(value.unicodeScalars.map(\.value))")
+        }
+    }
+
     private static func escape(at timestamp: CGEventTimestamp) throws -> ControlInputSample {
         let event = try #require(CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_Escape), keyDown: true))
         event.timestamp = timestamp
