@@ -3747,6 +3747,12 @@ final class SaysoAppModel: ObservableObject {
                 self.currentSnapshot = snapshot
                 return (snapshot, desktop.target.bundleIdentifier)
             },
+            isCalculatorFrontmost: {
+                guard let frontmost = NSWorkspace.shared.frontmostApplication else { return false }
+                return !desktop.target.isTerminated && frontmost.processIdentifier == desktop.target.processIdentifier
+                    && frontmost.bundleIdentifier == ControlTryNowPolicy.calculatorBundleIdentifier
+                    && desktop.target.launchDate != nil && frontmost.launchDate == desktop.target.launchDate
+            },
             execute: { [weak self] step, approved, checkDispatch in
                 guard let self else { throw CancellationError() }
                 if step.planningSource == .model, planner.requiresAPIKey,

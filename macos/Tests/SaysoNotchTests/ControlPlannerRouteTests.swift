@@ -100,6 +100,30 @@ struct ControlPlannerRouteTests {
         #expect(desktop.executed.isEmpty)
     }
 
+    @Test(arguments: [ControlExecutionMode.drive, .dryRun, .guide])
+    func tryNowAcceptsDoneOnlyForVerifiedFrontmostCalculator(mode: ControlExecutionMode) async throws {
+        let desktop = Desktop()
+        let route = SaysoAppModel.controlStreamPlanner(for: try ControlPlannerModel(parsing: "ollama:fixture"),
+            settings: { .init() }) { _, _ in Self.lines(Self.done) }
+        for (bundle, frontmost, accepted) in [("com.apple.calculator", true, true),
+                                               ("com.apple.calculator", false, false),
+                                               ("fixture.other", true, false)] {
+            let engine = try ControlRunEngine(cycle: .init(goal: "Open Calculator"), isTryNow: true, mode: mode,
+                plan: { _ in Issue.record("Unexpected Jev fallback"); return (.blocked, []) },
+                streamPlan: route, capture: { (desktop.snapshot, bundle) },
+                isCalculatorFrontmost: { frontmost },
+                execute: { step, _, _ in
+                    desktop.executed.append(step)
+                    return .init(step: step, effect: .observed, result: "Fixture action")
+                })
+            let expected: ControlRunEngine.Outcome = accepted
+                ? .finished(.completed, message: mode == .drive ? "Control completed" : "No further action suggested.")
+                : .finished(.failed, message: SaysoError.invalidAction("Try now could not verify Calculator opened.").localizedDescription)
+            #expect(await engine.run() == expected)
+            #expect(desktop.executed.isEmpty)
+        }
+    }
+
     @Test func staleCaptureAtAppRouteCannotDispatch() async throws {
         let desktop = Desktop()
         var starts = 0

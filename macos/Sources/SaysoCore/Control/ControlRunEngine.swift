@@ -55,6 +55,7 @@ public final class ControlRunEngine {
 
     private var stream: (consumer: ControlPlanStream, target: StreamTarget)?
     private let capture: Capture
+    private let isCalculatorFrontmost: () -> Bool
     private let execute: Execute
     private let pause: (Duration) async throws -> Void
     private let onStatus: (String) -> Void
@@ -88,6 +89,7 @@ public final class ControlRunEngine {
         plan: @escaping Planner,
         streamPlan: StreamPlanner? = nil,
         capture: @escaping Capture,
+        isCalculatorFrontmost: @escaping () -> Bool = { false },
         execute: @escaping Execute,
         pause: @escaping (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
         onStatus: @escaping (String) -> Void = { _ in },
@@ -105,6 +107,7 @@ public final class ControlRunEngine {
         self.plan = plan
         self.streamPlan = streamPlan
         self.capture = capture
+        self.isCalculatorFrontmost = isCalculatorFrontmost
         self.execute = execute
         self.pause = pause
         self.onStatus = onStatus
@@ -290,7 +293,13 @@ public final class ControlRunEngine {
                         switch result.plan {
                         case .done:
                             if isTryNow {
-                                throw SaysoError.invalidAction("Try now could not verify Calculator opened.")
+                                let (current, currentBundle) = try capture()
+                                try checkCancellation()
+                                guard generation == takeoverGeneration else { continue nextStep }
+                                guard !current.isProtected, currentBundle == ControlTryNowPolicy.calculatorBundleIdentifier,
+                                      isCalculatorFrontmost() else {
+                                    throw SaysoError.invalidAction("Try now could not verify Calculator opened.")
+                                }
                             }
                             switch mode {
                             case .dryRun, .guide: return await complete("No further action suggested.")
