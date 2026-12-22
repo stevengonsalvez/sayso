@@ -1474,7 +1474,8 @@ public final class LiveTranscriber: NSObject, ObservableObject {
         if status == .authorized { return true }
         if status == .notDetermined {
             let requested = await withCheckedContinuation { continuation in
-                SFSpeechRecognizer.requestAuthorization { continuation.resume(returning: $0) }
+                // @Sendable: Apple calls this handler off the main actor (#143).
+                SFSpeechRecognizer.requestAuthorization { @Sendable status in continuation.resume(returning: status) }
             }
             if isStartCurrent(attempt), requested == .authorized { return true }
         }
