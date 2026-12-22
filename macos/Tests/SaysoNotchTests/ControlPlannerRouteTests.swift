@@ -5,6 +5,51 @@ import SaysoCore
 
 @MainActor
 struct ControlPlannerRouteTests {
+    @Test func tryNowUsesSelectedPlannerAndRejectsOtherActions() async throws {
+        let desktop = Desktop()
+        var starts = 0
+        let route = SaysoAppModel.controlStreamPlanner(for: try ControlPlannerModel(parsing: "ollama:fixture"),
+            settings: { .init() }) { _, _ in
+            starts += 1
+            return Self.lines(Self.scroll)
+        }
+        let engine = try ControlRunEngine(cycle: .init(goal: "Open Calculator"), isTryNow: true,
+            plan: { _ in Issue.record("Unexpected Jev fallback"); return (.blocked, []) },
+            streamPlan: route, capture: { (desktop.snapshot, nil) },
+            execute: { step, _, _ in
+                desktop.executed.append(step)
+                return .init(step: step, effect: .observed, result: "Fixture action")
+            })
+        #expect(await engine.run() == .finished(.failed, message: SaysoError.invalidAction("Try now refused an unexpected planner action.").localizedDescription))
+        #expect(starts == 1)
+        #expect(desktop.executed.isEmpty)
+    }
+
+    @Test func tryNowSelectedPlannerStillRequiresCalculatorReview() async throws {
+        let desktop = Desktop()
+        let calculator = InstalledDesktopApplication(name: "Calculator", bundleIdentifier: "com.apple.calculator",
+            applicationURL: URL(fileURLWithPath: "/System/Applications/Calculator.app"))
+        let route = SaysoAppModel.controlStreamPlanner(for: try ControlPlannerModel(parsing: "ollama:fixture"),
+            settings: { .init() }) { _, _ in
+            Self.lines(#"{"command":"open Calculator","confidence":0.99}"#, Self.done)
+        }
+        let engine = try ControlRunEngine(cycle: .init(goal: "Open Calculator"), installedApplications: [calculator],
+            isTryNow: true, mode: .drive, plan: { _ in Issue.record("Unexpected Jev fallback"); return (.blocked, []) },
+            streamPlan: route, capture: { (desktop.snapshot, nil) },
+            execute: { step, _, checkDispatch in
+                try checkDispatch()
+                desktop.executed.append(step)
+                return .init(step: step, effect: .observed, result: "Fixture action")
+            })
+        guard case let .review(step) = await engine.run() else {
+            Issue.record("Expected Calculator review")
+            return
+        }
+        #expect(desktop.executed.isEmpty)
+        _ = await engine.run(approving: step.id)
+        #expect(desktop.executed.count == 1)
+    }
+
     @Test func staleCaptureAtAppRouteCannotDispatch() async throws {
         let desktop = Desktop()
         var starts = 0

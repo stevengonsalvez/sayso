@@ -208,14 +208,11 @@ struct ControlRunEngineStreamTests {
         #expect(await engine.sessionState().result == .actionBudgetExhausted)
     }
 
-    @Test func tryNowUsesOnlyTypedPlanner() async throws {
+    @Test func tryNowRejectsNonCalculatorModelActions() async throws {
         let desktop = Desktop()
-        let engine = try desktop.engine(isTryNow: true) { _ in
-            Issue.record("Try Now opened an external model stream.")
-            return Self.lines(Self.click)
-        }
-        #expect(await engine.run() == .finished(.completed, message: "Control completed"))
-        #expect(desktop.typedPlans == 1)
+        let engine = try desktop.engine(isTryNow: true) { _ in Self.lines(Self.click) }
+        #expect(await engine.run() == .finished(.failed, message: SaysoError.invalidAction("Try now refused an unexpected planner action.").localizedDescription))
+        #expect(desktop.typedPlans == 0)
         #expect(desktop.steps.isEmpty)
     }
 

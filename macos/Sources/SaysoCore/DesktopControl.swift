@@ -477,7 +477,7 @@ public enum ControlTryNowPolicy {
     }
 
     public static func canApprove(_ step: ControlPlanStep) -> Bool {
-        guard step.planningSource == .jev else { return false }
+        guard step.planningSource == .jev || step.planningSource == .model else { return false }
         switch step.action {
         case let .activate(bundleIdentifier), let .activateApplication(bundleIdentifier, _):
             return bundleIdentifier == calculatorBundleIdentifier

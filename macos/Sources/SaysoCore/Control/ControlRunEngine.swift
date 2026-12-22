@@ -103,7 +103,7 @@ public final class ControlRunEngine {
         calculatorTask = try Self.validatedCalculatorTask(for: cycle, limits: limits)
         session = ControlSession(limits: limits)
         self.plan = plan
-        self.streamPlan = isTryNow ? nil : streamPlan
+        self.streamPlan = streamPlan
         self.capture = capture
         self.execute = execute
         self.pause = pause
@@ -342,7 +342,7 @@ public final class ControlRunEngine {
                             return .clarification(pending)
                         }
                         if isTryNow, !ControlTryNowPolicy.canApprove(step) {
-                            throw SaysoError.invalidAction("Try now refused an unexpected Jev action.")
+                            throw SaysoError.invalidAction("Try now refused an unexpected planner action.")
                         }
                     }
                     if previewsOnly { previewFingerprint = plannedFingerprint ?? snapshot.fingerprint }
