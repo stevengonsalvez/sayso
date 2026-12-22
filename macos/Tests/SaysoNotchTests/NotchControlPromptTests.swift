@@ -36,6 +36,7 @@ import Testing
         let cloud = try ControlPlannerModel(parsing: "openai:fixture")
         #expect(SaysoAppModel.controlPlannerReadinessIssue(jev, hasKey: false, hasConsent: false)?.contains("Jev") == true)
         #expect(SaysoAppModel.controlPlannerReadinessIssue(local, hasKey: true, hasConsent: false) == nil)
+        #expect(SaysoAppModel.controlPlannerHint(local, mode: .drive) == "Planner: ollama:fixture. Readiness checked at start.")
         #expect(SaysoAppModel.controlPlannerReadinessIssue(cloud, hasKey: false, hasConsent: false)?.contains("openai:fixture") == true)
         #expect(SaysoAppModel.controlPlannerReadinessIssue(cloud, hasKey: true, hasConsent: false)?.contains("AX text sharing") == true)
         #expect(SaysoAppModel.controlPlannerReadinessIssue(cloud, hasKey: true, hasConsent: true) == nil)

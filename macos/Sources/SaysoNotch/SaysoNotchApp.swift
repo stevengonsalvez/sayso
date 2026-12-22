@@ -3712,7 +3712,8 @@ final class SaysoAppModel: ObservableObject {
             }
             self.controlStatus = "Consulting Control planner..."
             return ControlModelPlanner(
-                model: planner, apiKey: key, cloudConsent: cloudConsent, mode: request.mode
+                model: planner, apiKey: key, cloudConsent: cloudConsent, mode: request.mode,
+                installedApplications: request.installedApplications
             ).lines(goal: request.goal, snapshot: request.snapshot, recentActions: request.recentActions)
         }
         return try ControlRunEngine(

@@ -142,6 +142,23 @@ struct ControlModelPlannerTests {
         }
     }
 
+    @Test func tryNowOfferUsesFilteredCatalog() async throws {
+        let earlierApps = (0..<80).map { index in
+            InstalledDesktopApplication(name: "App\(index)", bundleIdentifier: "fixture.app\(index)",
+                applicationURL: URL(fileURLWithPath: "/Fixture/App\(index).app"))
+        }
+        let calculator = InstalledDesktopApplication(name: "Calculator", bundleIdentifier: "com.apple.calculator",
+            applicationURL: URL(fileURLWithPath: "/System/Applications/Calculator.app"))
+        let duplicate = InstalledDesktopApplication(name: "Calculator", bundleIdentifier: "fixture.other",
+            applicationURL: URL(fileURLWithPath: "/Fixture/Calculator.app"))
+        let filtered = ControlTryNowPolicy.candidateApplications(from: earlierApps + [duplicate, calculator])
+        #expect(filtered == [calculator])
+        let planner = ControlModelPlanner(model: try ControlPlannerModel(parsing: "ollama:fixture"), apiKey: nil,
+            configuration: Self.fixtureConfiguration, installedApplications: { filtered })
+        let lines = try await Self.collect(planner.lines(goal: "fixture-try-now", snapshot: Self.snapshot, recentActions: []))
+        #expect(lines == [#"{"command":"open Calculator","confidence":0.95}"#, #"{"done":true}"#])
+    }
+
     @Test func rejectsBeforeOpeningTransport() async throws {
         let model = try ControlPlannerModel(parsing: "openai:fixture")
         let neverConnect: @Sendable () -> URLSessionConfiguration = {
@@ -371,6 +388,10 @@ private final class FixturePlannerProtocol: URLProtocol, @unchecked Sendable {
         let commands = try #require(input["commands"] as? [String])
         #expect(commands.contains("click Café"))
         #expect(!commands.contains("click Ambiguous"))
+        if goal == "fixture-try-now" {
+            #expect(commands.contains("open Calculator"))
+            #expect(!commands.contains { $0.hasPrefix("open App") })
+        }
         let url = try #require(request.url)
         let isOllama = url.port == 11434
         let response = try #require(HTTPURLResponse(
@@ -386,6 +407,7 @@ private final class FixturePlannerProtocol: URLProtocol, @unchecked Sendable {
         }
         let delta: String
         switch goal {
+        case "fixture-try-now": delta = #"{"command":"open Calculator","confidence":0.95}"# + "\n"
         case "fixture-success", "fixture-hold": delta = #"{"command":"click Café","confidence":0.95}"# + "\n"
         case "fixture-oversize": delta = String(repeating: "a", count: 4097)
         case "fixture-wire-oversize":
@@ -419,7 +441,7 @@ private final class FixturePlannerProtocol: URLProtocol, @unchecked Sendable {
         try sendDelta(String(delta[..<midpoint]), url: url)
         try sendDelta(String(delta[midpoint...]), url: url)
         if goal == "fixture-hold" { return }
-        if goal == "fixture-success" {
+        if goal == "fixture-success" || goal == "fixture-try-now" {
             try sendDelta(#"{"done":true}"#, url: url)
         }
         if goal != "fixture-truncated" { try sendEnd(url: url) }
