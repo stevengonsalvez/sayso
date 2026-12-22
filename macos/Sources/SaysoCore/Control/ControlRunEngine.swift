@@ -269,9 +269,17 @@ public final class ControlRunEngine {
                         planned(step.reason)
                     } else if !isTryNow, calculatorTask == nil,
                               let command = InstantControlCommand.match(cycle.goal, applications: installedApplications) {
-                        step = try ControlPlanner.plan(
+                        let instantStep = try ControlPlanner.plan(
                             command: command, snapshot: snapshot, installedApplications: installedApplications
                         )
+                        // Only this local command match can remove the named launch's review requirement.
+                        if mode == .drive, !requiresLocalReview, InstantControlCommand.isTrustedCalculatorLaunch(
+                            command: command, action: instantStep.action, applications: installedApplications
+                        ) {
+                            step = .init(action: instantStep.action, confidence: instantStep.confidence, reason: instantStep.reason)
+                        } else {
+                            step = instantStep
+                        }
                         finishes = false
                         isInstant = true
                         planned(step.reason)

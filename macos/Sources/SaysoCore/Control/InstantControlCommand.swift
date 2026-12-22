@@ -2,6 +2,20 @@ import Foundation
 
 // Instant command idea: Freefall (MIT), walidboulanouar/freefall, commit 38935eb473e6.
 enum InstantControlCommand {
+    static func isTrustedCalculatorLaunch(
+        command: String, action: DesktopAction, applications: [InstalledDesktopApplication]
+    ) -> Bool {
+        let systemPath = "/System/Applications/Calculator.app"
+        guard command.lowercased() == ControlTryNowPolicy.expectedCommand,
+              case let .activateApplication(bundleIdentifier, url) = action,
+              bundleIdentifier == ControlTryNowPolicy.calculatorBundleIdentifier,
+              url == URL(fileURLWithPath: systemPath, isDirectory: url.hasDirectoryPath),
+              url.resolvingSymlinksInPath().path == systemPath,
+              DesktopApplicationResolver.resolve("Calculator", in: applications.filter { $0.applicationURL != url }) == .notFound
+        else { return false }
+        return InstalledDesktopApplication.validatesLaunchTarget(bundleIdentifier: bundleIdentifier, applicationURL: url)
+    }
+
     static func match(_ goal: String, applications: [InstalledDesktopApplication]) -> String? {
         var command = goal.trimmingCharacters(in: .whitespacesAndNewlines)
         if let last = command.last, ".!?".contains(last) {
