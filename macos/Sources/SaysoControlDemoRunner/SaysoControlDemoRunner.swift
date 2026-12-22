@@ -20,12 +20,19 @@ struct SaysoControlDemoRunner {
     @MainActor
     private static func run() async throws {
         let arguments = Array(CommandLine.arguments.dropFirst())
-        if arguments.first == "scenario" {
+        if arguments.first == "scenario" || arguments.first == "voice" {
             guard arguments.count == 3 || (arguments.count == 4 && arguments[3] == "--physical-escape") else {
-                throw SaysoError.invalidAction("Usage: sayso-control-demo scenario NAME DIRECTORY [--physical-escape]")
+                throw SaysoError.invalidAction("Usage: sayso-control-demo (scenario NAME | voice FILE) DIRECTORY [--physical-escape]")
+            }
+            let name: String
+            if arguments[0] == "voice" {
+                name = try await FixtureVoiceCommand.recognize(file: URL(fileURLWithPath: arguments[1]))
+                FileHandle.standardError.write(Data("Local voice selected: \(name)\n".utf8))
+            } else {
+                name = arguments[1]
             }
             return try await ScenarioCommand.run(
-                name: arguments[1], output: URL(fileURLWithPath: arguments[2], isDirectory: true),
+                name: name, output: URL(fileURLWithPath: arguments[2], isDirectory: true),
                 physicalEscape: arguments.count == 4
             )
         }
