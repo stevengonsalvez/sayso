@@ -107,10 +107,11 @@ public struct ControlModelPlanner: ControlPlannerLineProvider {
 
     /// Pass cloudConsent only after the user authorizes sharing Control context with this vendor.
     public init(
-        model: ControlPlannerModel, apiKey: String?, cloudConsent: Bool = false, mode: ControlExecutionMode = .drive
+        model: ControlPlannerModel, apiKey: String?, cloudConsent: Bool = false, mode: ControlExecutionMode = .drive,
+        installedApplications: [InstalledDesktopApplication]? = nil
     ) {
         self.init(model: model, apiKey: apiKey, cloudConsent: cloudConsent, mode: mode, configuration: { .ephemeral },
-                  installedApplications: { InstalledDesktopApplication.available() })
+                  installedApplications: { installedApplications ?? InstalledDesktopApplication.available() })
     }
 
     init(

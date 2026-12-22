@@ -394,6 +394,7 @@ final class SaysoAppModel: ObservableObject {
     private var controlPreparationTask: Task<Void, Never>?
     private var controlPreparationID: UUID?
     private var controlTryNowMode: ControlExecutionMode?
+    private var controlTryNowPlanner: ControlPlannerModel?
     @Published private var controlLiveVoiceStartTask: Task<Void, Never>?
     private var controlLiveVoiceTarget: NSRunningApplication?
     private var controlLiveVoiceSession: OpenAIControlRealtimeSession?
@@ -974,6 +975,7 @@ final class SaysoAppModel: ObservableObject {
             return
         }
         controlTryNowMode = nil
+        controlTryNowPlanner = nil
         if settings.mode == .control {
             startOrStopDictation()
             return
@@ -1014,7 +1016,11 @@ final class SaysoAppModel: ObservableObject {
         case nil:
             break
         }
-        controlStatus = "Checking Jev credential readiness..."
+        guard let planner = try? ControlPlannerModel(setting: settings.controlPlannerModel) else {
+            controlStatus = "Choose a valid Control planner in Settings. Nothing executed."
+            return
+        }
+        controlStatus = "Checking \(Self.controlPlannerName(planner)) readiness..."
         let mode = settings.controlExecutionMode
         isCheckingControlTryNowReadiness = true
         let readinessID = UUID()
@@ -1028,28 +1034,50 @@ final class SaysoAppModel: ObservableObject {
                     self.controlReadinessID = nil
                 }
             }
-            guard await self.typeSafeKey() != nil else {
-                self.controlStatus = "Try now needs a TypeSafe / Jev key in Keychain or Bitwarden. Nothing executed."
-                return
+            let hasKey: Bool
+            if planner.vendor == .jev {
+                hasKey = await self.typeSafeKey() != nil
+            } else {
+                hasKey = !planner.requiresAPIKey || self.controlPlannerKey(for: planner) != nil
             }
             guard !Task.isCancelled,
                   self.controlReadinessID == readinessID,
                   self.settings.mode == .control else { return }
             guard self.settings.desktopControlEnabled,
                   self.settings.controlExecutionMode == mode,
+                  (try? ControlPlannerModel(setting: self.settings.controlPlannerModel)) == planner,
                   AXIsProcessTrusted(),
                   self.transcriber.canStart else {
                 self.controlStatus = "Try now readiness changed. Nothing executed."
+                return
+            }
+            if let issue = Self.controlPlannerReadinessIssue(
+                planner, hasKey: hasKey, hasConsent: Self.permitsControlPlannerAXUpload(planner, settings: self.settings)
+            ) {
+                self.controlStatus = "Try now needs \(issue). Nothing executed."
                 return
             }
             self.controlStatus = self.controlTryNowPreviewsOnly
                 ? "Preview only. Listening for Open Calculator."
                 : "Ready. Listening for Open Calculator."
             self.controlTryNowMode = mode
+            self.controlTryNowPlanner = planner
             if !self.requestDictationStart(onboardingTest: false) {
                 self.controlTryNowMode = nil
+                self.controlTryNowPlanner = nil
             }
         }
+    }
+
+    static func controlPlannerName(_ planner: ControlPlannerModel) -> String {
+        planner.vendor == .jev ? "TypeSafe / Jev" : "\(planner.vendor.rawValue):\(planner.model ?? "")"
+    }
+
+    static func controlPlannerReadinessIssue(_ planner: ControlPlannerModel, hasKey: Bool, hasConsent: Bool) -> String? {
+        let name = controlPlannerName(planner)
+        if !hasKey { return "a \(name) key in \(planner.vendor == .jev ? "Keychain or Bitwarden" : "Keychain")" }
+        if planner.requiresAPIKey && !hasConsent { return "AX text sharing enabled for \(name) in Control settings" }
+        return nil
     }
 
     private var controlTryNowPreviewsOnly: Bool {
@@ -1075,9 +1103,16 @@ final class SaysoAppModel: ObservableObject {
         if !controlTryNowAllowedInMode { return "Background cannot open Calculator." }
         if !settings.desktopControlEnabled { return "Enable Desktop Control before trying." }
         if !AXIsProcessTrusted() { return "Accessibility permission required; no action will run." }
-        if controlTryNowPreviewsOnly { return "\(settings.controlExecutionMode.title) previews the action without opening Calculator." }
-        if hasTypeSafeKey { return "Ready: Accessibility and Jev credential configured." }
-        return "Accessibility ready; Jev credential checked securely at start."
+        guard let planner = try? ControlPlannerModel(setting: settings.controlPlannerModel) else {
+            return "Choose a valid Control planner in Settings."
+        }
+        return Self.controlPlannerHint(planner, mode: settings.controlExecutionMode)
+    }
+
+    static func controlPlannerHint(_ planner: ControlPlannerModel, mode: ControlExecutionMode) -> String {
+        let name = controlPlannerName(planner)
+        if mode == .dryRun || mode == .guide { return "\(name): \(mode.title) previews without opening Calculator." }
+        return "Planner: \(name). Readiness checked at start."
     }
 
     var isNotchVisible: Bool { notch.isVisible }
@@ -1597,7 +1632,9 @@ final class SaysoAppModel: ObservableObject {
         guard settings.mode == .dictation else {
             handsFreeCycle.disarm()
             let tryNowMode = controlTryNowMode
+            let tryNowPlanner = controlTryNowPlanner
             controlTryNowMode = nil
+            controlTryNowPlanner = nil
             liveInsertion?.discard()
             liveInsertion = nil
             discardTranscriptAudio(transcript)
@@ -1605,8 +1642,9 @@ final class SaysoAppModel: ObservableObject {
             activeRecordingSession = nil
             activeDictationSettings = nil
             dictationDestination = nil
-            if let tryNowMode, tryNowMode != settings.controlExecutionMode {
-                controlStatus = "Control mode changed. Start Try now again."
+            if let tryNowMode, (tryNowMode != settings.controlExecutionMode ||
+                tryNowPlanner != (try? ControlPlannerModel(setting: settings.controlPlannerModel))) {
+                controlStatus = "Control mode or planner changed. Start Try now again."
                 return
             }
             runControl(transcript.text, isTryNow: tryNowMode != nil)
@@ -3461,6 +3499,12 @@ final class SaysoAppModel: ObservableObject {
                 try ControlInteropBinding.validateAdmission(approved: interopContext, current: controlInteropContext())
             }
             let mode = settings.controlExecutionMode
+            let tryNowPlanner: ControlPlannerModel?
+            if isTryNow {
+                tryNowPlanner = try ControlPlannerModel(setting: settings.controlPlannerModel)
+            } else {
+                tryNowPlanner = nil
+            }
             let cycle = try JevControlRunState(goal: command)
             _ = try ControlRunEngine.validatedCalculatorTask(for: cycle)
             guard controlInputMonitor.start() else {
@@ -3494,6 +3538,10 @@ final class SaysoAppModel: ObservableObject {
                 self.controlPreparationID = nil
                 guard self.controlRun == nil else { return }
                 do {
+                    if let tryNowPlanner, (self.settings.controlExecutionMode != mode ||
+                        (try? ControlPlannerModel(setting: self.settings.controlPlannerModel)) != tryNowPlanner) {
+                        throw SaysoError.unavailable("Control mode or planner changed. Start Try now again.")
+                    }
                     if fromLiveVoice, !self.matchesControlLiveVoiceTarget(self.currentLiveTargetApplication()) {
                         throw SaysoError.staleTarget
                     }
@@ -3651,7 +3699,7 @@ final class SaysoAppModel: ObservableObject {
         let interopLaunchDate = target.launchDate
         var capturedSnapshot: DesktopSnapshot?
         var firstInteropCapture = true
-        let planner = try ControlPlannerModel(setting: isTryNow ? nil : settings.controlPlannerModel)
+        let planner = try ControlPlannerModel(setting: settings.controlPlannerModel)
         let streamPlan = Self.controlStreamPlanner(for: planner, settings: { [weak self] in
             guard let self else { throw CancellationError() }
             return self.settings
@@ -3664,7 +3712,8 @@ final class SaysoAppModel: ObservableObject {
             }
             self.controlStatus = "Consulting Control planner..."
             return ControlModelPlanner(
-                model: planner, apiKey: key, cloudConsent: cloudConsent, mode: request.mode
+                model: planner, apiKey: key, cloudConsent: cloudConsent, mode: request.mode,
+                installedApplications: request.installedApplications
             ).lines(goal: request.goal, snapshot: request.snapshot, recentActions: request.recentActions)
         }
         return try ControlRunEngine(
@@ -3697,6 +3746,12 @@ final class SaysoAppModel: ObservableObject {
                 if mode == .guide { capturedSnapshot = snapshot }
                 self.currentSnapshot = snapshot
                 return (snapshot, desktop.target.bundleIdentifier)
+            },
+            isCalculatorFrontmost: {
+                guard let frontmost = NSWorkspace.shared.frontmostApplication else { return false }
+                return !desktop.target.isTerminated && frontmost.processIdentifier == desktop.target.processIdentifier
+                    && frontmost.bundleIdentifier == ControlTryNowPolicy.calculatorBundleIdentifier
+                    && desktop.target.launchDate != nil && frontmost.launchDate == desktop.target.launchDate
             },
             execute: { [weak self] step, approved, checkDispatch in
                 guard let self else { throw CancellationError() }

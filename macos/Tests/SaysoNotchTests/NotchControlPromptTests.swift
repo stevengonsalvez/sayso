@@ -30,6 +30,40 @@ import Testing
         #expect(NotchControlPrompt.missingPermission(states, needsSpeech: true) == nil)
     }
 
+    @Test func plannerReadinessNamesSelectedProvider() throws {
+        let jev = try ControlPlannerModel(setting: nil)
+        let local = try ControlPlannerModel(parsing: "ollama:fixture")
+        let cloud = try ControlPlannerModel(parsing: "openai:fixture")
+        #expect(SaysoAppModel.controlPlannerReadinessIssue(jev, hasKey: false, hasConsent: false)?.contains("Jev") == true)
+        #expect(SaysoAppModel.controlPlannerReadinessIssue(local, hasKey: true, hasConsent: false) == nil)
+        #expect(SaysoAppModel.controlPlannerHint(local, mode: .drive) == "Planner: ollama:fixture. Readiness checked at start.")
+        #expect(SaysoAppModel.controlPlannerReadinessIssue(cloud, hasKey: false, hasConsent: false)?.contains("openai:fixture") == true)
+        #expect(SaysoAppModel.controlPlannerReadinessIssue(cloud, hasKey: true, hasConsent: false)?.contains("AX text sharing") == true)
+        #expect(SaysoAppModel.controlPlannerReadinessIssue(cloud, hasKey: true, hasConsent: true) == nil)
+    }
+
+    @Test func rendersSelectedPlannerHint() throws {
+        guard let directory = ProcessInfo.processInfo.environment["SAYSO_CONTROL_RENDER_DIR"],
+              !directory.isEmpty else { return }
+        let title = "Try now: Open Calculator"
+        let before = try render {
+            NotchControlPrompt(enabled: true, permission: nil, tryTitle: title,
+                               readiness: "Accessibility ready; Jev credential checked securely at start.",
+                               canTry: true, enable: {}, tryNow: {})
+        }
+        let planner = try ControlPlannerModel(parsing: "ollama:fixture")
+        let after = try render {
+            NotchControlPrompt(enabled: true, permission: nil, tryTitle: title,
+                               readiness: SaysoAppModel.controlPlannerHint(planner, mode: .drive),
+                               canTry: true, enable: {}, tryNow: {})
+        }
+        #expect(before != after)
+        let output = URL(fileURLWithPath: directory, isDirectory: true)
+        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+        try before.write(to: output.appendingPathComponent("control-planner-before.png"))
+        try after.write(to: output.appendingPathComponent("control-planner-after.png"))
+    }
+
     @Test func rendersNotchOptIn() throws {
         guard let directory = ProcessInfo.processInfo.environment["SAYSO_CONTROL_RENDER_DIR"],
               !directory.isEmpty else { return }

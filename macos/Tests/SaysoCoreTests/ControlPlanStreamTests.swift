@@ -87,7 +87,7 @@ struct ControlPlanStreamTests {
         }
     }
 
-    @Test func modelCannotUseTryNowCalculatorApproval() async throws {
+    @Test func modelCalculatorActivationRemainsReviewedForTryNow() async throws {
         let (stream, producer) = makeStream()
         let snapshot = snapshot(id: "fixture-1")
         let calculator = InstalledDesktopApplication(
@@ -107,7 +107,7 @@ struct ControlPlanStreamTests {
         ))
         #expect(step.planningSource == .model)
         #expect(ControlPolicy.requiresConfirmation(step))
-        #expect(!ControlTryNowPolicy.canApprove(step))
+        #expect(ControlTryNowPolicy.canApprove(step))
     }
 
     @Test func invalidOrStaleCommandDiscardsBufferedTail() async {

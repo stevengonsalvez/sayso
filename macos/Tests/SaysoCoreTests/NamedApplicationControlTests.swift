@@ -111,6 +111,9 @@ private func installedApplication(
         requiresConfirmation: true
     )
     #expect(!ControlTryNowPolicy.canApprove(deterministic))
+    let model = ControlPlanStep(action: calculator.action, confidence: 0.99, reason: "Open Calculator",
+                                planningSource: .model, requiresConfirmation: true)
+    #expect(ControlTryNowPolicy.canApprove(model))
 
     let safari = ControlPlanStep(
         action: .activate(bundleIdentifier: "com.apple.Safari"),
