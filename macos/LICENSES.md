@@ -9,6 +9,11 @@ MIT-licensed project by Walid Boulanouar. The adapters are implemented in Swift.
 The ordered Control safety checks and target-name floor draw on
 [`safety/gate.py` at revision `38935eb`](https://github.com/walidboulanouar/freefall/blob/38935eb473e61f1976d1522080972f3a8f081107/src/freefall/safety/gate.py).
 
+The offline multi-app scenario suite draws on Freefall's
+[scripted provider](https://github.com/walidboulanouar/freefall/blob/67d375713405aab12cea4bc5eadab121d822af71/src/freefall/providers/fake.py)
+and [live verification process](https://github.com/walidboulanouar/freefall/blob/67d375713405aab12cea4bc5eadab121d822af71/src/freefall/bench_live.py),
+with a separate Swift implementation.
+
 Copyright (c) 2026 Freefall contributors
 
 Permission is hereby granted, free of charge, to any person obtaining a copy

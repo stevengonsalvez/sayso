@@ -85,7 +85,7 @@ Use the packaged Sayso app from the revision under test in a reserved, disposabl
 
 With Desktop Control enabled, select **Drive** and start a command against the test fixture that produces a reviewed action. Leave the review open. Press physical **Esc** once. The run should pause and dismiss the pending review. Choose **Resume**, then verify a fresh review appears and the fixture remains unchanged until you approve the new review. In a separate run, press physical **Esc** twice within one second. The run should cancel, clear the pending review and leave the fixture unchanged. Use two separate presses and release the key between them.
 
-The standalone `sayso-control-demo` runner uses Drive with its own review prompt and bypasses the packaged app's Input Monitoring, pause and Resume controls. Record the packaged-app exercise separately from the standalone fixture.
+The single-button demo uses Drive with its own review prompt. The multi-app physical Escape scenario in section 7 runs the production input monitor inside the standalone runner. Record the packaged-app exercise separately from the standalone fixture.
 
 ## 4. Failure handling
 
@@ -128,4 +128,41 @@ Open **Actions**, select the macOS run for the exact PR head, and download **con
 
 Record the commit, dirty state, macOS and Swift versions, suite names and counts, exact decisions, observed labels, exit statuses and sanitized evidence links. Mark skipped, failed and blocked checks explicitly. Preserve the first failure even if a rerun passes. For [#157](https://github.com/stevengonsalvez/sayso/issues/157), link the merged PR and named proof in the [parity matrix](https://github.com/stevengonsalvez/sayso/issues/157#issuecomment-7748852083). Keep routine worker updates in one worktree comment.
 
-The fixture bypasses the app UI and the model transport. It cannot establish packaged-app behavior, provider accuracy, live microphone behavior, takeover, vision, MCP or drag delivery. For the UI switch use [DesktopControlSettingUITests](../../macos/UITests/DesktopControlSettingUITests.swift) in an isolated test account. For installed-app flows see [E2E batch 1, section 6](E2E_BATCH_1.md). The [macOS CI workflow](../../.github/workflows/macos.yml) runs the full package tests with a disposable Keychain and validates the packaged app. Report CI separately from live results.
+The standalone fixture provides isolated Control engine evidence. Packaged-app behavior, provider accuracy, live microphone input, packaged-app takeover, vision, MCP and drag delivery need separate checks. For the UI switch use [DesktopControlSettingUITests](../../macos/UITests/DesktopControlSettingUITests.swift) in an isolated test account. For installed-app flows see [E2E batch 1, section 6](E2E_BATCH_1.md). The [macOS CI workflow](../../.github/workflows/macos.yml) runs the full package tests with a disposable Keychain and validates the packaged app. Report CI separately from live results.
+
+## 7. Multi-app scenarios
+
+On a reserved test desktop with Accessibility and screen capture permissions, run one scenario from the repository root.
+
+```sh
+printf '%s\n' approve approve approve approve approve |
+  macos/Scripts/run-control-scenario.sh happy
+```
+
+With the matched executables already built, run `"$proof/bin/sayso-control-demo" scenario happy "$proof"` and supply decisions on stdin. Prompts go to stderr. Enter each exact answer within 30 seconds. Each approval applies to the pending step. Denial, cancellation, and closed stdin stop the run. Use a pipe or a terminal on a separate device so replying does not change the test desktop's foreground app.
+
+The production Control engine stages the first fixture, switches to a second app, presses a button there, and returns to the first fixture before any interruption. The runner tries a fresh Calculator showing zero with a visible 7 key. It falls back to a second disposable fixture when Calculator is already running or the fresh Calculator fails its preflight. Only the two owned processes can receive actions. Each path checks fresh AX state and foreground identity independently of action delivery. The run directory contains primary-fixture before and after images and a JSON report with observed effects, dispatch count, terminal outcome, and elapsed milliseconds. The same successful report is printed to stdout.
+
+| Scenario | Expected evidence |
+|---|---|
+| `happy` | Five dispatches. Final fixture shows finished. |
+| `deny` | Deny the final review. Four dispatches. Fixture stays staged. |
+| `cancel` | Approve the final review. The production executor rejects the cancelled dispatch at entry. |
+| `takeover` | Enter `takeover`. Old approval fails before and after resume. Fresh review can finish. |
+| `double-escape` | Approve the final review, then enter `escape escape` to deliver scripted pause and emergency cancellation. Four dispatches. |
+| `app-switch` | The second owned app takes focus before final approval. Old target is rejected. |
+| `stale-element` | The fixture replaces the reviewed control before approval. Old element is rejected. |
+| `clarification` | Enter `2` and approve the new review. Only the alternate effect occurs. |
+
+For physical Escape evidence run the command below with Input Monitoring enabled.
+
+```sh
+printf '%s\n' approve approve approve approve approve |
+  macos/Scripts/run-control-scenario.sh double-escape --physical-escape
+```
+
+When the fixture shows **Press Esc twice now**, press Esc twice within one second. The approved action is preparing and the cue expires after 90 seconds. The production input monitor confirms the pair. The packaged-app proof for #149 remains a separate run.
+
+For CI and offscreen regression tests, run `cd macos && swift test --filter ControlScenarioTests`. The macOS workflow already includes the suite in its full package test step. The suite uses the production engine with a simulated desktop, independently verifies effects and terminal states, and passes offscreen key samples through the production Escape classifier. Live AX, real hardware, and voice each require their own evidence.
+
+The test process draws on Freefall's scripted-provider and live verification approach, credited under MIT. See the [Freefall notice](../../macos/LICENSES.md).
