@@ -183,27 +183,26 @@ import Testing
     ))
 }
 
-@Test func byokKeychainSecretStoreStoresAndRemovesKeys() throws {
-    let testService = "ai.sayso.notch.test.\(UUID().uuidString)"
-    let store = KeychainSecretStore(service: testService)
+/// Set by `Scripts/with-test-keychain.py` to a disposable keychain. Without it this test is skipped, so a
+/// plain `swift test` never reaches the user's own keychain.
+private let testKeychainPath = ProcessInfo.processInfo.environment["SAYSO_TEST_KEYCHAIN"]
+
+@Test(.enabled(if: testKeychainPath != nil)) func byokKeychainSecretStoreStoresAndRemovesKeys() throws {
+    let store = try KeychainSecretStore(
+        service: "ai.sayso.notch.test.\(UUID().uuidString)",
+        keychainPath: try #require(testKeychainPath)
+    )
     let account = "test-byok-api-key"
 
     defer { store.remove(named: account) }
 
-    do {
-        #expect(store.secret(named: account) == nil)
-        try store.store("sk-test-secret-key-123", named: account)
-        #expect(store.secret(named: account) == "sk-test-secret-key-123")
-        store.remove(named: account)
-        #expect(store.secret(named: account) == nil)
-    } catch let error as SaysoError {
-        guard case .unavailable("Keychain") = error else {
-            Issue.record(error)
-            return
-        }
-    } catch {
-        Issue.record(error)
-    }
+    #expect(store.secret(named: account) == nil)
+    try store.store("sk-test-secret-key-123", named: account)
+    #expect(store.secret(named: account) == "sk-test-secret-key-123")
+    try store.store("sk-test-secret-key-456", named: account)
+    #expect(store.secret(named: account) == "sk-test-secret-key-456")
+    store.remove(named: account)
+    #expect(store.secret(named: account) == nil)
 }
 
 @Test func routeSpecificConsentIndependence() {
