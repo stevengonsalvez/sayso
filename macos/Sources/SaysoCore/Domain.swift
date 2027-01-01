@@ -431,14 +431,21 @@ public struct SaysoSettings: Codable, Equatable, Sendable {
         }
     }
 
-    /// A trailing slash or surrounding spaces still reach the same endpoint; a different path does not.
+    /// Whether two addresses reach the same endpoint. One with a query, a fragment or a user part,
+    /// or that does not parse, is never the same.
     private static func isSameAddress(_ lhs: String, _ rhs: String) -> Bool {
-        func normalized(_ address: String) -> Substring {
-            var result = Substring(address.trimmingCharacters(in: .whitespacesAndNewlines))
-            while result.hasSuffix("/") { result = result.dropLast() }
-            return result
+        func endpoint(_ address: String) -> [String]? {
+            guard let parts = URLComponents(string: address.trimmingCharacters(in: .whitespacesAndNewlines)),
+                  let scheme = parts.scheme?.lowercased(), let host = parts.host?.lowercased(),
+                  parts.query == nil, parts.fragment == nil, parts.user == nil, parts.password == nil
+            else { return nil }
+            var path = Substring(parts.percentEncodedPath)
+            while path.hasSuffix("/") { path = path.dropLast() }
+            let port = parts.port ?? (scheme == "https" ? 443 : 80)
+            return [scheme, host, String(port), String(path)]
         }
-        return normalized(lhs) == normalized(rhs)
+        guard let left = endpoint(lhs) else { return false }
+        return left == endpoint(rhs)
     }
 
     /// Translation and voice edit share the BYOK endpoint. Only a listed provider's own endpoint
