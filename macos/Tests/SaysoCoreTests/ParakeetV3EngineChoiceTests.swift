@@ -1,3 +1,4 @@
+import FluidAudio
 import Testing
 @testable import SaysoCore
 
@@ -26,4 +27,10 @@ private struct Boom: Error {}
     await #expect(throws: CancellationError.self) {
         let _: String? = try await LocalBatchEngine.attempt { throw CancellationError() }
     }
+}
+
+/// Issue #194: a long recording lost whole stretches of text until FluidAudio's seam-gap repair. The model is
+/// not available to tests, so this only pins the setting; the model run on long audio is done by hand.
+@Test func longRecordingsKeepSeamGapRepairOn() {
+    #expect(ParakeetV3Transcriber.configuration.seamGapRepair)
 }
