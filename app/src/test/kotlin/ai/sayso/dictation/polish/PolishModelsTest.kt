@@ -47,8 +47,25 @@ class PolishModelsTest {
 
     @Test
     fun `an unknown id of a cloud provider falls back to its first model`() {
-        for (provider in cloud) {
+        for (provider in cloud.filter { it.id != "openrouter" }) {
             assertEquals(provider.models.first().id, PolishModels.current("${provider.id}/no-such-model"))
+        }
+    }
+
+    @Test
+    fun `an unknown openrouter id stays with its vendor`() {
+        for (model in PolishModels.openRouter) {
+            val vendor = model.id.split('/')[1]
+            val first = PolishModels.openRouter.first { it.id.split('/')[1] == vendor }
+            assertEquals(vendor, first.id, PolishModels.current("openrouter/$vendor/no-such-model"))
+        }
+    }
+
+    @Test
+    fun `an unknown openrouter id of a vendor not in the list is left unresolved`() {
+        for (id in listOf("openrouter/mistralai/no-such-model", "openrouter/no-such-model")) {
+            assertEquals(id, PolishModels.current(id))
+            assertTrue(id, registry.find(id) == null)
         }
     }
 

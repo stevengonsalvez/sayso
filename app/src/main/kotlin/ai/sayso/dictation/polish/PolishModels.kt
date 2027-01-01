@@ -60,11 +60,16 @@ object PolishModels {
 
     /**
      * The id to use for a saved choice: a retired id becomes its replacement, and an unknown id of
-     * a cloud provider becomes that provider's first model. Other ids are returned unchanged.
+     * a cloud provider becomes that provider's first model. OpenRouter lists several vendors, so an
+     * unknown id there becomes the first model of the same vendor, and is returned unchanged (no
+     * model found, cleanup skipped) when the list has none. Other ids are returned unchanged.
      */
     fun current(savedId: String): String {
         val id = retired[savedId] ?: savedId
         val models = byProvider[id.substringBefore('/')] ?: return id
-        return if (models.any { it.id == id }) id else models.first().id
+        if (models.any { it.id == id }) return id
+        if (models !== openRouter) return models.first().id
+        val vendor = id.split('/').takeIf { it.size > 2 }?.get(1) ?: return id
+        return models.firstOrNull { it.id.split('/')[1] == vendor }?.id ?: id
     }
 }
