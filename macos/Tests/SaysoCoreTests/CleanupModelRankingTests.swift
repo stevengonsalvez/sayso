@@ -177,3 +177,41 @@ private func provider(_ models: [CloudModelOption]) -> CloudProvider {
     #expect(settings.byokTranslationModel == "gpt-4.1-mini")
     #expect(settings.byokRewriteModel == "gpt-4o")
 }
+
+private let openAIBase = CloudProviderCatalog.openAI.defaultBaseURL
+private let sameOpenAIAddresses = [openAIBase + "/", "  \(openAIBase) ", " \(openAIBase)/\n"]
+
+@Test(arguments: sameOpenAIAddresses)
+func aSlashOrSpacesRoundTheAddressStillMigrateTranslationAndVoiceEdit(address: String) {
+    var settings = SaysoSettings()
+    settings.byokBaseURL = address
+    settings.byokTranslationModel = "gpt-4.1-mini"
+    settings.byokRewriteModel = "gpt-4.1-mini"
+    settings.migrateRetiredCleanupModels()
+    #expect(settings.byokTranslationModel == "gpt-6-luna")
+    #expect(settings.byokRewriteModel == "gpt-6-luna")
+}
+
+@Test(arguments: sameOpenAIAddresses)
+func aSlashOrSpacesRoundTheAddressStillMigrateTheCleanupModel(address: String) {
+    var settings = SaysoSettings()
+    settings.selectedCloudCleanupProviderId = "openai"
+    settings.byokCleanupBaseURL = address
+    settings.byokCleanupModel = "gpt-4.1-mini"
+    settings.migrateRetiredCleanupModels()
+    #expect(settings.byokCleanupModel == "gpt-6-luna")
+}
+
+@Test func aDifferentPathOnTheSameHostKeepsEveryModelName() {
+    var settings = SaysoSettings()
+    settings.selectedCloudCleanupProviderId = "openai"
+    settings.byokBaseURL = openAIBase + "/proxy"
+    settings.byokCleanupBaseURL = openAIBase + "/proxy/"
+    settings.byokTranslationModel = "gpt-4.1-mini"
+    settings.byokRewriteModel = "gpt-4.1-mini"
+    settings.byokCleanupModel = "gpt-4.1-mini"
+    settings.migrateRetiredCleanupModels()
+    #expect(settings.byokTranslationModel == "gpt-4.1-mini")
+    #expect(settings.byokRewriteModel == "gpt-4.1-mini")
+    #expect(settings.byokCleanupModel == "gpt-4.1-mini")
+}

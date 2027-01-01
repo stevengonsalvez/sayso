@@ -419,7 +419,7 @@ public struct SaysoSettings: Codable, Equatable, Sendable {
                 selectedCloudCleanupModelId = fallback.id
             }
             // The model sent to the provider follows the picker when this config is the provider's own endpoint.
-            if byokCleanupBaseURL == provider.defaultBaseURL, !provider.cleanupModels.contains(where: { $0.id == byokCleanupModel }) {
+            if Self.isSameAddress(byokCleanupBaseURL, provider.defaultBaseURL), !provider.cleanupModels.contains(where: { $0.id == byokCleanupModel }) {
                 byokCleanupModel = CloudProviderCatalog.retiredCleanupModelReplacement(for: byokCleanupModel, providerId: providerId)
                     ?? selectedCloudCleanupModelId
             }
@@ -431,11 +431,21 @@ public struct SaysoSettings: Codable, Equatable, Sendable {
         }
     }
 
+    /// A trailing slash or surrounding spaces still reach the same endpoint; a different path does not.
+    private static func isSameAddress(_ lhs: String, _ rhs: String) -> Bool {
+        func normalized(_ address: String) -> Substring {
+            var result = Substring(address.trimmingCharacters(in: .whitespacesAndNewlines))
+            while result.hasSuffix("/") { result = result.dropLast() }
+            return result
+        }
+        return normalized(lhs) == normalized(rhs)
+    }
+
     /// Translation and voice edit share the BYOK endpoint. Only a listed provider's own endpoint
     /// is migrated, so a custom endpoint keeps its model names.
     private mutating func migrateRetiredBYOKTextModels() {
         guard let provider = CloudProviderCatalog.all.first(where: {
-            $0.hasFixedCleanupModelList && $0.defaultBaseURL == byokBaseURL
+            $0.hasFixedCleanupModelList && Self.isSameAddress(byokBaseURL, $0.defaultBaseURL)
         }) else { return }
         for model in [\SaysoSettings.byokTranslationModel, \SaysoSettings.byokRewriteModel] {
             if let replacement = CloudProviderCatalog.retiredCleanupModelReplacement(
