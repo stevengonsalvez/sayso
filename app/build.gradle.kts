@@ -54,8 +54,8 @@ android {
         applicationId = "ai.sayso.dictation"
         minSdk = 30
         targetSdk = 36
-        versionCode = 34
-        versionName = "1.0.33"
+        versionCode = 35
+        versionName = "1.0.35"
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64") }
     }
 
