@@ -71,7 +71,7 @@ class PipelineEndToEndTest {
             sttModelId = "cloud/model",
             language = "en",
             polishEnabled = true,
-            polishModelId = "openai/gpt-4.1-mini",
+            polishModelId = "openai/gpt-6-luna",
             outputLanguage = "British English",
             lexicon = listOf(
                 LexiconRule("Sayso", listOf("say so")),
@@ -108,7 +108,7 @@ class PipelineEndToEndTest {
         // Stored, with the audio, ready to reprocess.
         assertEquals(listOf(result.entry), history.added)
         assertEquals("/tmp/sayso/${result.entry.id}.wav", result.entry.audioPath)
-        assertEquals("openai/gpt-4.1-mini", result.entry.polishModelId)
+        assertEquals("openai/gpt-6-luna", result.entry.polishModelId)
     }
 
     @Test
@@ -125,7 +125,7 @@ class PipelineEndToEndTest {
         val settings = InMemorySettings(
             sttModelId = "local/model",
             polishEnabled = true,
-            polishModelId = "openai/gpt-4.1-mini",
+            polishModelId = "openai/gpt-6-luna",
             // Even a user prompt that drops every safeguard must not remove the guardrails.
             customPrompt = "Fix my typos.",
         )

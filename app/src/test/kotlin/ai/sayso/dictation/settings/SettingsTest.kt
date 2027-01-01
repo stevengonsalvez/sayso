@@ -41,12 +41,19 @@ class SettingsTest {
     }
 
     @Test
+    fun `a saved retired cleanup model reads as its replacement`() {
+        prefs.edit().putString(Settings.KEY_POLISH_MODEL_ID, "openai/gpt-4o-mini").apply()
+
+        assertEquals("openai/gpt-6-luna", settings.polishModelId)
+    }
+
+    @Test
     fun `every setting round trips`() {
         settings.sttModelId = "openai/gpt-4o-mini-transcribe"
         settings.language = "en"
         settings.hints = listOf("Sayso", "sherpa-onnx", "a \"quoted\" phrase")
         settings.polishEnabled = true
-        settings.polishModelId = "openrouter/anthropic/claude-haiku-4.5"
+        settings.polishModelId = "openrouter/anthropic/claude-haiku-5.5"
         settings.customPrompt = "Only fix typos."
         settings.outputLanguage = "British English"
         settings.lexicon = listOf(LexiconRule("Kubernetes", listOf("kubernetes", "koobernetes")))
@@ -65,7 +72,7 @@ class SettingsTest {
         assertEquals("en", reloaded.language)
         assertEquals(listOf("Sayso", "sherpa-onnx", "a \"quoted\" phrase"), reloaded.hints)
         assertTrue(reloaded.polishEnabled)
-        assertEquals("openrouter/anthropic/claude-haiku-4.5", reloaded.polishModelId)
+        assertEquals("openrouter/anthropic/claude-haiku-5.5", reloaded.polishModelId)
         assertEquals("Only fix typos.", reloaded.customPrompt)
         assertEquals("British English", reloaded.outputLanguage)
         assertEquals(listOf(LexiconRule("Kubernetes", listOf("kubernetes", "koobernetes"))), reloaded.lexicon)

@@ -27,6 +27,7 @@ import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Badge
 import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -48,6 +49,7 @@ import kotlin.math.roundToInt
 import ai.sayso.dictation.models.DownloadState
 import ai.sayso.dictation.polish.LocalSlmCatalog
 import ai.sayso.dictation.polish.LocalSlmPolisher
+import ai.sayso.dictation.polish.PolishModels
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -65,6 +67,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import ai.sayso.dictation.AppGraph
 import ai.sayso.dictation.R
+import ai.sayso.dictation.core.ModelSpeed
 import ai.sayso.dictation.core.PolishModel
 import ai.sayso.dictation.core.PolishProvider
 import ai.sayso.dictation.polish.CleanupPolicy
@@ -207,7 +210,7 @@ fun CleanupScreen(modifier: Modifier = Modifier) {
                     if (provider != null) {
                         val currentModelInProvider = provider.models.firstOrNull { it.id == selectedModel }
                         if (currentModelInProvider == null) {
-                            val defaultModel = provider.models.firstOrNull()?.id ?: "openai/gpt-4o-mini"
+                            val defaultModel = provider.models.firstOrNull()?.id ?: PolishModels.openAi.first().id
                             selectedModel = defaultModel
                             settings.polishModelId = defaultModel
                         }
@@ -810,6 +813,7 @@ private fun PolishModelDropdown(
             onValueChange = {},
             readOnly = true,
             label = { Text(stringResource(R.string.postprocessing_model)) },
+            suffix = currentModel?.speed?.let { speed -> { SpeedBadge(speed) } },
             trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded) },
             modifier = Modifier
                 .menuAnchor(ExposedDropdownMenuAnchorType.PrimaryNotEditable)
@@ -824,6 +828,7 @@ private fun PolishModelDropdown(
                             fontWeight = if (model.id == selectedId) FontWeight.Bold else FontWeight.Normal,
                         )
                     },
+                    trailingIcon = model.speed?.let { speed -> { SpeedBadge(speed) } },
                     onClick = {
                         expanded = false
                         onSelect(model.id)
@@ -832,4 +837,13 @@ private fun PolishModelDropdown(
             }
         }
     }
+}
+
+@Composable
+private fun SpeedBadge(speed: ModelSpeed) {
+    val fast = speed == ModelSpeed.FAST
+    Badge(
+        containerColor = if (fast) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+        contentColor = if (fast) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+    ) { Text(speed.label) }
 }

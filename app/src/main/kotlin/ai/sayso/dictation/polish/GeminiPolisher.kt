@@ -1,11 +1,13 @@
 package ai.sayso.dictation.polish
 
 import ai.sayso.dictation.core.ApiKeys
-import ai.sayso.dictation.core.PolishModel
 import ai.sayso.dictation.core.PolishProvider
 import ai.sayso.dictation.core.PolishResult
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.addJsonObject
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
@@ -21,10 +23,7 @@ class GeminiPolisher(baseUrl: String = "https://generativelanguage.googleapis.co
     override val needsApiKey = true
     override val apiKeyUrl = "https://aistudio.google.com/app/apikey"
     override val supportsCustomPrompt = true
-    override val models = listOf(
-        PolishModel("gemini/gemini-2.5-flash", "Gemini 2.5 Flash"),
-        PolishModel("gemini/gemini-2.5-flash-lite", "Gemini 2.5 Flash Lite"),
-    )
+    override val models = PolishModels.gemini
 
     override suspend fun polish(
         systemPrompt: String,
@@ -45,7 +44,12 @@ class GeminiPolisher(baseUrl: String = "https://generativelanguage.googleapis.co
                     putJsonArray("parts") { addJsonObject { put("text", userMessage) } }
                 }
             }
-            putJsonObject("generationConfig") { put("temperature", 0) }
+            // Gemini 3 has deprecated temperature. Ask for the least thinking each model allows.
+            putJsonObject("generationConfig") {
+                putJsonObject("thinkingConfig") {
+                    put("thinkingLevel", if (modelName.contains("flash-lite")) "minimal" else "low")
+                }
+            }
         }
 
         val request = Request.Builder()
@@ -56,7 +60,10 @@ class GeminiPolisher(baseUrl: String = "https://generativelanguage.googleapis.co
 
         return PolishHttp.call(request) { root ->
             val content = PolishHttp.firstObject(root["candidates"])?.get("content") as? JsonObject
-            PolishHttp.string(PolishHttp.firstObject(content?.get("parts"))?.get("text"))
+            val parts = (content?.get("parts") as? JsonArray).orEmpty().filterIsInstance<JsonObject>()
+            parts.filter { (it["thought"] as? JsonPrimitive)?.booleanOrNull != true }
+                .mapNotNull { PolishHttp.string(it["text"]) }
+                .joinToString("")
         }
     }
 }

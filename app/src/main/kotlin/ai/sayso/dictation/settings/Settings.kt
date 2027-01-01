@@ -6,6 +6,7 @@ import ai.sayso.dictation.core.LexiconRule
 import ai.sayso.dictation.core.SettingsStore
 import ai.sayso.dictation.models.LocalModelCatalog
 import ai.sayso.dictation.polish.Lexicon
+import ai.sayso.dictation.polish.PolishModels
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
@@ -32,7 +33,10 @@ class Settings(private val prefs: SharedPreferences) : SettingsStore {
         set(value) = prefs.edit().putBoolean(KEY_POLISH_ENABLED, value).apply()
 
     override var polishModelId: String
-        get() = prefs.getString(KEY_POLISH_MODEL_ID, null)?.takeIf { it.isNotBlank() } ?: DEFAULT_POLISH_MODEL_ID
+        // A saved model that has since been retired reads as its replacement.
+        get() = PolishModels.current(
+            prefs.getString(KEY_POLISH_MODEL_ID, null)?.takeIf { it.isNotBlank() } ?: DEFAULT_POLISH_MODEL_ID,
+        )
         set(value) = putString(KEY_POLISH_MODEL_ID, value)
 
     override var customPrompt: String?
