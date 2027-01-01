@@ -39,6 +39,13 @@ class PolishModelsTest {
     }
 
     @Test
+    fun `a retired openrouter id stays with its vendor`() {
+        for (id in removed.filter { it.startsWith("openrouter/") }) {
+            assertEquals(id, id.split('/')[1], PolishModels.current(id).split('/')[1])
+        }
+    }
+
+    @Test
     fun `an unknown id of a cloud provider falls back to its first model`() {
         for (provider in cloud) {
             assertEquals(provider.models.first().id, PolishModels.current("${provider.id}/no-such-model"))

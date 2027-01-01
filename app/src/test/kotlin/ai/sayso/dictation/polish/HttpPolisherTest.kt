@@ -252,6 +252,22 @@ class HttpPolisherTest {
     }
 
     @Test
+    fun `openrouter asks the google model for minimal reasoning and no temperature`() = runTest {
+        assertEquals(
+            """{"reasoning":{"effort":"minimal"}}""",
+            sent(OpenRouterPolisher(baseUrl()), "google/gemini-3.5-flash-lite").rules(),
+        )
+    }
+
+    @Test
+    fun `openrouter turns reasoning off for the openai model`() = runTest {
+        assertEquals(
+            """{"reasoning":{"effort":"none"}}""",
+            sent(OpenRouterPolisher(baseUrl()), "openai/gpt-6-luna").rules(),
+        )
+    }
+
+    @Test
     fun `anthropic skips a thinking block before the text`() = runTest {
         enqueue("""{"content":[{"type":"thinking","thinking":"","signature":"s"},{"type":"text","text":"Cleaned."}]}""")
 

@@ -33,10 +33,12 @@ class OpenAiCompatPolisher(
      */
     private fun JsonObjectBuilder.requestRules(modelName: String) {
         val name = modelName.substringAfterLast('/')
-        if (!name.startsWith("claude-") && !name.startsWith("gpt-6")) put("temperature", 0)
+        // Through OpenRouter, Google's model cannot switch reasoning off and gets no temperature.
+        val routedGoogle = id == "openrouter" && modelName.startsWith("google/")
+        if (!name.startsWith("claude-") && !name.startsWith("gpt-6") && !routedGoogle) put("temperature", 0)
         when {
             // OpenRouter takes one `reasoning` object for every upstream model.
-            id == "openrouter" -> putJsonObject("reasoning") { put("effort", "none") }
+            id == "openrouter" -> putJsonObject("reasoning") { put("effort", if (routedGoogle) "minimal" else "none") }
             id == "openai" && name.startsWith("gpt-6") -> put("reasoning_effort", "none")
             // GPT-OSS cannot switch reasoning off on Groq; low is the least it takes.
             id == "groq" && name.startsWith("gpt-oss") -> {

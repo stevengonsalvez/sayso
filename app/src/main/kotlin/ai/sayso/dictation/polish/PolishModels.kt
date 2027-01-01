@@ -5,8 +5,9 @@ import ai.sayso.dictation.core.ModelSpeed.MEDIUM
 import ai.sayso.dictation.core.PolishModel
 
 /**
- * The cloud cleanup models, fastest first. Same set as the macOS catalog
- * (`CloudProviderCatalog.swift`). Speed is relative within a provider.
+ * The cloud cleanup models, fastest first. Taken from the macOS catalog
+ * (`CloudProviderCatalog.swift`), except that OpenRouter here also lists an OpenAI and a Google
+ * model, so a saved choice of either stays with its vendor. Speed is relative within a provider.
  */
 object PolishModels {
 
@@ -33,6 +34,8 @@ object PolishModels {
 
     val openRouter = listOf(
         PolishModel("openrouter/anthropic/claude-haiku-5.5", "Claude Haiku 5.5", FAST),
+        PolishModel("openrouter/openai/gpt-6-luna", "GPT-6 Luna", FAST),
+        PolishModel("openrouter/google/gemini-3.5-flash-lite", "Gemini 3.5 Flash-Lite", FAST),
         PolishModel("openrouter/deepseek/deepseek-v4.1-flash-1214", "DeepSeek V4.1 Flash", FAST),
     )
 
@@ -48,8 +51,8 @@ object PolishModels {
         "groq/llama-3.3-70b-versatile" to "groq/openai/gpt-oss-120b",
         "groq/llama-3.1-8b-instant" to "groq/openai/gpt-oss-20b",
         "openrouter/anthropic/claude-haiku-4.5" to "openrouter/anthropic/claude-haiku-5.5",
-        "openrouter/openai/gpt-4.1-mini" to "openrouter/anthropic/claude-haiku-5.5",
-        "openrouter/google/gemini-2.5-flash" to "openrouter/anthropic/claude-haiku-5.5",
+        "openrouter/openai/gpt-4.1-mini" to "openrouter/openai/gpt-6-luna",
+        "openrouter/google/gemini-2.5-flash" to "openrouter/google/gemini-3.5-flash-lite",
     )
 
     private val byProvider =
