@@ -64,6 +64,8 @@ private final class PermissionRefreshObserver: @unchecked Sendable {
 @MainActor
 public final class PermissionCenter: ObservableObject {
     @Published public private(set) var states: [PermissionKind: PermissionState] = [:]
+    /// Permissions whose System Settings pane Sayso opened during this run.
+    @Published public private(set) var settingsOpened: Set<PermissionKind> = []
     private var didBecomeActiveObserver: PermissionRefreshObserver?
 
     public init() {
@@ -94,17 +96,31 @@ public final class PermissionCenter: ObservableObject {
         states[.accessibility] = AXIsProcessTrusted() ? .granted : .denied
         // Report the Input Monitoring grant itself, not a capability implied by
         // another permission, so each row reflects its own System Settings toggle.
-        if CGPreflightListenEventAccess() {
-            states[.inputMonitoring] = .granted
-        } else {
-            let access = IOHIDCheckAccess(kIOHIDRequestTypeListenEvent)
-            states[.inputMonitoring] = switch access {
-            case kIOHIDAccessTypeGranted: .granted
-            case kIOHIDAccessTypeDenied: .denied
-            case kIOHIDAccessTypeUnknown: .undetermined
-            default: .undetermined
-            }
+        states[.inputMonitoring] = Self.inputMonitoringState(
+            preflight: CGPreflightListenEventAccess(),
+            hid: IOHIDCheckAccess(kIOHIDRequestTypeListenEvent)
+        )
+    }
+
+    nonisolated static func inputMonitoringState(preflight: Bool, hid: IOHIDAccessType) -> PermissionState {
+        if preflight { return .granted }
+        switch hid {
+        case kIOHIDAccessTypeGranted: return .granted
+        case kIOHIDAccessTypeDenied: return .denied
+        default: return .undetermined
         }
+    }
+
+    /// Input Monitoring can stay "not granted" in a running process after the user
+    /// switches it on, until the process restarts. Once Sayso has sent the user to
+    /// System Settings and the row is still not granted, offer a relaunch.
+    nonisolated static func suggestsRelaunch(_ kind: PermissionKind, state: PermissionState?, settingsOpened: Bool) -> Bool {
+        guard kind == .inputMonitoring, settingsOpened else { return false }
+        return state != .granted
+    }
+
+    public func suggestsRelaunch(_ kind: PermissionKind) -> Bool {
+        Self.suggestsRelaunch(kind, state: states[kind], settingsOpened: settingsOpened.contains(kind))
     }
 
     /// Resolves a permission for a flow that is already underway, such as
@@ -174,7 +190,8 @@ public final class PermissionCenter: ObservableObject {
             _ = await AVCaptureDevice.requestAccess(for: .audio)
         case .speechRecognition:
             _ = await withCheckedContinuation { continuation in
-                SFSpeechRecognizer.requestAuthorization { _ in continuation.resume() }
+                // @Sendable: Apple calls this handler off the main actor (#143).
+                SFSpeechRecognizer.requestAuthorization { @Sendable _ in continuation.resume() }
             }
         case .accessibility:
             return
@@ -214,6 +231,7 @@ public final class PermissionCenter: ObservableObject {
     }
 
     private func openSettings(for kind: PermissionKind) {
+        settingsOpened.insert(kind)
         NSWorkspace.shared.open(kind.settingsURL)
     }
 }
