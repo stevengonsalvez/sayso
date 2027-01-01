@@ -41,6 +41,10 @@ public actor ParakeetV3Transcriber {
     public static let shared = ParakeetV3Transcriber()
     public static let displayName = "Parakeet TDT 0.6B v3"
 
+    /// A file over 15 s is decoded in windows, and a window can come out empty, which lost whole stretches of long
+    /// recordings (#194). Seam-gap repair probes those stretches again.
+    static let configuration = ASRConfig(seamGapRepair: true)
+
     private static var directory: URL { AsrModels.defaultCacheDirectory(for: .v3) }
     private static let requiredFiles = [
         ModelNames.ASR.preprocessorFile, ModelNames.ASR.encoderFile, ModelNames.ASR.decoderFile,
@@ -106,7 +110,7 @@ public actor ParakeetV3Transcriber {
             vocabulary: vocabulary,
             version: .v3
         )
-        let manager = AsrManager()
+        let manager = AsrManager(config: configuration)
         try await manager.loadModels(models)
         return manager
     }
