@@ -9728,7 +9728,7 @@ private struct ModelsWorkspace: View {
                     Text("Custom Cleanup Model Identifier")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(SaysoPalette.muted)
-                    TextField("e.g. gpt-4o-mini", text: $model.settings.byokCleanupModel)
+                    TextField("e.g. gpt-6-luna", text: $model.settings.byokCleanupModel)
                         .textFieldStyle(.plain)
                         .padding(8)
                         .background(SaysoPalette.brandNavyWell, in: RoundedRectangle(cornerRadius: 8))
@@ -9746,7 +9746,7 @@ private struct ModelsWorkspace: View {
                     Text("Translation Model")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(SaysoPalette.muted)
-                    TextField("e.g. gpt-4o-mini", text: $model.settings.byokTranslationModel)
+                    TextField("e.g. gpt-6-luna", text: $model.settings.byokTranslationModel)
                         .textFieldStyle(.plain)
                         .padding(8)
                         .background(SaysoPalette.brandNavyWell, in: RoundedRectangle(cornerRadius: 8))
@@ -9758,7 +9758,7 @@ private struct ModelsWorkspace: View {
                     Text("Voice Edit Rewrite Model")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(SaysoPalette.muted)
-                    TextField("e.g. gpt-4.1-mini", text: $model.settings.byokRewriteModel)
+                    TextField("e.g. gpt-6-luna", text: $model.settings.byokRewriteModel)
                         .textFieldStyle(.plain)
                         .padding(8)
                         .background(SaysoPalette.brandNavyWell, in: RoundedRectangle(cornerRadius: 8))
@@ -11367,7 +11367,7 @@ private struct StepTwoPostProcessingView: View {
                     title: "Cloud LLM (BYOK)",
                     badge: nil,
                     badgeColor: .clear,
-                    subtitle: "Advanced cleanup via OpenAI GPT-4o mini, Anthropic Claude 3.5 Haiku, or Groq Llama 3."
+                    subtitle: "Advanced cleanup via OpenAI GPT-6 Luna, Anthropic Claude Haiku 5.5, or Groq GPT OSS 20B."
                 )
             }
         }
