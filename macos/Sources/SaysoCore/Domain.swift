@@ -325,8 +325,8 @@ public struct SaysoSettings: Codable, Equatable, Sendable {
     public var batteryHealthEnabled = true
     public var byokBaseURL = "https://api.openai.com/v1"
     public var byokTranscriptionModel = "gpt-4o-mini-transcribe"
-    public var byokTranslationModel = "gpt-4.1-mini"
-    public var byokRewriteModel = "gpt-4.1-mini"
+    public var byokTranslationModel = "gpt-6-luna"
+    public var byokRewriteModel = "gpt-6-luna"
     public var cleanupEnabled = false
     /// Turns spoken numbers and times into digits ('three thirty pm' to '3:30 PM'); independent of text cleanup.
     public var formatSpokenNumbers = true
@@ -424,9 +424,25 @@ public struct SaysoSettings: Codable, Equatable, Sendable {
                     ?? selectedCloudCleanupModelId
             }
         }
+        migrateRetiredBYOKTextModels()
         migrateRetiredCleanupModelOverride(in: &dictationProfile)
         for index in dictationProfileOverrides.indices {
             migrateRetiredCleanupModelOverride(in: &dictationProfileOverrides[index].profile)
+        }
+    }
+
+    /// Translation and voice edit share the BYOK endpoint. Only a listed provider's own endpoint
+    /// is migrated, so a custom endpoint keeps its model names.
+    private mutating func migrateRetiredBYOKTextModels() {
+        guard let provider = CloudProviderCatalog.all.first(where: {
+            $0.hasFixedCleanupModelList && $0.defaultBaseURL == byokBaseURL
+        }) else { return }
+        for model in [\SaysoSettings.byokTranslationModel, \SaysoSettings.byokRewriteModel] {
+            if let replacement = CloudProviderCatalog.retiredCleanupModelReplacement(
+                for: self[keyPath: model], providerId: provider.id
+            ) {
+                self[keyPath: model] = replacement
+            }
         }
     }
 

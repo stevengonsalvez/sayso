@@ -154,3 +154,26 @@ private func provider(_ models: [CloudModelOption]) -> CloudProvider {
     #expect(option("a", input: 0.8, output: 4).costBadge == "$0.80 in / $4.00 out per 1M tokens, est. Dec 2026")
     #expect(option("b", input: 0.075, output: 1.32).costBadge == "$0.075 in / $1.32 out per 1M tokens, est. Dec 2026")
 }
+
+@Test func savedRetiredTranslationAndVoiceEditModelsMoveToTheirReplacements() {
+    let openAI = CloudProviderCatalog.retiredCleanupModelReplacements["openai", default: [:]]
+    #expect(Set(openAI.keys) == ["gpt-4o-mini", "gpt-4.1-mini", "gpt-4o"])
+    for (old, new) in openAI {
+        var settings = SaysoSettings()
+        settings.byokTranslationModel = old
+        settings.byokRewriteModel = old
+        settings.migrateRetiredCleanupModels()
+        #expect(settings.byokTranslationModel == new, "\(old)")
+        #expect(settings.byokRewriteModel == new, "\(old)")
+    }
+}
+
+@Test func aCustomEndpointKeepsItsTranslationAndVoiceEditModelNames() {
+    var settings = SaysoSettings()
+    settings.byokBaseURL = "https://llm.internal.example/v1"
+    settings.byokTranslationModel = "gpt-4.1-mini"
+    settings.byokRewriteModel = "gpt-4o"
+    settings.migrateRetiredCleanupModels()
+    #expect(settings.byokTranslationModel == "gpt-4.1-mini")
+    #expect(settings.byokRewriteModel == "gpt-4o")
+}
