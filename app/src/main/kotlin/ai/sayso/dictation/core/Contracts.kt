@@ -48,8 +48,11 @@ interface TranscriptionProvider {
     suspend fun transcribe(request: TranscriptionRequest, apiKey: String?): TranscriptionResult
 }
 
+/** How fast a cloud model is compared with the others of its provider. */
+enum class ModelSpeed(val label: String) { FAST("Fast"), MEDIUM("Medium") }
+
 /** Identifies a text-cleanup model. `id` is "<providerId>/<modelName>". */
-data class PolishModel(val id: String, val displayName: String) {
+data class PolishModel(val id: String, val displayName: String, val speed: ModelSpeed? = null) {
     val providerId: String get() = id.substringBefore('/')
     val modelName: String get() = id.substringAfter('/')
 }

@@ -73,7 +73,6 @@ class HttpPolisherTest {
 
         val body = request.json()
         assertEquals("gpt-4.1-mini", body.str("model"))
-        assertEquals("0", (body.getValue("temperature") as JsonPrimitive).content)
         val messages = body.arr("messages").map { it as JsonObject }
         assertEquals(listOf("system", "user"), messages.map { it.str("role") })
         assertEquals(listOf("SYSTEM", "USER"), messages.map { it.str("content") })
@@ -119,10 +118,10 @@ class HttpPolisherTest {
     // Anthropic messages.
 
     @Test
-    fun `anthropic sends the versioned key header and reads the first content block`() = runTest {
+    fun `anthropic sends the versioned key header and reads the text block`() = runTest {
         enqueue("""{"content":[{"type":"text","text":"```\nCleaned.\n```"}]}""")
 
-        val result = polish(AnthropicPolisher(baseUrl()), "claude-haiku-4-5")
+        val result = polish(AnthropicPolisher(baseUrl()), "claude-haiku-5-5")
 
         assertEquals(PolishResult.Success("Cleaned."), result)
 
@@ -133,7 +132,7 @@ class HttpPolisherTest {
         assertNull(request.getHeader("Authorization"))
 
         val body = request.json()
-        assertEquals("claude-haiku-4-5", body.str("model"))
+        assertEquals("claude-haiku-5-5", body.str("model"))
         assertEquals("SYSTEM", body.str("system"))
         assertEquals("2048", (body.getValue("max_tokens") as JsonPrimitive).content)
         val message = body.arr("messages").single() as JsonObject
@@ -145,7 +144,7 @@ class HttpPolisherTest {
     fun `anthropic error json is surfaced`() = runTest {
         enqueue("""{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}""", code = 529)
 
-        assertEquals(PolishResult.Failure("Overloaded"), polish(AnthropicPolisher(baseUrl()), "claude-haiku-4-5"))
+        assertEquals(PolishResult.Failure("Overloaded"), polish(AnthropicPolisher(baseUrl()), "claude-haiku-5-5"))
     }
 
     // Gemini generateContent.
@@ -169,7 +168,6 @@ class HttpPolisherTest {
         val content = body.arr("contents").single() as JsonObject
         assertEquals("user", content.str("role"))
         assertEquals("USER", (content.arr("parts").single() as JsonObject).str("text"))
-        assertEquals("0", ((body.getValue("generationConfig") as JsonObject).getValue("temperature") as JsonPrimitive).content)
     }
 
     @Test
@@ -177,6 +175,94 @@ class HttpPolisherTest {
         enqueue("""{"error":{"code":400,"message":"API key not valid","status":"INVALID_ARGUMENT"}}""", code = 400)
 
         assertEquals(PolishResult.Failure("API key not valid"), polish(GeminiPolisher(baseUrl()), "gemini-2.5-flash"))
+    }
+
+    // Per-model request rules.
+
+    private suspend fun sent(provider: PolishProvider, modelName: String): JsonObject {
+        enqueue("{}")
+        polish(provider, modelName)
+        return server.takeRequest().json()
+    }
+
+    /** The body without the prompt, which every request shares. */
+    private fun JsonObject.rules() = JsonObject(
+        filterKeys { it !in setOf("model", "messages", "system", "systemInstruction", "contents") },
+    ).toString()
+
+    @Test
+    fun `haiku has thinking off and no temperature`() = runTest {
+        assertEquals(
+            """{"max_tokens":2048,"thinking":{"type":"disabled"}}""",
+            sent(AnthropicPolisher(baseUrl()), "claude-haiku-5-5").rules(),
+        )
+    }
+
+    @Test
+    fun `sonnet gets low effort, room to think and no temperature`() = runTest {
+        assertEquals(
+            """{"max_tokens":8192,"output_config":{"effort":"low"}}""",
+            sent(AnthropicPolisher(baseUrl()), "claude-sonnet-5-6").rules(),
+        )
+    }
+
+    @Test
+    fun `gpt 6 on OpenAI does not reason and has no temperature`() = runTest {
+        for (model in PolishModels.openAi) {
+            assertEquals(
+                """{"reasoning_effort":"none"}""",
+                sent(OpenAiPolisher(baseUrl()), model.modelName).rules(),
+            )
+        }
+    }
+
+    @Test
+    fun `gemini 3 asks for the least thinking and sends no temperature`() = runTest {
+        assertEquals(
+            """{"generationConfig":{"thinkingConfig":{"thinkingLevel":"minimal"}}}""",
+            sent(GeminiPolisher(baseUrl()), "gemini-3.5-flash-lite").rules(),
+        )
+        assertEquals(
+            """{"generationConfig":{"thinkingConfig":{"thinkingLevel":"low"}}}""",
+            sent(GeminiPolisher(baseUrl()), "gemini-3.8-flash").rules(),
+        )
+    }
+
+    @Test
+    fun `groq keeps reasoning short or off`() = runTest {
+        val oss = """{"temperature":0,"reasoning_effort":"low","include_reasoning":false}"""
+        assertEquals(oss, sent(GroqPolisher(baseUrl()), "openai/gpt-oss-20b").rules())
+        assertEquals(oss, sent(GroqPolisher(baseUrl()), "openai/gpt-oss-120b").rules())
+        assertEquals(
+            """{"temperature":0,"reasoning_effort":"none"}""",
+            sent(GroqPolisher(baseUrl()), "qwen/qwen3.8-27b").rules(),
+        )
+    }
+
+    @Test
+    fun `openrouter turns reasoning off and omits temperature for Claude`() = runTest {
+        assertEquals(
+            """{"reasoning":{"effort":"none"}}""",
+            sent(OpenRouterPolisher(baseUrl()), "anthropic/claude-haiku-5.5").rules(),
+        )
+        assertEquals(
+            """{"temperature":0,"reasoning":{"effort":"none"}}""",
+            sent(OpenRouterPolisher(baseUrl()), "deepseek/deepseek-v4.1-flash-1214").rules(),
+        )
+    }
+
+    @Test
+    fun `anthropic skips a thinking block before the text`() = runTest {
+        enqueue("""{"content":[{"type":"thinking","thinking":"","signature":"s"},{"type":"text","text":"Cleaned."}]}""")
+
+        assertEquals(PolishResult.Success("Cleaned."), polish(AnthropicPolisher(baseUrl()), "claude-sonnet-5-6"))
+    }
+
+    @Test
+    fun `gemini skips thought parts`() = runTest {
+        enqueue("""{"candidates":[{"content":{"parts":[{"text":"Hmm.","thought":true},{"text":"Cleaned."}]}}]}""")
+
+        assertEquals(PolishResult.Success("Cleaned."), polish(GeminiPolisher(baseUrl()), "gemini-3.8-flash"))
     }
 
     // Shared behaviour.

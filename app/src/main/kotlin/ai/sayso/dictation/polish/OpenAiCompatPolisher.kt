@@ -5,10 +5,12 @@ import ai.sayso.dictation.core.PolishModel
 import ai.sayso.dictation.core.PolishProvider
 import ai.sayso.dictation.core.PolishResult
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.addJsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
+import kotlinx.serialization.json.putJsonObject
 import okhttp3.Request
 
 /** Any `/chat/completions` endpoint: OpenAI, Groq, OpenRouter. */
@@ -24,6 +26,26 @@ class OpenAiCompatPolisher(
 
     override val needsApiKey = true
     override val supportsCustomPrompt = true
+
+    /**
+     * Sampling and reasoning parameters, which differ by model and host. A short cleanup should
+     * not wait for reasoning, and current Claude and GPT-6 models do not take a temperature.
+     */
+    private fun JsonObjectBuilder.requestRules(modelName: String) {
+        val name = modelName.substringAfterLast('/')
+        if (!name.startsWith("claude-") && !name.startsWith("gpt-6")) put("temperature", 0)
+        when {
+            // OpenRouter takes one `reasoning` object for every upstream model.
+            id == "openrouter" -> putJsonObject("reasoning") { put("effort", "none") }
+            id == "openai" && name.startsWith("gpt-6") -> put("reasoning_effort", "none")
+            // GPT-OSS cannot switch reasoning off on Groq; low is the least it takes.
+            id == "groq" && name.startsWith("gpt-oss") -> {
+                put("reasoning_effort", "low")
+                put("include_reasoning", false)
+            }
+            id == "groq" && name.startsWith("qwen") -> put("reasoning_effort", "none")
+        }
+    }
 
     override suspend fun polish(
         systemPrompt: String,
@@ -46,7 +68,7 @@ class OpenAiCompatPolisher(
                     put("content", userMessage)
                 }
             }
-            put("temperature", 0)
+            requestRules(modelName)
         }
 
         val request = Request.Builder()
@@ -65,11 +87,7 @@ class OpenAiCompatPolisher(
 fun OpenAiPolisher(baseUrl: String = "https://api.openai.com/v1") = OpenAiCompatPolisher(
     id = "openai",
     displayName = "OpenAI",
-    models = listOf(
-        PolishModel("openai/gpt-4.1-mini", "GPT-4.1 mini"),
-        PolishModel("openai/gpt-4.1-nano", "GPT-4.1 nano"),
-        PolishModel("openai/gpt-4o-mini", "GPT-4o mini"),
-    ),
+    models = PolishModels.openAi,
     apiKeyUrl = "https://platform.openai.com/api-keys",
     baseUrl = baseUrl,
 )
@@ -77,10 +95,7 @@ fun OpenAiPolisher(baseUrl: String = "https://api.openai.com/v1") = OpenAiCompat
 fun GroqPolisher(baseUrl: String = "https://api.groq.com/openai/v1") = OpenAiCompatPolisher(
     id = "groq",
     displayName = "Groq",
-    models = listOf(
-        PolishModel("groq/llama-3.3-70b-versatile", "Llama 3.3 70B"),
-        PolishModel("groq/llama-3.1-8b-instant", "Llama 3.1 8B instant"),
-    ),
+    models = PolishModels.groq,
     apiKeyUrl = "https://console.groq.com/keys",
     baseUrl = baseUrl,
 )
@@ -88,11 +103,7 @@ fun GroqPolisher(baseUrl: String = "https://api.groq.com/openai/v1") = OpenAiCom
 fun OpenRouterPolisher(baseUrl: String = "https://openrouter.ai/api/v1") = OpenAiCompatPolisher(
     id = "openrouter",
     displayName = "OpenRouter",
-    models = listOf(
-        PolishModel("openrouter/anthropic/claude-haiku-4.5", "Claude Haiku 4.5"),
-        PolishModel("openrouter/openai/gpt-4.1-mini", "GPT-4.1 mini"),
-        PolishModel("openrouter/google/gemini-2.5-flash", "Gemini 2.5 Flash"),
-    ),
+    models = PolishModels.openRouter,
     apiKeyUrl = "https://openrouter.ai/keys",
     baseUrl = baseUrl,
 )

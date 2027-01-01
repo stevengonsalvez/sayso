@@ -33,10 +33,10 @@ class PolishRegistryTest {
 
     @Test
     fun `openrouter model names keep their vendor path`() {
-        val (provider, model) = registry.find("openrouter/anthropic/claude-haiku-4.5")!!
+        val (provider, model) = registry.find("openrouter/anthropic/claude-haiku-5.5")!!
 
         assertEquals("openrouter", provider.id)
-        assertEquals("anthropic/claude-haiku-4.5", model.modelName)
+        assertEquals("anthropic/claude-haiku-5.5", model.modelName)
     }
 
     @Test

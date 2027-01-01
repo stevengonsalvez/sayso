@@ -92,6 +92,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.LifecycleResumeEffect
+import ai.sayso.dictation.polish.PolishModels
 import ai.sayso.dictation.AppGraph
 import ai.sayso.dictation.R
 import ai.sayso.dictation.models.DownloadState
@@ -452,7 +453,7 @@ fun OnboardingDialog(
                                     PolishModeChoice.CLOUD -> {
                                         settings.polishEnabled = true
                                         if (settings.polishModelId.startsWith("rules/") || settings.polishModelId.startsWith("local-slm/")) {
-                                            settings.polishModelId = "openai/gpt-4o-mini"
+                                            settings.polishModelId = PolishModels.openAi.first().id
                                         }
                                     }
                                     PolishModeChoice.OFF -> {
@@ -583,7 +584,7 @@ fun OnboardingDialog(
                                             PolishModeChoice.CLOUD -> {
                                                 settings.polishEnabled = true
                                                 if (settings.polishModelId.startsWith("rules/") || settings.polishModelId.startsWith("local-slm/")) {
-                                                    settings.polishModelId = "openai/gpt-4o-mini"
+                                                    settings.polishModelId = PolishModels.openAi.first().id
                                                 }
                                             }
                                             PolishModeChoice.OFF -> {
