@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""Run CI tests with a disposable Keychain; restore the user's configuration."""
+"""Run a command with a disposable keychain, named to it in SAYSO_TEST_KEYCHAIN.
+
+The user's keychain search list and default keychain are never set here: other apps keep their logins
+while the command runs, and there is nothing to restore if this script is killed.
+"""
 import os
 import secrets
 import signal
-import shlex
 import subprocess
 import sys
 import tempfile
@@ -11,26 +14,14 @@ from pathlib import Path
 
 
 def security(*args):
-    return subprocess.check_output(['/usr/bin/security', *args], text=True).strip()
-
-
-def interrupted(signum, frame):
-    raise KeyboardInterrupt
+    subprocess.check_call(['/usr/bin/security', *args])
 
 
 def main():
     if len(sys.argv) < 2:
         raise SystemExit('Usage: with-test-keychain.py command [arguments...]')
-    signal.signal(signal.SIGTERM, interrupted)
-    try:
-        original_default = shlex.split(security('default-keychain', '-d', 'user'))[0]
-    except Exception:
-        original_default = None
-    try:
-        original_search = shlex.split(security('list-keychains', '-d', 'user'))
-    except Exception:
-        original_search = []
-
+    # a terminated run still stops the command and deletes the keychain below
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     with tempfile.TemporaryDirectory(prefix='sayso-ci-keychain-') as directory:
         keychain = str(Path(directory) / 'tests.keychain-db')
         password = secrets.token_urlsafe(32)
@@ -38,25 +29,10 @@ def main():
             security('create-keychain', '-p', password, keychain)
             security('set-keychain-settings', '-lut', '21600', keychain)
             security('unlock-keychain', '-p', password, keychain)
-            security('list-keychains', '-d', 'user', '-s', keychain)
-            security('default-keychain', '-d', 'user', '-s', keychain)
-            return subprocess.call(sys.argv[1:])
+            return subprocess.call(sys.argv[1:], env={**os.environ, 'SAYSO_TEST_KEYCHAIN': keychain})
         finally:
-            if original_default:
-                try:
-                    security('default-keychain', '-d', 'user', '-s', original_default)
-                except Exception:
-                    pass
-            if original_search:
-                try:
-                    security('list-keychains', '-d', 'user', '-s', *original_search)
-                except Exception:
-                    pass
             if os.path.exists(keychain):
-                try:
-                    security('delete-keychain', keychain)
-                except Exception:
-                    pass
+                security('delete-keychain', keychain)
 
 
 if __name__ == '__main__':
