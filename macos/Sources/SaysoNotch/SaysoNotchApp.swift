@@ -10205,7 +10205,7 @@ private struct SaysoSettingsView: View {
                                 Text("Sayso macOS")
                                     .font(.subheadline.weight(.semibold))
                                     .foregroundStyle(.white)
-                                Text("Version 1.0.0 (On-Device Neural Engine)")
+                                Text("Version \(saysoAppVersion) (On-Device Neural Engine)")
                                     .font(.caption)
                                     .foregroundStyle(SaysoPalette.muted)
                             }
@@ -10326,6 +10326,9 @@ private struct SaysoSettingsView: View {
     }
 }
 
+/// The packaged bundle is the only source of the version; release builds stamp it from the tag.
+private let saysoAppVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown"
+
 extension SaysoAppModel {
     func handle(_ request: AutomationRequest) async -> AutomationResponse {
         switch request.command {
@@ -10337,7 +10340,7 @@ extension SaysoAppModel {
                     text: "dictation=\(automationDictationState)",
                     model: "\(settings.route.displayName); local-English=\(localEnglishModelStatus); local-Indic=\(localIndicModelStatus); local-Punjabi=\(localPunjabiModelStatus); microphone=\(permissionSummary(.microphone)); raw=\(microphoneSystemStatus); speech=\(permissionSummary(.speechRecognition))",
                     sessionActive: transcriber.phase == .listening,
-                    appVersion: "1.0.0"
+                    appVersion: saysoAppVersion
                 )
             )
         case .startDictation:
