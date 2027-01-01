@@ -21,7 +21,9 @@ let package = Package(
         ),
         .package(
             url: "https://github.com/FluidInference/FluidAudio.git",
-            exact: "0.15.5"
+            // v0.18.8. Pinned by commit because justspeaktoit asks for exactly 0.15.5, and only a
+            // root revision pin overrides that. Sayso builds none of its targets that use FluidAudio.
+            revision: "7e73ea3099706a21cf06e478c4440d1e9cdd0830"
         ),
         .package(
             url: "https://github.com/k2-fsa/sherpa-onnx.git",

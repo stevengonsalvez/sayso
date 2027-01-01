@@ -311,10 +311,12 @@ public final class FluidAudioLocalModelManager: ObservableObject {
             fileManager.fileExists(atPath: multilingualModelDirectory.appending(path: $0).path)
         }) else { return false }
 
+        // A download from FluidAudio 0.18.4 or later has only the v2 encoder; older installs have only the first one.
         let hasEncoder = hasMultilingualModel(
             ModelNames.NemotronMultilingualStreaming.encoderFile,
             package: ModelNames.NemotronMultilingualStreaming.encoderPackage
-        )
+        ) || fileManager.fileExists(atPath: multilingualModelDirectory
+            .appending(path: ModelNames.NemotronMultilingualStreaming.encoderV2File).path)
         let hasBareDecodePath = hasMultilingualModel(
             ModelNames.NemotronMultilingualStreaming.decoderFile,
             package: ModelNames.NemotronMultilingualStreaming.decoderPackage

@@ -96,3 +96,19 @@ import Testing
     #expect(!transcriber.requiresSpeechRecognition(language: .punjabi, route: .local))
     #expect(!FileTranscriber.prefersSherpaPunjabi(language: .punjabi, route: .local, localModelReady: false))
 }
+
+/// A fresh multilingual download from FluidAudio 0.18.8 has `encoder_v2.mlmodelc` and no `encoder.mlmodelc`.
+@Test @MainActor func freshMultilingualDownloadWithEncoderV2CountsAsInstalled() throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let modelDirectory = root
+        .appending(path: Repo.nemotronMultilingual.folderName, directoryHint: .isDirectory)
+        .appending(path: "multilingual", directoryHint: .isDirectory)
+        .appending(path: "\(FluidAudioLocalModelManager.multilingualChunkMilliseconds)ms", directoryHint: .isDirectory)
+    try FileManager.default.createDirectory(at: modelDirectory, withIntermediateDirectories: true)
+    for artifact in ["metadata.json", "tokenizer.json", "encoder_v2.mlmodelc", "decoder.mlmodelc", "joint.mlmodelc"] {
+        try Data().write(to: modelDirectory.appending(path: artifact))
+    }
+
+    #expect(FluidAudioLocalModelManager(modelsDirectory: root).multilingualState == .installed)
+}
