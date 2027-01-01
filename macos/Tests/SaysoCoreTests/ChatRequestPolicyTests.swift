@@ -35,6 +35,11 @@ private func body(baseURL: String, model: String) throws -> [String: Any] {
     #expect(ChatRequestPolicy.reasoningEffort(baseURL: openRouter, model: "openai/gpt-6-luna") == nil)
 }
 
+@Test func capitalsInTheHostStillAreOpenAI() throws {
+    let openAI = try body(baseURL: "HTTPS://API.OpenAI.COM/v1", model: "gpt-6-luna")
+    #expect(openAI["reasoning_effort"] as? String == "none")
+}
+
 @Test func theSentBodyHasTheRightKeys() throws {
     let openAI = try body(baseURL: "https://api.openai.com/v1", model: "gpt-6-luna")
     #expect(openAI["reasoning_effort"] as? String == "none")

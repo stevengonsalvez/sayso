@@ -124,7 +124,7 @@ enum ChatRequestPolicy {
     /// GPT-6 reasons at medium effort by default, which can outlast the cleanup timeout. Only
     /// OpenAI's own endpoint takes `reasoning_effort` under that name.
     static func reasoningEffort(baseURL: URL, model: String) -> String? {
-        baseURL.host() == "api.openai.com" && bareName(model).hasPrefix("gpt-6") ? "none" : nil
+        baseURL.host()?.lowercased() == "api.openai.com" && bareName(model).hasPrefix("gpt-6") ? "none" : nil
     }
 
     /// "anthropic/claude-haiku-5.5" becomes "claude-haiku-5.5".

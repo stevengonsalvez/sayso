@@ -154,3 +154,71 @@ private func provider(_ models: [CloudModelOption]) -> CloudProvider {
     #expect(option("a", input: 0.8, output: 4).costBadge == "$0.80 in / $4.00 out per 1M tokens, est. Dec 2026")
     #expect(option("b", input: 0.075, output: 1.32).costBadge == "$0.075 in / $1.32 out per 1M tokens, est. Dec 2026")
 }
+
+@Test func savedRetiredTranslationAndVoiceEditModelsMoveToTheirReplacements() {
+    let openAI = CloudProviderCatalog.retiredCleanupModelReplacements["openai", default: [:]]
+    #expect(Set(openAI.keys) == ["gpt-4o-mini", "gpt-4.1-mini", "gpt-4o"])
+    for (old, new) in openAI {
+        var settings = SaysoSettings()
+        settings.byokTranslationModel = old
+        settings.byokRewriteModel = old
+        settings.migrateRetiredCleanupModels()
+        #expect(settings.byokTranslationModel == new, "\(old)")
+        #expect(settings.byokRewriteModel == new, "\(old)")
+    }
+}
+
+@Test func aCustomEndpointKeepsItsTranslationAndVoiceEditModelNames() {
+    var settings = SaysoSettings()
+    settings.byokBaseURL = "https://llm.internal.example/v1"
+    settings.byokTranslationModel = "gpt-4.1-mini"
+    settings.byokRewriteModel = "gpt-4o"
+    settings.migrateRetiredCleanupModels()
+    #expect(settings.byokTranslationModel == "gpt-4.1-mini")
+    #expect(settings.byokRewriteModel == "gpt-4o")
+}
+
+private let openAIBase = CloudProviderCatalog.openAI.defaultBaseURL
+private let sameOpenAIAddresses = [openAIBase + "/", "  \(openAIBase) ", " \(openAIBase)/\n",
+    "https://api.openai.com:443/v1", "HTTPS://API.OpenAI.COM/v1"]
+
+private let otherAddresses = [
+    openAIBase + "/proxy/", "https://api.openai.com:8443/v1", "https://api.openai.com/V1",
+    "http://api.openai.com/v1", openAIBase + "?region=eu", openAIBase + "#eu",
+    "https://user@api.openai.com/v1", "api.openai.com/v1", ""]
+
+@Test(arguments: sameOpenAIAddresses)
+func aSlashOrSpacesRoundTheAddressStillMigrateTranslationAndVoiceEdit(address: String) {
+    var settings = SaysoSettings()
+    settings.byokBaseURL = address
+    settings.byokTranslationModel = "gpt-4.1-mini"
+    settings.byokRewriteModel = "gpt-4.1-mini"
+    settings.migrateRetiredCleanupModels()
+    #expect(settings.byokTranslationModel == "gpt-6-luna")
+    #expect(settings.byokRewriteModel == "gpt-6-luna")
+}
+
+@Test(arguments: sameOpenAIAddresses)
+func aSlashOrSpacesRoundTheAddressStillMigrateTheCleanupModel(address: String) {
+    var settings = SaysoSettings()
+    settings.selectedCloudCleanupProviderId = "openai"
+    settings.byokCleanupBaseURL = address
+    settings.byokCleanupModel = "gpt-4.1-mini"
+    settings.migrateRetiredCleanupModels()
+    #expect(settings.byokCleanupModel == "gpt-6-luna")
+}
+
+@Test(arguments: otherAddresses)
+func anotherAddressKeepsEveryModelName(address: String) {
+    var settings = SaysoSettings()
+    settings.selectedCloudCleanupProviderId = "openai"
+    settings.byokBaseURL = address
+    settings.byokCleanupBaseURL = address
+    settings.byokTranslationModel = "gpt-4.1-mini"
+    settings.byokRewriteModel = "gpt-4.1-mini"
+    settings.byokCleanupModel = "gpt-4.1-mini"
+    settings.migrateRetiredCleanupModels()
+    #expect(settings.byokTranslationModel == "gpt-4.1-mini")
+    #expect(settings.byokRewriteModel == "gpt-4.1-mini")
+    #expect(settings.byokCleanupModel == "gpt-4.1-mini")
+}

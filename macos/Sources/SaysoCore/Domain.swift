@@ -325,8 +325,8 @@ public struct SaysoSettings: Codable, Equatable, Sendable {
     public var batteryHealthEnabled = true
     public var byokBaseURL = "https://api.openai.com/v1"
     public var byokTranscriptionModel = "gpt-4o-mini-transcribe"
-    public var byokTranslationModel = "gpt-4.1-mini"
-    public var byokRewriteModel = "gpt-4.1-mini"
+    public var byokTranslationModel = "gpt-6-luna"
+    public var byokRewriteModel = "gpt-6-luna"
     public var cleanupEnabled = false
     /// Turns spoken numbers and times into digits ('three thirty pm' to '3:30 PM'); independent of text cleanup.
     public var formatSpokenNumbers = true
@@ -419,14 +419,47 @@ public struct SaysoSettings: Codable, Equatable, Sendable {
                 selectedCloudCleanupModelId = fallback.id
             }
             // The model sent to the provider follows the picker when this config is the provider's own endpoint.
-            if byokCleanupBaseURL == provider.defaultBaseURL, !provider.cleanupModels.contains(where: { $0.id == byokCleanupModel }) {
+            if Self.isSameAddress(byokCleanupBaseURL, provider.defaultBaseURL), !provider.cleanupModels.contains(where: { $0.id == byokCleanupModel }) {
                 byokCleanupModel = CloudProviderCatalog.retiredCleanupModelReplacement(for: byokCleanupModel, providerId: providerId)
                     ?? selectedCloudCleanupModelId
             }
         }
+        migrateRetiredBYOKTextModels()
         migrateRetiredCleanupModelOverride(in: &dictationProfile)
         for index in dictationProfileOverrides.indices {
             migrateRetiredCleanupModelOverride(in: &dictationProfileOverrides[index].profile)
+        }
+    }
+
+    /// Whether two addresses reach the same endpoint. One with a query, a fragment or a user part,
+    /// or that does not parse, is never the same.
+    private static func isSameAddress(_ lhs: String, _ rhs: String) -> Bool {
+        func endpoint(_ address: String) -> [String]? {
+            guard let parts = URLComponents(string: address.trimmingCharacters(in: .whitespacesAndNewlines)),
+                  let scheme = parts.scheme?.lowercased(), let host = parts.host?.lowercased(),
+                  parts.query == nil, parts.fragment == nil, parts.user == nil, parts.password == nil
+            else { return nil }
+            var path = Substring(parts.percentEncodedPath)
+            while path.hasSuffix("/") { path = path.dropLast() }
+            let port = parts.port ?? (scheme == "https" ? 443 : 80)
+            return [scheme, host, String(port), String(path)]
+        }
+        guard let left = endpoint(lhs) else { return false }
+        return left == endpoint(rhs)
+    }
+
+    /// Translation and voice edit share the BYOK endpoint. Only a listed provider's own endpoint
+    /// is migrated, so a custom endpoint keeps its model names.
+    private mutating func migrateRetiredBYOKTextModels() {
+        guard let provider = CloudProviderCatalog.all.first(where: {
+            $0.hasFixedCleanupModelList && Self.isSameAddress(byokBaseURL, $0.defaultBaseURL)
+        }) else { return }
+        for model in [\SaysoSettings.byokTranslationModel, \SaysoSettings.byokRewriteModel] {
+            if let replacement = CloudProviderCatalog.retiredCleanupModelReplacement(
+                for: self[keyPath: model], providerId: provider.id
+            ) {
+                self[keyPath: model] = replacement
+            }
         }
     }
 
