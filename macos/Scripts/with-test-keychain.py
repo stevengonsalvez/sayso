@@ -25,13 +25,14 @@ def main():
     with tempfile.TemporaryDirectory(prefix='sayso-ci-keychain-') as directory:
         keychain = str(Path(directory) / 'tests.keychain-db')
         password = secrets.token_urlsafe(32)
-        security('create-keychain', '-p', password, keychain)
         try:
+            security('create-keychain', '-p', password, keychain)
             security('set-keychain-settings', '-lut', '21600', keychain)
             security('unlock-keychain', '-p', password, keychain)
             return subprocess.call(sys.argv[1:], env={**os.environ, 'SAYSO_TEST_KEYCHAIN': keychain})
         finally:
-            security('delete-keychain', keychain)
+            if os.path.exists(keychain):
+                security('delete-keychain', keychain)
 
 
 if __name__ == '__main__':
