@@ -193,6 +193,9 @@ class DiskAudioRecorderTest {
     fun pause_drainsAudioFromSampleSource_withoutWritingToDisk() = runBlocking {
         val targetFile = File(tempDir, "drained.wav")
         var readsPerformed = 0
+        lateinit var recorder: DiskAudioRecorder
+        // pause() and stop() are called from inside read(), on the recording thread, so each lands
+        // between two known packets: nothing here depends on how the two threads are scheduled.
         val drainingSource = object : AudioSampleSource {
             override val isAvailable: Boolean = true
             override fun start() {}
@@ -200,34 +203,22 @@ class DiskAudioRecorderTest {
             override fun release() {}
             override fun read(buffer: ByteArray, offset: Int, size: Int): Int {
                 readsPerformed++
+                if (readsPerformed == 2) recorder.pause()
+                if (readsPerformed == 5) recorder.stop()
                 buffer.fill(1)
                 return minOf(size, 1600)
             }
         }
 
-        val recorder = DiskAudioRecorder(
+        recorder = DiskAudioRecorder(
             outputFile = targetFile,
             sampleSource = drainingSource,
         )
 
-        val job = launch(Dispatchers.IO) {
-            recorder.record()
-        }
+        recorder.record()
 
-        recorder.pause()
-        var attempts = 0
-        while (readsPerformed < 3 && attempts < 20) {
-            kotlinx.coroutines.delay(20)
-            attempts++
-        }
-        val drainedCount = readsPerformed
-        assertTrue(drainedCount >= 2)
-
-        recorder.stop()
-        job.join()
-
-        val fileBytes = targetFile.readBytes()
-        val pcmByteCount = fileBytes.size - 44
-        assertTrue(pcmByteCount < readsPerformed * 1600)
+        // Packet 2 was already being read when pause() came, so it is written; 3 to 5 are drained.
+        assertEquals(5, readsPerformed)
+        assertEquals(2 * 1600L, targetFile.length() - 44)
     }
 }
