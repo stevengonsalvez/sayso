@@ -6,6 +6,7 @@ while the command runs, and there is nothing to restore if this script is killed
 """
 import os
 import secrets
+import signal
 import subprocess
 import sys
 import tempfile
@@ -19,6 +20,8 @@ def security(*args):
 def main():
     if len(sys.argv) < 2:
         raise SystemExit('Usage: with-test-keychain.py command [arguments...]')
+    # a terminated run still stops the command and deletes the keychain below
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     with tempfile.TemporaryDirectory(prefix='sayso-ci-keychain-') as directory:
         keychain = str(Path(directory) / 'tests.keychain-db')
         password = secrets.token_urlsafe(32)
