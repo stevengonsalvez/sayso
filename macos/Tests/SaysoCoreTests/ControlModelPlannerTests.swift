@@ -32,8 +32,9 @@ struct ControlModelPlannerTests {
     )
     private static let command = #"{"command":"click Café","confidence":0.95}"#
 
-    @Test func onlyMissingSettingDefaultsToTypedJev() throws {
-        #expect(try ControlPlannerModel(setting: nil) == .jev)
+    @Test func onlyMissingSettingDefaultsToTheChatGPTPlan() throws {
+        #expect(try ControlPlannerModel(setting: nil) == .chatGPTPlan)
+        #expect(try ControlPlannerModel(parsing: ControlPlannerModel.defaultSetting) == .chatGPTPlan)
         #expect(try ControlPlannerModel(parsing: "jev") == .jev)
         #expect(throws: ControlModelPlannerError.invalidSelection) { try ControlPlannerModel(setting: "") }
         #expect(throws: ControlModelPlannerError.invalidSelection) { try ControlPlannerModel(parsing: "openai:") }
@@ -62,7 +63,7 @@ struct ControlModelPlannerTests {
         #expect(!url.absoluteString.contains("fixture-key"))
 
         switch model.vendor {
-        case .jev: Issue.record("Jev must not create a streaming request")
+        case .jev, .chatgpt: Issue.record("Jev and the ChatGPT plan must not create a streaming request")
         case .anthropic:
             #expect(url.absoluteString == "https://api.anthropic.com/v1/messages")
             #expect(request.value(forHTTPHeaderField: "x-api-key") == "fixture-key")

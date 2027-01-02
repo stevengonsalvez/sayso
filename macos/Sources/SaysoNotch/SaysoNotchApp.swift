@@ -395,6 +395,8 @@ final class SaysoAppModel: ObservableObject {
     private var controlPreparationID: UUID?
     private var controlTryNowMode: ControlExecutionMode?
     private var controlTryNowPlanner: ControlPlannerModel?
+    @Published private(set) var codexSignIn: ControlCodexPlan.SignIn?
+    @Published private(set) var isSigningInToChatGPT = false
     @Published private var controlLiveVoiceStartTask: Task<Void, Never>?
     private var controlLiveVoiceTarget: NSRunningApplication?
     private var controlLiveVoiceSession: OpenAIControlRealtimeSession?
@@ -1037,6 +1039,9 @@ final class SaysoAppModel: ObservableObject {
             let hasKey: Bool
             if planner.vendor == .jev {
                 hasKey = await self.typeSafeKey() != nil
+            } else if planner.vendor == .chatgpt {
+                await self.refreshCodexSignIn()
+                hasKey = self.codexSignIn == .chatGPT
             } else {
                 hasKey = !planner.requiresAPIKey || self.controlPlannerKey(for: planner) != nil
             }
@@ -1070,13 +1075,18 @@ final class SaysoAppModel: ObservableObject {
     }
 
     static func controlPlannerName(_ planner: ControlPlannerModel) -> String {
-        planner.vendor == .jev ? "TypeSafe / Jev" : "\(planner.vendor.rawValue):\(planner.model ?? "")"
+        switch planner.vendor {
+        case .jev: "TypeSafe / Jev"
+        case .chatgpt: "ChatGPT plan (\(planner.model ?? ""))"
+        default: "\(planner.vendor.rawValue):\(planner.model ?? "")"
+        }
     }
 
     static func controlPlannerReadinessIssue(_ planner: ControlPlannerModel, hasKey: Bool, hasConsent: Bool) -> String? {
         let name = controlPlannerName(planner)
+        if !hasKey && planner.vendor == .chatgpt { return "the Codex CLI signed in with ChatGPT" }
         if !hasKey { return "a \(name) key in \(planner.vendor == .jev ? "Keychain or Bitwarden" : "Keychain")" }
-        if planner.requiresAPIKey && !hasConsent { return "AX text sharing enabled for \(name) in Control settings" }
+        if planner.needsCloudConsent && !hasConsent { return "AX text sharing enabled for \(name) in Control settings" }
         return nil
     }
 
@@ -2411,11 +2421,28 @@ final class SaysoAppModel: ObservableObject {
         objectWillChange.send()
     }
 
+    /// Reads `codex login status` only; Sayso never opens a Codex file.
+    func refreshCodexSignIn() async {
+        guard let codex = ControlCodexPlan.installed() else { codexSignIn = .missing; return }
+        codexSignIn = (try? await codex.signInStatus()) ?? .unknown
+    }
+
+    func signInWithChatGPT() {
+        guard !isSigningInToChatGPT, let codex = ControlCodexPlan.installed() else { return }
+        isSigningInToChatGPT = true
+        Task { [weak self] in
+            let status = try? await codex.signIn()
+            guard let self else { return }
+            self.codexSignIn = status ?? .unknown
+            self.isSigningInToChatGPT = false
+        }
+    }
+
     func selectControlPlanner(_ value: String) throws {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         let selected = try ControlPlannerModel(parsing: trimmed)
         let previous = try? ControlPlannerModel(setting: settings.controlPlannerModel)
-        if selected.apiKeyServiceIdentifier != previous?.apiKeyServiceIdentifier {
+        if selected.cloudConsentIdentifier != previous?.cloudConsentIdentifier {
             settings.controlPlannerCloudConsentProvider = nil
         }
         settings.controlPlannerModel = trimmed
@@ -2426,10 +2453,10 @@ final class SaysoAppModel: ObservableObject {
     }
 
     static func permitsControlPlannerAXUpload(_ planner: ControlPlannerModel, settings: SaysoSettings) -> Bool {
-        guard let provider = planner.apiKeyServiceIdentifier,
+        guard let provider = planner.cloudConsentIdentifier,
               settings.controlPlannerCloudConsentProvider == provider,
               let active = try? ControlPlannerModel(setting: settings.controlPlannerModel) else { return false }
-        return active.apiKeyServiceIdentifier == provider
+        return active.cloudConsentIdentifier == provider
     }
 
     static func controlStreamPlanner(
@@ -2440,7 +2467,7 @@ final class SaysoAppModel: ObservableObject {
         guard planner.vendor != .jev else { return nil }
         return { request in
             let cloudConsent = Self.permitsControlPlannerAXUpload(planner, settings: try settings())
-            guard !planner.requiresAPIKey || cloudConsent else {
+            guard !planner.needsCloudConsent || cloudConsent else {
                 throw SaysoError.unavailable("Allow AX text sharing for the selected Control provider.")
             }
             return try open(request, cloudConsent)
@@ -2448,9 +2475,9 @@ final class SaysoAppModel: ObservableObject {
     }
 
     func setControlPlannerAXConsent(_ allowed: Bool, for planner: ControlPlannerModel) {
-        guard let provider = planner.apiKeyServiceIdentifier,
+        guard let provider = planner.cloudConsentIdentifier,
               let active = try? ControlPlannerModel(setting: settings.controlPlannerModel),
-              active.apiKeyServiceIdentifier == provider else { return }
+              active.cloudConsentIdentifier == provider else { return }
         settings.controlPlannerCloudConsentProvider = allowed ? provider : nil
         settingsStore.save(settings)
         if !allowed, let run = controlRun, run.usesModelStream {
@@ -2493,9 +2520,9 @@ final class SaysoAppModel: ObservableObject {
     func validateVisualPlanner(selection: ControlPlannerModel) throws {
         guard settings.desktopControlEnabled, settings.controlExecutionMode == .drive,
               controlStartAvailability.allowsVisualPlanning,
-              selection.vendor != .jev,
+              selection.vendor != .jev, selection.vendor != .chatgpt,
               try ControlPlannerModel(setting: settings.controlPlannerModel) == selection,
-              !selection.requiresAPIKey || Self.permitsControlPlannerAXUpload(selection, settings: settings) else {
+              !selection.needsCloudConsent || Self.permitsControlPlannerAXUpload(selection, settings: settings) else {
             throw ControlVisionError.unavailable
         }
     }
@@ -2727,7 +2754,7 @@ final class SaysoAppModel: ObservableObject {
 
     private func controlInteropIdentity() -> String? {
         guard controlInteropAllowed(), let target = try? controlTarget(), let launch = target.launchDate else { return nil }
-        return "\(target.processIdentifier)|\(launch.timeIntervalSince1970)|\(settings.controlExecutionMode.rawValue)|\(settings.controlPlannerModel ?? "jev")|\(settings.controlPlannerCloudConsentProvider ?? "")"
+        return "\(target.processIdentifier)|\(launch.timeIntervalSince1970)|\(settings.controlExecutionMode.rawValue)|\(settings.controlPlannerModel ?? ControlPlannerModel.defaultSetting)|\(settings.controlPlannerCloudConsentProvider ?? "")"
     }
 
     private func controlInteropContext() -> String? {
@@ -2756,7 +2783,9 @@ final class SaysoAppModel: ObservableObject {
         case let .runTask(goal):
             guard let planner = try? ControlPlannerModel(setting: settings.controlPlannerModel) else { respond(false); return }
             let appName = target.localizedName ?? "the selected app"
-            let destination = planner.requiresAPIKey ? "the selected \(planner.vendor.rawValue) provider" : "the selected local model"
+            let cloud = planner.vendor == .chatgpt
+                ? "OpenAI through your ChatGPT plan" : "the selected \(planner.vendor.rawValue) provider"
+            let destination = planner.needsCloudConsent ? cloud : "the selected local model"
             alert.informativeText = "Visible controls in \(appName) may be shared with \(destination) while this task runs. Each action needs local review.\n\n\(goal)"
         }
         alert.addButton(withTitle: "Allow Once")
@@ -2785,7 +2814,7 @@ final class SaysoAppModel: ObservableObject {
     private func controlInteropPlannerAllowed() -> Bool {
         // Jev has no provider-specific AX sharing consent in this staging tree.
         guard let planner = try? ControlPlannerModel(setting: settings.controlPlannerModel), planner.vendor != .jev else { return false }
-        return !planner.requiresAPIKey || Self.permitsControlPlannerAXUpload(planner, settings: settings)
+        return !planner.needsCloudConsent || Self.permitsControlPlannerAXUpload(planner, settings: settings)
     }
 
     private func startInteropAction(_ step: ControlPlanStep, fingerprint: String, context: String) throws {
@@ -3755,7 +3784,7 @@ final class SaysoAppModel: ObservableObject {
             },
             execute: { [weak self] step, approved, checkDispatch in
                 guard let self else { throw CancellationError() }
-                if step.planningSource == .model, planner.requiresAPIKey,
+                if step.planningSource == .model, planner.needsCloudConsent,
                    !Self.permitsControlPlannerAXUpload(planner, settings: self.settings) {
                     throw SaysoError.unavailable("Control planner AX sharing turned off.")
                 }
@@ -5410,6 +5439,36 @@ struct ControlStatusSummary: View {
     }
 }
 
+/// The ChatGPT plan card of the Control planner. It takes values and actions, so it can be drawn without the app.
+struct ControlChatGPTPlanCard: View {
+    let status: ControlCodexPlan.SignIn?
+    let signingIn: Bool
+    let consent: Bool
+    let setConsent: (Bool) -> Void
+    let signIn: () -> Void
+    let checkAgain: () -> Void
+
+    var body: some View {
+        SaysoCard {
+            Text(status?.summary ?? "Checking for the Codex CLI...")
+                .frame(maxWidth: .infinity, alignment: .leading)
+            HStack {
+                if status?.canSignIn == true {
+                    Button("Sign in with ChatGPT", action: signIn)
+                        .disabled(signingIn)
+                }
+                Button("Check again", action: checkAgain)
+            }
+            Toggle("Allow OpenAI (ChatGPT plan) to receive AX text", isOn: Binding(get: { consent }, set: { setConsent($0) }))
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Text("Sayso runs your Codex CLI with its tools switched off and never reads its sign-in. Codex also sends your own global AGENTS.md.")
+                .font(.caption)
+                .foregroundStyle(SaysoPalette.muted)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+}
+
 private struct ControlWorkspace: View {
     @ObservedObject var model: SaysoAppModel
     @State private var command = ""
@@ -5447,8 +5506,12 @@ private struct ControlWorkspace: View {
                             .accessibilityLabel("Control planner model")
                             .onSubmit(savePlanner)
                         Button("Save Model", action: savePlanner)
+                        Button("Use ChatGPT plan") {
+                            plannerText = ControlPlannerModel.defaultSetting
+                            savePlanner()
+                        }
                     }
-                    Text("Use jev or vendor:model with Anthropic, OpenAI, OpenRouter, Gemini, Ollama or LM Studio.")
+                    Text("Use chatgpt:model for your ChatGPT plan, jev, or vendor:model with Anthropic, OpenAI, OpenRouter, Gemini, Ollama or LM Studio.")
                         .font(.caption)
                         .foregroundStyle(SaysoPalette.muted)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -5464,7 +5527,17 @@ private struct ControlWorkspace: View {
                 }
 
                 if let selectedPlanner {
-                    if selectedPlanner.vendor == .jev {
+                    if selectedPlanner.vendor == .chatgpt {
+                        ControlChatGPTPlanCard(
+                            status: model.codexSignIn,
+                            signingIn: model.isSigningInToChatGPT,
+                            consent: SaysoAppModel.permitsControlPlannerAXUpload(selectedPlanner, settings: model.settings),
+                            setConsent: { model.setControlPlannerAXConsent($0, for: selectedPlanner) },
+                            signIn: { model.signInWithChatGPT() },
+                            checkAgain: { Task { await model.refreshCodexSignIn() } }
+                        )
+                        .task { await model.refreshCodexSignIn() }
+                    } else if selectedPlanner.vendor == .jev {
                         SaysoApiKeyCard(
                             providerName: "TypeSafe / Jev",
                             hasKey: model.hasTypeSafeKey,
@@ -5653,7 +5726,7 @@ private struct ControlWorkspace: View {
         .navigationTitle("Desktop Control")
         .onDisappear { model.discardControlLiveVoice() }
         .onAppear {
-            plannerText = model.settings.controlPlannerModel ?? "jev"
+            plannerText = model.settings.controlPlannerModel ?? ControlPlannerModel.defaultSetting
             plannerError = selectedPlanner == nil ? "Choose a valid Control planner model." : nil
         }
     }
@@ -5661,7 +5734,7 @@ private struct ControlWorkspace: View {
     private func savePlanner() {
         do {
             try model.selectControlPlanner(plannerText)
-            plannerText = model.settings.controlPlannerModel ?? "jev"
+            plannerText = model.settings.controlPlannerModel ?? ControlPlannerModel.defaultSetting
             plannerKeyInput = ""
             plannerError = nil
         } catch {
@@ -9917,7 +9990,7 @@ private struct SaysoSettingsView: View {
                     )
                     workspaceLinkCard(
                         title: "Desktop Control & Jev",
-                        subtitle: "Hands-free Mac control & TypeSafe / Jev API",
+                        subtitle: "Hands-free Mac control with the planner you choose",
                         icon: "cursorarrow.click",
                         tab: 1
                     )

@@ -2,13 +2,16 @@ import Foundation
 
 public struct ControlPlannerModel: Equatable, Sendable {
     public enum Vendor: String, Sendable {
-        case jev, anthropic, openai, openrouter, gemini, ollama, lmstudio
+        case jev, anthropic, openai, openrouter, gemini, ollama, lmstudio, chatgpt
     }
 
     public let vendor: Vendor
     public let model: String?
     public var requiresAPIKey: Bool { apiKeyServiceIdentifier != nil }
     public var apiKeyServiceIdentifier: String? { cloudProvider?.keychainServiceIdentifier }
+    /// Who Control context is shared with, for the user's consent; nil for Jev and local models.
+    public var cloudConsentIdentifier: String? { vendor == .chatgpt ? "chatgpt-plan" : apiKeyServiceIdentifier }
+    public var needsCloudConsent: Bool { cloudConsentIdentifier != nil }
 
     var cloudProvider: CloudProvider? {
         switch vendor {
@@ -16,11 +19,14 @@ public struct ControlPlannerModel: Equatable, Sendable {
         case .openai: CloudProviderCatalog.openAI
         case .openrouter: CloudProviderCatalog.openRouter
         case .gemini: CloudProviderCatalog.google
-        case .jev, .ollama, .lmstudio: nil
+        case .jev, .ollama, .lmstudio, .chatgpt: nil
         }
     }
 
     public static let jev = Self(vendor: .jev, model: nil)
+    public static let chatGPTPlan = Self(vendor: .chatgpt, model: ControlCodexPlan.defaultModel)
+    /// The setting a user who never chose one gets.
+    public static let defaultSetting = "chatgpt:\(ControlCodexPlan.defaultModel)"
 
     private init(vendor: Vendor, model: String?) {
         self.vendor = vendor
@@ -31,7 +37,7 @@ public struct ControlPlannerModel: Equatable, Sendable {
         if let setting {
             try self.init(parsing: setting)
         } else {
-            self = .jev
+            self = .chatGPTPlan
         }
     }
 
@@ -97,6 +103,7 @@ public protocol ControlPlannerLineProvider: Sendable {
 /// The caller selects the typed Jev path or uses these lines to replan against a fresh snapshot and run ControlPolicy.
 /// Each request has a 2,048-token output cap, including reasoning tokens on OpenAI. A provider-reported
 /// output limit throws ControlModelPlannerError.outputTokenLimit.
+/// The ChatGPT plan runs through ControlCodexPlan instead, with its own time and output limits.
 public struct ControlModelPlanner: ControlPlannerLineProvider {
     private let model: ControlPlannerModel
     private let apiKey: String?
@@ -104,6 +111,7 @@ public struct ControlModelPlanner: ControlPlannerLineProvider {
     private let mode: ControlExecutionMode
     private let configuration: @Sendable () -> URLSessionConfiguration
     private let installedApplications: @Sendable () -> [InstalledDesktopApplication]
+    private let codex: @Sendable () -> ControlCodexPlan?
 
     /// Pass cloudConsent only after the user authorizes sharing Control context with this vendor.
     public init(
@@ -117,7 +125,8 @@ public struct ControlModelPlanner: ControlPlannerLineProvider {
     init(
         model: ControlPlannerModel, apiKey: String?, cloudConsent: Bool = false, mode: ControlExecutionMode = .drive,
         configuration: @escaping @Sendable () -> URLSessionConfiguration,
-        installedApplications: @escaping @Sendable () -> [InstalledDesktopApplication]
+        installedApplications: @escaping @Sendable () -> [InstalledDesktopApplication],
+        codex: @escaping @Sendable () -> ControlCodexPlan? = { ControlCodexPlan.installed() }
     ) {
         self.model = model
         self.apiKey = apiKey
@@ -125,6 +134,7 @@ public struct ControlModelPlanner: ControlPlannerLineProvider {
         self.mode = mode
         self.configuration = configuration
         self.installedApplications = installedApplications
+        self.codex = codex
     }
 
     public func lines(
@@ -138,9 +148,20 @@ public struct ControlModelPlanner: ControlPlannerLineProvider {
                     let transport = try ControlModelTransport(model: model, apiKey: apiKey, cloudConsent: cloudConsent)
                     try Task.checkCancellation()
                     let offer = ControlModelOffer(goal: goal, snapshot: snapshot, applications: installedApplications(), mode: mode)
-                    let request = try transport.request(system: ControlModelOffer.instructions, prompt: offer.prompt(
-                        goal: goal, snapshot: snapshot, recentActions: recentActions
-                    ))
+                    let prompt = try offer.prompt(goal: goal, snapshot: snapshot, recentActions: recentActions)
+                    if model.vendor == .chatgpt {
+                        guard let codex = codex() else { throw ControlCodexPlanError.notSignedIn(.missing) }
+                        let answer = try await codex.answer(
+                            model: model.model ?? "", instructions: ControlModelOffer.instructions, prompt: prompt
+                        )
+                        try Task.checkCancellation()
+                        var output = ControlModelOutput(commands: offer.commands)
+                        try output.append(answer, emit: { continuation.yield($0) })
+                        try output.finish(emit: { continuation.yield($0) })
+                        continuation.finish()
+                        return
+                    }
+                    let request = try transport.request(system: ControlModelOffer.instructions, prompt: prompt)
                     let sessionConfiguration = configuration()
                     if transport.isLocal {
                         sessionConfiguration.connectionProxyDictionary = [

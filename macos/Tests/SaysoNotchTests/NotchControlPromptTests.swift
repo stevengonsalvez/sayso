@@ -31,7 +31,7 @@ import Testing
     }
 
     @Test func plannerReadinessNamesSelectedProvider() throws {
-        let jev = try ControlPlannerModel(setting: nil)
+        let jev = try ControlPlannerModel(parsing: "jev")
         let local = try ControlPlannerModel(parsing: "ollama:fixture")
         let cloud = try ControlPlannerModel(parsing: "openai:fixture")
         #expect(SaysoAppModel.controlPlannerReadinessIssue(jev, hasKey: false, hasConsent: false)?.contains("Jev") == true)
@@ -40,6 +40,10 @@ import Testing
         #expect(SaysoAppModel.controlPlannerReadinessIssue(cloud, hasKey: false, hasConsent: false)?.contains("openai:fixture") == true)
         #expect(SaysoAppModel.controlPlannerReadinessIssue(cloud, hasKey: true, hasConsent: false)?.contains("AX text sharing") == true)
         #expect(SaysoAppModel.controlPlannerReadinessIssue(cloud, hasKey: true, hasConsent: true) == nil)
+        let plan = try ControlPlannerModel(setting: nil)
+        #expect(SaysoAppModel.controlPlannerReadinessIssue(plan, hasKey: false, hasConsent: false)?.contains("Codex CLI") == true)
+        #expect(SaysoAppModel.controlPlannerReadinessIssue(plan, hasKey: true, hasConsent: false)?.contains("AX text sharing") == true)
+        #expect(SaysoAppModel.controlPlannerReadinessIssue(plan, hasKey: true, hasConsent: true) == nil)
     }
 
     @Test func rendersSelectedPlannerHint() throws {
