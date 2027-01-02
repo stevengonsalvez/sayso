@@ -5439,6 +5439,36 @@ struct ControlStatusSummary: View {
     }
 }
 
+/// The ChatGPT plan card of the Control planner. It takes values and actions, so it can be drawn without the app.
+struct ControlChatGPTPlanCard: View {
+    let status: ControlCodexPlan.SignIn?
+    let signingIn: Bool
+    let consent: Bool
+    let setConsent: (Bool) -> Void
+    let signIn: () -> Void
+    let checkAgain: () -> Void
+
+    var body: some View {
+        SaysoCard {
+            Text(status?.summary ?? "Checking for the Codex CLI...")
+                .frame(maxWidth: .infinity, alignment: .leading)
+            HStack {
+                if status?.canSignIn == true {
+                    Button("Sign in with ChatGPT", action: signIn)
+                        .disabled(signingIn)
+                }
+                Button("Check again", action: checkAgain)
+            }
+            Toggle("Allow OpenAI (ChatGPT plan) to receive AX text", isOn: Binding(get: { consent }, set: { setConsent($0) }))
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Text("Sayso runs your Codex CLI with its tools switched off and never reads its sign-in. Codex also sends your own global AGENTS.md.")
+                .font(.caption)
+                .foregroundStyle(SaysoPalette.muted)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+}
+
 private struct ControlWorkspace: View {
     @ObservedObject var model: SaysoAppModel
     @State private var command = ""
@@ -5498,26 +5528,14 @@ private struct ControlWorkspace: View {
 
                 if let selectedPlanner {
                     if selectedPlanner.vendor == .chatgpt {
-                        SaysoCard {
-                            Text(model.codexSignIn?.summary ?? "Checking for the Codex CLI...")
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                            HStack {
-                                if model.codexSignIn?.canSignIn == true {
-                                    Button("Sign in with ChatGPT") { model.signInWithChatGPT() }
-                                        .disabled(model.isSigningInToChatGPT)
-                                }
-                                Button("Check again") { Task { await model.refreshCodexSignIn() } }
-                            }
-                            Toggle("Allow OpenAI (ChatGPT plan) to receive AX text", isOn: Binding(
-                                get: { SaysoAppModel.permitsControlPlannerAXUpload(selectedPlanner, settings: model.settings) },
-                                set: { model.setControlPlannerAXConsent($0, for: selectedPlanner) }
-                            ))
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            Text("Sayso runs your Codex CLI with its tools switched off and never reads its sign-in. Codex also sends your own global AGENTS.md.")
-                                .font(.caption)
-                                .foregroundStyle(SaysoPalette.muted)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
+                        ControlChatGPTPlanCard(
+                            status: model.codexSignIn,
+                            signingIn: model.isSigningInToChatGPT,
+                            consent: SaysoAppModel.permitsControlPlannerAXUpload(selectedPlanner, settings: model.settings),
+                            setConsent: { model.setControlPlannerAXConsent($0, for: selectedPlanner) },
+                            signIn: { model.signInWithChatGPT() },
+                            checkAgain: { Task { await model.refreshCodexSignIn() } }
+                        )
                         .task { await model.refreshCodexSignIn() }
                     } else if selectedPlanner.vendor == .jev {
                         SaysoApiKeyCard(
