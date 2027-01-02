@@ -34,4 +34,13 @@ struct ControlPlannerConsentTests {
         settings.controlPlannerCloudConsentProvider = nil
         #expect(!SaysoAppModel.permitsControlPlannerAXUpload(openAI, settings: settings))
     }
+
+    @Test func theChatGPTPlanNeedsItsOwnConsent() {
+        var settings = SaysoSettings()
+        #expect(!SaysoAppModel.permitsControlPlannerAXUpload(.chatGPTPlan, settings: settings))
+        settings.controlPlannerCloudConsentProvider = ControlPlannerModel.chatGPTPlan.cloudConsentIdentifier
+        #expect(SaysoAppModel.permitsControlPlannerAXUpload(.chatGPTPlan, settings: settings))
+        settings.controlPlannerModel = "openai:fixture"
+        #expect(!SaysoAppModel.permitsControlPlannerAXUpload(.chatGPTPlan, settings: settings))
+    }
 }

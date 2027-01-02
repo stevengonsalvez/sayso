@@ -10,7 +10,7 @@ struct ControlVisionEntry: View {
     var body: some View {
         if model.settings.desktopControlEnabled, model.settings.controlExecutionMode == .drive,
            let selection = try? ControlPlannerModel(setting: model.settings.controlPlannerModel),
-           selection.vendor != .jev {
+           selection.vendor != .jev, selection.vendor != .chatgpt {
             SaysoSectionHeader(text: "Visual Click Fallback")
             SaysoCard {
                 VStack(alignment: .leading, spacing: 10) {
