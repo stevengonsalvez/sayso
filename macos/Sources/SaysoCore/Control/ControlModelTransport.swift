@@ -21,8 +21,8 @@ struct ControlModelTransport {
             guard let key, !key.isEmpty, key.utf8.allSatisfy({ (33 ... 126).contains($0) }) else {
                 throw ControlModelPlannerError.missingAPIKey
             }
-            guard cloudConsent else { throw ControlModelPlannerError.missingCloudConsent }
         }
+        if model.needsCloudConsent, !cloudConsent { throw ControlModelPlannerError.missingCloudConsent }
         self.vendor = model.vendor
         self.model = name
         self.apiKey = key
@@ -33,7 +33,7 @@ struct ControlModelTransport {
 
     private var endpoint: String {
         switch vendor {
-        case .jev: return ""
+        case .jev, .chatgpt: return ""
         case .anthropic: return "\(cloudBaseURL)/messages"
         case .openai, .openrouter: return "\(cloudBaseURL)/chat/completions"
         case .gemini: return "\(cloudBaseURL)/models/\(model):streamGenerateContent?alt=sse"
@@ -52,6 +52,8 @@ struct ControlModelTransport {
         switch vendor {
         case .jev:
             throw ControlModelPlannerError.useTypedJev
+        case .chatgpt: // Runs the Codex CLI, never HTTP.
+            throw ControlModelPlannerError.invalidSelection
         case .anthropic:
             headers["x-api-key"] = apiKey
             headers["anthropic-version"] = "2023-06-01"
@@ -121,6 +123,8 @@ struct ControlModelTransport {
         switch vendor {
         case .jev:
             throw ControlModelPlannerError.useTypedJev
+        case .chatgpt:
+            throw ControlModelPlannerError.invalidSelection
         case .anthropic:
             let source = ["type": "base64", "media_type": "image/png", "data": image]
             let content: [[String: Any]] = [text, ["type": "image", "source": source]]
@@ -239,6 +243,8 @@ struct ControlModelWire {
         switch vendor {
         case .jev:
             throw ControlModelPlannerError.useTypedJev
+        case .chatgpt:
+            throw ControlModelPlannerError.invalidSelection
         case .openai, .openrouter, .lmstudio:
             guard let choices = object["choices"] as? [Object], choices.count <= 1 else {
                 throw ControlModelPlannerError.malformedStream

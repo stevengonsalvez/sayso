@@ -17,6 +17,8 @@ public final class ControlVisionPlanner {
     init(
         model: ControlPlannerModel, apiKey: String?, cloudConsent: Bool, configuration: URLSessionConfiguration
     ) throws {
+        // The ChatGPT plan is text only.
+        guard model.vendor != .chatgpt else { throw ControlModelPlannerError.unsupportedVendor }
         transport = try ControlModelTransport(model: model, apiKey: apiKey, cloudConsent: cloudConsent)
         self.configuration = configuration
     }

@@ -86,6 +86,11 @@ SOFTWARE.
 
 ## Freefall
 
+Sayso's ChatGPT plan planner (`ControlCodexPlan.swift`) ports the Codex CLI lookup, ownership rule,
+trimmed environment and sign-in status reading from Freefall's
+[`ChatGPTPlan.swift`](https://github.com/walidboulanouar/freefall/blob/fa158a33c32015ba89e0bc81e23e38678ca09824/app/Sources/FreefallCore/ChatGPTPlan.swift)
+and [`chatgpt.py`](https://github.com/walidboulanouar/freefall/blob/fa158a33c32015ba89e0bc81e23e38678ca09824/src/freefall/providers/chatgpt.py).
+
 Sayso's window capture policy and luma change gate draw on [Freefall
 0.2.0](https://github.com/walidboulanouar/freefall/tree/a6bd2ef7f8ec3f9546e16b10a73d0e1864678286).
 
