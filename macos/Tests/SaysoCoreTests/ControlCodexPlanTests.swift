@@ -68,11 +68,16 @@ private struct StubCodex {
     func remove() { try? FileManager.default.removeItem(at: folder) }
 }
 
+/// One planning call on the CLI itself, without the planner around it.
+private func answer(_ codex: ControlCodexPlan, model: String = "gpt-6-luna") async throws -> String {
+    try await codex.answer(model: model, instructions: "fixture instructions", prompt: "fixture prompt")
+}
+
 @Suite
 struct ControlCodexPlanTests {
     private static let snapshot = DesktopSnapshot(
         processIdentifier: 42, applicationName: "Fixture", windowTitle: "Sample",
-        focusedRole: "AXTextField", focusedValue: nil, isProtected: false, elements: []
+        focusedRole: "AXTextField", focusedValue: "", isProtected: false, elements: []
     )
 
     private func lines(_ codex: ControlCodexPlan?, model: ControlPlannerModel = .chatGPTPlan,
@@ -110,8 +115,8 @@ struct ControlCodexPlanTests {
         #expect(stub.read("ls") == "")
         #expect(stub.read("stdin")?.contains("scroll down the fixture") == true)
 
-        let catalog = try #require(JSONSerialization.jsonObject(with: Data(try #require(stub.read("catalog")).utf8))
-            as? [String: Any])
+        let written = try #require(stub.read("catalog"))
+        let catalog = try #require(JSONSerialization.jsonObject(with: Data(written.utf8)) as? [String: Any])
         let models = try #require(catalog["models"] as? [[String: Any]])
         let model = try #require(models.first)
         #expect(models.count == 1)
@@ -139,7 +144,7 @@ struct ControlCodexPlanTests {
         defer { stub.remove() }
         let codex = try stub.plan()
         let start = Date()
-        await #expect(throws: ControlCodexPlanError.usedTool) { try await lines(codex) }
+        await #expect(throws: ControlCodexPlanError.usedTool) { try await answer(codex) }
         #expect(Date().timeIntervalSince(start) < 20)
         #expect(stub.read("survived") == nil)
     }
@@ -153,8 +158,8 @@ struct ControlCodexPlanTests {
         var capped = try loud.plan()
         capped.outputLimit = 1000
         let start = Date()
-        await #expect(throws: ControlCodexPlanError.timedOut) { try await lines(hurried) }
-        await #expect(throws: ControlCodexPlanError.tooMuchOutput) { try await lines(capped) }
+        await #expect(throws: ControlCodexPlanError.timedOut) { try await answer(hurried) }
+        await #expect(throws: ControlCodexPlanError.tooMuchOutput) { try await answer(capped) }
         #expect(Date().timeIntervalSince(start) < 20)
     }
 
@@ -163,6 +168,11 @@ struct ControlCodexPlanTests {
         ("Logged in using an API key - sk-***", .apiKey),
         ("Not logged in", .signedOut),
         ("something else", .unknown),
+        ("API key configured - sk-***", .apiKey),
+        ("warning: ChatGPT plan check skipped\nAPI key configured - sk-***", .apiKey),
+        ("warning: could not refresh ChatGPT", .unknown),
+        ("Logged in using ChatGPT\nAPI key configured - sk-***", .unknown),
+        ("Logged in using access token", .unknown),
     ])
     func onlyAChatGPTSignInRuns(output: String, expected: ControlCodexPlan.SignIn) async throws {
         let stub = try StubCodex(status: output, statusCode: expected == .signedOut ? 1 : 0)
@@ -170,8 +180,47 @@ struct ControlCodexPlanTests {
         let codex = try stub.plan()
         #expect(try await codex.signInStatus() == expected)
         guard expected != .chatGPT else { return }
-        await #expect(throws: ControlCodexPlanError.notSignedIn(expected)) { try await lines(codex) }
+        await #expect(throws: ControlCodexPlanError.notSignedIn(expected)) { try await answer(codex) }
         #expect(stub.read("env") == nil)
+    }
+
+    private static let started = #"{"type":"turn.started"}"#
+    private static let completed = #"{"type":"turn.completed","usage":{}}"#
+    private static let message = #"{"type":"item.completed","item":{"id":"a","type":"agent_message","text":"{\"done\":true}"}}"#
+
+    /// Codex's stdout is exactly `events`, with no newline added at the end.
+    private func planned(events: String) async throws -> String {
+        let stub = try StubCodex(exec: #"cat "$d/events""#)
+        defer { stub.remove() }
+        try Data(events.utf8).write(to: stub.folder.appendingPathComponent("events"))
+        return try await answer(try stub.plan())
+    }
+
+    @Test func theLastEventCountsWithoutANewline() async throws {
+        let turn = [Self.started, Self.message, Self.completed].joined(separator: "\n")
+        #expect(try await planned(events: turn) == #"{"done":true}"#)
+        await #expect(throws: ControlCodexPlanError.failed) {
+            try await planned(events: turn + "\n" + #"{"type":"turn.comp"#)
+        }
+        await #expect(throws: ControlCodexPlanError.usedTool) {
+            try await planned(events: turn + "\n" + #"{"type":"item.started","item":{"id":"c","type":"command_execution"}}"#)
+        }
+    }
+
+    @Test(arguments: [
+        #"{"type":"turn.failed","error":{"message":"no"}}"#,
+        #"{"type":"error","message":"no"}"#,
+        #"{"type":"something.new"}"#,
+        #"{"type":"item.completed"}"#,
+    ])
+    func onlyKnownEventsPass(event: String) async throws {
+        let turn = [Self.started, Self.message, Self.completed, event].joined(separator: "\n") + "\n"
+        await #expect(throws: ControlCodexPlanError.failed) { try await planned(events: turn) }
+    }
+
+    @Test func theMessageComesFromACompletedTurn() async throws {
+        let events = [Self.started, Self.completed, Self.started, Self.message].joined(separator: "\n") + "\n"
+        await #expect(throws: ControlCodexPlanError.failed) { try await planned(events: events) }
     }
 
     @Test func aCodexThatCannotBeLockedDownDoesNotRun() async throws {
@@ -179,12 +228,11 @@ struct ControlCodexPlanTests {
         let stub = try StubCodex()
         defer { old.remove(); stub.remove() }
         let codex = try old.plan()
-        await #expect(throws: ControlCodexPlanError.unsupported) { try await lines(codex) }
+        await #expect(throws: ControlCodexPlanError.unsupported) { try await answer(codex) }
         #expect(old.read("env") == nil)
-        let missing = try ControlPlannerModel(parsing: "chatgpt:gpt-none")
         let other = try stub.plan()
         await #expect(throws: ControlCodexPlanError.modelNotOffered(["gpt-6-luna", "gpt-other"])) {
-            try await lines(other, model: missing)
+            try await answer(other, model: "gpt-none")
         }
         #expect(stub.read("env") == nil)
     }

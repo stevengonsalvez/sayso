@@ -120,13 +120,26 @@ public struct ControlCodexPlan: Sendable {
         return child
     }
 
-    /// The words of `codex login status` become a category; the text is not kept.
+    /// The status line of `codex login status` becomes a category; the text is not kept. Only whole status lines
+    /// count, so a warning that mentions ChatGPT is not a sign-in. None, or two different ones, is unknown.
     static func classify(status: Int32, output: String) -> SignIn {
-        let text = output.lowercased()
-        if status != 0 || text.contains("not logged in") { return .signedOut }
-        if text.contains("chatgpt") { return .chatGPT }
-        if text.contains("api key") { return .apiKey }
-        return .unknown
+        var answers = Set<SignIn>()
+        for line in output.split(whereSeparator: \.isNewline) {
+            let text = line.trimmingCharacters(in: .whitespaces)
+            if text == "Logged in using ChatGPT" {
+                answers.insert(.chatGPT)
+            } else if text == "Not logged in" {
+                answers.insert(.signedOut)
+            } else if text.hasPrefix("API key configured") || text.hasPrefix("Logged in using an API key") {
+                answers.insert(.apiKey)
+            } else if text.hasPrefix("Logged in using ") {
+                answers.insert(.unknown)
+            }
+        }
+        guard answers.count == 1, let answer = answers.first, status == 0 || answer == .signedOut else {
+            return .unknown
+        }
+        return answer
     }
 
     public func signInStatus() async throws -> SignIn {
@@ -154,7 +167,7 @@ public struct ControlCodexPlan: Sendable {
         return try await withWorkFolder { folder in
             let arguments = try await lockedArguments(model: model, instructions: instructions, in: folder)
             let result = try await run(arguments, in: folder, input: Data(prompt.utf8), timeout: timeout,
-                                       allowed: { try Self.checkEvents($0) })
+                                       allowed: { try Self.checkEvents($0, ended: $1) })
             guard result.status == 0 else { throw ControlCodexPlanError.failed }
             return try Self.lastMessage(result.output)
         }
@@ -212,32 +225,48 @@ public struct ControlCodexPlan: Sendable {
         let item: Item?
     }
 
-    private static func events(_ output: Data) throws -> [Event] {
-        // The last piece is still being written unless a newline ends it.
-        try output.split(separator: 10, omittingEmptySubsequences: false).dropLast().filter { !$0.isEmpty }
-            .map { line in
-                guard let event = try? JSONDecoder().decode(Event.self, from: Data(line)) else {
-                    throw ControlCodexPlanError.failed
-                }
-                return event
+    private static func events(_ output: Data, ended: Bool) throws -> [Event] {
+        var pieces = output.split(separator: 10, omittingEmptySubsequences: false)
+        // While Codex runs, a last piece without a newline is still being written.
+        if !ended { pieces = pieces.dropLast() }
+        return try pieces.filter { !$0.isEmpty }.map { line in
+            guard let event = try? JSONDecoder().decode(Event.self, from: Data(line)) else {
+                throw ControlCodexPlanError.failed
             }
+            return event
+        }
     }
 
-    static func checkEvents(_ output: Data) throws {
-        for event in try events(output) {
-            if let item = event.item, !["agent_message", "reasoning", "error"].contains(item.type) {
-                throw ControlCodexPlanError.usedTool
+    /// Fails on any event outside this list, and on any item other than a message, reasoning or a warning.
+    static func checkEvents(_ output: Data, ended: Bool) throws {
+        for event in try events(output, ended: ended) {
+            switch event.type {
+            case "thread.started", "turn.started", "turn.completed": continue
+            case "item.started", "item.updated", "item.completed":
+                guard let item = event.item else { throw ControlCodexPlanError.failed }
+                guard ["agent_message", "reasoning", "error"].contains(item.type) else {
+                    throw ControlCodexPlanError.usedTool
+                }
+            default: throw ControlCodexPlanError.failed
             }
         }
     }
 
+    /// The last message of the last turn that completed.
     static func lastMessage(_ output: Data) throws -> String {
-        try checkEvents(output)
-        let all = try events(output)
-        guard all.contains(where: { $0.type == "turn.completed" }),
-              let text = all.last(where: { $0.type == "item.completed" && $0.item?.type == "agent_message" })?.item?.text
-        else { throw ControlCodexPlanError.failed }
-        return text
+        try checkEvents(output, ended: true)
+        var message: String?
+        var completed: String?
+        for event in try events(output, ended: true) {
+            switch event.type {
+            case "turn.started": message = nil
+            case "item.completed" where event.item?.type == "agent_message": message = event.item?.text
+            case "turn.completed": completed = message
+            default: break
+            }
+        }
+        guard let completed else { throw ControlCodexPlanError.failed }
+        return completed
     }
 
     /// A private folder for one call, with an empty `work` folder as Codex's working directory.
@@ -257,7 +286,7 @@ public struct ControlCodexPlan: Sendable {
     private func run(
         _ arguments: [String], in folder: URL, input: Data = Data(), timeout: TimeInterval,
         outputLimit limit: Int? = nil, mergeErrors: Bool = false, discard: Bool = false,
-        allowed: (Data) throws -> Void = { _ in }
+        allowed: (Data, _ ended: Bool) throws -> Void = { _, _ in }
     ) async throws -> (status: Int32, output: Data) {
         let inputFile = folder.appendingPathComponent("input")
         let outputFile = folder.appendingPathComponent("output")
@@ -299,11 +328,11 @@ public struct ControlCodexPlan: Sendable {
         }
         while process.isRunning {
             guard Date() < deadline else { throw ControlCodexPlanError.timedOut }
-            try allowed(read())
+            try allowed(read(), false)
             try await Task.sleep(nanoseconds: 50_000_000)
         }
         let output = try read()
-        try allowed(output)
+        try allowed(output, true)
         return (process.terminationStatus, output)
     }
 }
