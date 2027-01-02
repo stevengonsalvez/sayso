@@ -240,13 +240,14 @@ public struct ControlCodexPlan: Sendable {
     /// Fails on any event outside this list, and on any item other than a message, reasoning or a warning.
     static func checkEvents(_ output: Data, ended: Bool) throws {
         for event in try events(output, ended: ended) {
+            // An item is judged first, whatever event carries it.
+            if let item = event.item, !["agent_message", "reasoning", "error"].contains(item.type) {
+                throw ControlCodexPlanError.usedTool
+            }
             switch event.type {
             case "thread.started", "turn.started", "turn.completed": continue
             case "item.started", "item.updated", "item.completed":
-                guard let item = event.item else { throw ControlCodexPlanError.failed }
-                guard ["agent_message", "reasoning", "error"].contains(item.type) else {
-                    throw ControlCodexPlanError.usedTool
-                }
+                guard event.item != nil else { throw ControlCodexPlanError.failed }
             default: throw ControlCodexPlanError.failed
             }
         }
@@ -257,11 +258,14 @@ public struct ControlCodexPlan: Sendable {
         try checkEvents(output, ended: true)
         var message: String?
         var completed: String?
+        var inTurn = false
         for event in try events(output, ended: true) {
             switch event.type {
-            case "turn.started": message = nil
-            case "item.completed" where event.item?.type == "agent_message": message = event.item?.text
-            case "turn.completed": completed = message
+            case "turn.started": (inTurn, message) = (true, nil)
+            case "item.completed" where event.item?.type == "agent_message":
+                guard inTurn else { throw ControlCodexPlanError.failed }
+                message = event.item?.text
+            case "turn.completed": (inTurn, completed) = (false, message)
             default: break
             }
         }

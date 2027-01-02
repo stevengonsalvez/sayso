@@ -223,6 +223,24 @@ struct ControlCodexPlanTests {
         await #expect(throws: ControlCodexPlanError.failed) { try await planned(events: events) }
     }
 
+    @Test(arguments: ["thread.started", "turn.started", "turn.completed"])
+    func aForbiddenItemFailsOnAnyEvent(type: String) async throws {
+        let event = #"{"type":"\#(type)","item":{"id":"c","type":"command_execution"}}"#
+        let turn = [Self.started, Self.message, Self.completed, event].joined(separator: "\n") + "\n"
+        await #expect(throws: ControlCodexPlanError.usedTool) { try await planned(events: turn) }
+    }
+
+    @Test(arguments: [
+        [ControlCodexPlanTests.message, ControlCodexPlanTests.completed],
+        [ControlCodexPlanTests.started, ControlCodexPlanTests.message, ControlCodexPlanTests.completed,
+         ControlCodexPlanTests.message],
+    ])
+    func aMessageOutsideATurnFails(events: [String]) async throws {
+        await #expect(throws: ControlCodexPlanError.failed) {
+            try await planned(events: events.joined(separator: "\n") + "\n")
+        }
+    }
+
     @Test func aCodexThatCannotBeLockedDownDoesNotRun() async throws {
         let old = try StubCodex(features: "view_image")
         let stub = try StubCodex()
